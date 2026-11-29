@@ -299,10 +299,18 @@ not the limit.
 ### Replaying a failure
 
 - W prints a checkpoint every 10,000 invocations: the count and the
-  generator's state.
-- `fuzz.from=<state> fuzz.trace=1` starts from a checkpoint's state and
-  has F print each invocation's number and registers before it issues it
-  (slow; for the few thousand calls after a checkpoint).
+  generator's state, so a log shows how far a run got.
+- A checkpoint's generator state alone cannot resume a run: the next
+  invocations also depend on F's model of its CSpace and the last 64
+  successes it mutates, and the kernel's arena holds the objects,
+  mappings and queues the earlier calls made, none of which a fresh boot
+  has. So a replay reruns the whole prefix: `fuzz.seed=<s>
+  fuzz.trace_from=<n>` boots with the failing run's seed, issues the
+  first `n` invocations exactly as before with no tracing, and from the
+  `n`th has F print each invocation's number and registers before it
+  issues it (slow; take `n` a few thousand before the failure). At about
+  5,000 a second, the prefix of a 100,000-invocation seed reruns in
+  under 30 s. (Codex found the checkpoint-resume plan wrong on PR #11.)
 - The stream of invocations is a function of the seed, but preemption,
   the PIT and the arena threads follow the clock, so a failure that
   depends on timing may take a few boots to come back; the panic line
