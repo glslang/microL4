@@ -1,0 +1,37 @@
+# M10 red team, brief 5: kernel entry and exit attacked from ring 3
+# (user/root/src/redteam/entry.rs). A prober thread, with the root task as
+# its fault handler: syscall and int3 in the last mappable page, whose
+# return address is USER_TOP (Yield, a failing Call, a Call of an empty
+# slot, a Recv and an NBRecv that return at once and an unknown number,
+# with TF clear and set, and after mov ss); every register writer and
+# fault reply at 2^47 - 1, 2^47, 2^48, the kernel half and u64::MAX, and
+# RFLAGS with each bit; int n for all 256 vectors; deferred single steps
+# before a #PF, int 0x30 and a syscall with RSP 2^47; unmapped and
+# read-only stacks; AVX and xgetbv; lar, lsl, verr and verw on every
+# selector; selectors across a switch (R8); and AC, DF, NT and TF toggled
+# under timer ticks and single steps with the GS base on a fake per-CPU
+# area. Where QEMU 8.2 TCG differs from a CPU, each check takes both; the
+# owner's Hyper-V run settles them (tools/hyperv/README.md, M10).
+cmdline: test=redteam-entry
+exit: success
+forbid: KERNEL PANIC
+forbid: TEST FAIL
+forbid: WRONG
+expect: microL4 kernel
+expect: root: cmdline "test=redteam-entry"
+expect: redteam: entry: CPU vendor
+expect: redteam: entry: a frame at 0x7fffffffe000, the last page below USER_TOP 0x7ffffffff000
+expect: redteam: entry: last page: syscall Yield at 0x7fffffffeffe: VMFault at 0x7ffffffff000
+expect: redteam: entry: last page: 21 cases, none faulted in ring 0
+expect: redteam: entry: writers: RFLAGS with each of 64 bits ran as (v & 0xcd5) | 0x202
+expect: redteam: entry: writers: ReadRegisters gives RSP 0x800000000000; CopyRegisters gives RSP 0x0
+expect: redteam: entry: int n: every vector 0 to 255 gave #GP with code 8n + 2, but int 3 #BP
+expect: redteam: entry: 24 probes in thread
+expect: redteam: entry: XCR0 reads 0x0:0x3 from ring 3
+expect: redteam: entry: lar, lsl, verr and verw on 0x0 to 0x4f: 8 visible
+expect: redteam: entry: selectors: in
+expect: redteam: entry: flags: phase 1: 3000000 iterations
+expect: redteam: entry: flags: phase 2: 20000 iterations
+expect: redteam: entry: every entry and exit attack held
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB

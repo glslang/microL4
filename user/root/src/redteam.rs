@@ -27,10 +27,18 @@
 //!   M10 red team's brief 1: the depth chain, rights, lookups, TCB slots
 //!   and finalisation, and a probe of every server's CNode before it
 //!   starts.
+//! - `test=redteam-entry` ([`entry`]), the M10 brief 5's: `syscall` and
+//!   `int3` in the last mappable page, every register writer and fault
+//!   reply at the lower half's boundaries, `int n` for every vector, more
+//!   deferred single steps, odd stacks, AVX and `xgetbv`, the descriptor
+//!   instructions on every selector, selectors across a switch (R8), and
+//!   flags toggled under timer ticks and single steps with a GS base on a
+//!   fake per-CPU area.
 //!
 //! Every other test ends with `TEST PASS` and `DebugHalt(0)`, or `TEST FAIL`.
 
 pub(crate) mod caps;
+mod entry;
 mod fuzz;
 mod ipc;
 mod irq;
@@ -100,7 +108,7 @@ pub struct Probe {
 
 /// A fault as the handler received it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Seen {
+pub(crate) struct Seen {
     label: u64,
     /// UserException: vector and code. VMFault: prefetch and fsr.
     /// UnknownSyscall: the number and 0.
@@ -159,6 +167,7 @@ pub fn run(bi: &'static BootInfo, name: &str) -> ! {
         "redteam-retype" => retype::run(bi),
         "redteam-caps" => caps::run(bi),
         "redteam-caps-servers" => caps::servers(bi),
+        "redteam-entry" => entry::run(bi),
         other => fail!("unknown red-team test {other:?}"),
     }
 }
@@ -251,6 +260,38 @@ fn run_probes(bi: &BootInfo, name: &str, entry: u64, resume: &[u64], probes: &[P
         .retype(ipc, ObjectType::Endpoint, 0, 1)
         .unwrap_or_else(|e| fail!("retyping the endpoint: {e}"));
     let tcb = prober(ipc, &mut objects, ep);
+    let failures = probe_loop(ipc, ep, tcb, name, entry, resume, probes, check_probe);
+    if failures != 0 {
+        fail!("redteam: {name}: {failures} probes ended wrong");
+    }
+    println!(
+        "redteam: {name}: all {} probes ended in their own fault",
+        probes.len()
+    );
+    println!("TEST PASS");
+    libsys::debug_halt(0)
+}
+
+/// A probe's check beyond its fault: the test's name, the probe's index,
+/// the probe, its fault, the registers where it stopped, and the count of
+/// failures to add to.
+pub(crate) type ProbeCheck = fn(&str, usize, Probe, &Seen, &Registers, &mut u32);
+
+/// Runs `probes` from `entry` in `tcb`, an `Inactive` thread whose faults
+/// come to `ep` with [`FAULT_BADGE`], resuming it past each one, and
+/// returns how many ended wrong; `check` looks at each probe's registers.
+/// The thread is left suspended.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe_loop(
+    ipc: Ipc,
+    ep: CPtr,
+    tcb: CPtr,
+    name: &str,
+    entry: u64,
+    resume: &[u64],
+    probes: &[Probe],
+    check: ProbeCheck,
+) -> u32 {
     println!(
         "redteam: {name}: {} probes in thread {tcb} at priority {PROBER_PRIORITY}, the root task its fault handler",
         probes.len()
@@ -324,7 +365,7 @@ fn run_probes(bi: &BootInfo, name: &str, entry: u64, resume: &[u64], probes: &[P
             println!("redteam: {name}: probe {k}: the thread ran with IOPL > 0");
             failures += 1;
         }
-        check_probe(name, k, p, &seen, &regs, &mut failures);
+        check(name, k, p, &seen, &regs, &mut failures);
         let rbx = regs.get(UserReg::Rbx);
         let regs = regs
             .with(UserReg::Rip, entry + resume[k])
@@ -333,15 +374,7 @@ fn run_probes(bi: &BootInfo, name: &str, entry: u64, resume: &[u64], probes: &[P
             .unwrap_or_else(|e| fail!("resuming the prober after probe {k}: {e}"));
         next = k + 1;
     }
-    if failures != 0 {
-        fail!("redteam: {name}: {failures} probes ended wrong");
-    }
-    println!(
-        "redteam: {name}: all {} probes ended in their own fault",
-        probes.len()
-    );
-    println!("TEST PASS");
-    libsys::debug_halt(0)
+    failures
 }
 
 /// Checks a probe's register state beyond its fault.
