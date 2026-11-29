@@ -37,7 +37,8 @@ use super::{cpu, entry, gdt, irq};
 
 #[cfg(feature = "selftest")]
 pub use self::selftest::{
-    Provoke, arm_nmi_overflow, idle_self_test, print_stack_use, provoke, set_resume_hook,
+    Provoke, arm_nmi_overflow, idle_interrupts, idle_self_test, print_stack_use, provoke,
+    set_resume_hook,
 };
 
 global_asm!(
@@ -351,6 +352,7 @@ extern "C" fn interrupt_from_idle(vector: u64) -> ! {
     irq::handle(vector);
     #[cfg(feature = "selftest")]
     {
+        selftest::count_idle_interrupt(vector);
         selftest::idle_test_round(vector, rsp, rflags);
         if let Some(resume) = selftest::RESUME_HOOK.get() {
             resume()
@@ -374,6 +376,27 @@ mod selftest {
     /// Called on the idle path after every interrupt, if a self-test
     /// installed it.
     pub static RESUME_HOOK: StaticCell<fn() -> !> = StaticCell::new();
+
+    /// Interrupts taken in the idle loop, and the vector of the last, for
+    /// `test=redteam-vectors`, whose resume hook must tell which vector
+    /// came.
+    static IDLE_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+    static LAST_IDLE_VECTOR: AtomicU8 = AtomicU8::new(0);
+
+    /// Counts an interrupt taken in the idle loop, after `irq::handle`.
+    pub fn count_idle_interrupt(vector: u8) {
+        LAST_IDLE_VECTOR.store(vector, Ordering::Relaxed);
+        IDLE_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The interrupts taken in the idle loop so far, and the last one's
+    /// vector.
+    pub fn idle_interrupts() -> (u64, u8) {
+        (
+            IDLE_INTERRUPTS.load(Ordering::Relaxed),
+            LAST_IDLE_VECTOR.load(Ordering::Relaxed),
+        )
+    }
 
     /// Installs `hook`, which the idle path calls after every interrupt
     /// from now on, instead of idling again. Once per boot. A self-test

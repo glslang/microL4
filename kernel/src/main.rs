@@ -126,6 +126,11 @@ fn run_test(
         "msi" => arch::test_msi(root, bi),
         "frame_address" => arch::test_frame_address(root, bi),
         "ecam" => arch::test_ecam(boot, bi),
+        // Vectors nobody issued, by MSI (M10 red team, brief 7).
+        "redteam-vectors" => arch::test_redteam_vectors(),
+        other if other.starts_with("redteam-vector-") => {
+            arch::test_redteam_vector(&other["redteam-vector-".len()..], root)
+        }
         other => {
             kprintln!("test={other}: not a kernel self-test; the root task runs it");
             boot::start_root_task(root)

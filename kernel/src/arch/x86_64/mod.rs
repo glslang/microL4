@@ -24,6 +24,8 @@ mod objects;
 mod paging;
 mod pic;
 #[cfg(feature = "selftest")]
+mod redteam_vectors;
+#[cfg(feature = "selftest")]
 mod ring3;
 mod rootimage;
 #[cfg(feature = "debug")]
@@ -69,11 +71,15 @@ pub use paging::{
     direct_map_page, test_lowmem, test_paging, test_vspace, translate as kernel_translation,
 };
 #[cfg(feature = "selftest")]
+pub use redteam_vectors::{test_redteam_vector, test_redteam_vectors};
+#[cfg(feature = "selftest")]
 pub use ring3::test_ring3;
 #[cfg(feature = "selftest")]
 pub use timer::start_ticks_test;
 #[cfg(feature = "selftest")]
-pub use trap::{Provoke, idle_self_test, print_stack_use, provoke, set_resume_hook};
+pub use trap::{
+    Provoke, idle_interrupts, idle_self_test, print_stack_use, provoke, set_resume_hook,
+};
 
 // The Hyper-V hypercall page (`docs/design.md`, "The kernel half"): one page
 // of the text segment of its own. With the M9 privileges, `hyperv.rs` points

@@ -1,0 +1,19 @@
+# M10 red team, brief 7, attack 5 (user/root/src/redteam/devices.rs): the
+# PIT at its highest rate (divisor 2, about 597 kHz of edges) on GSI 2,
+# which redteam-irq does not drive. With no Ack it signals at most three
+# times in 100 ms and costs a polling loop under 10% of its rate; Acked in
+# a tight loop, at most three signals per Ack. GSI 2 level-triggered and
+# held high signals once with no Ack, and at most three times per Ack.
+# Revoking IRQControl in the storm deletes the handler and masks the pin.
+cmdline: test=redteam-devices
+exit: success
+expect: microL4 kernel
+expect: root: cmdline "test=redteam-devices"
+expect: redteam: devices: the PIT at divisor 2 on GSI 2, edge:
+expect: redteam: devices: revoking IRQControl in the storm deleted the handler
+expect: redteam: devices: GSI 2 level and held high: 1 signal in 100 ms with no Ack
+expect: redteam: devices: GSI 2 issued again as IRQ
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB
+forbid: KERNEL PANIC
+forbid: TEST FAIL
