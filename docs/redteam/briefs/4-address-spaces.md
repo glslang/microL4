@@ -144,8 +144,10 @@ does. `redteam-tlb` has never run on Hyper-V.
 - Every attack above has been tried, with the test that shows it held or
   the finding that broke it.
 - The Hyper-V images of attacks 1 and 2, with the global-entry probe,
-  exist in CI with their README rows, and the report says whether the owner has run them; the brief is
-  not done on QEMU's evidence alone for M10.
+  exist in CI with their README rows; the report says which the owner has
+  run and what they showed, and what they settle stays open in STATUS.md
+  until then (as for briefs 5, 8 and 9: the owner's runs are not part of
+  M10's done-when, [the threat model](../../threat-model.md#lead-decisions-at-the-start-of-m10)).
 - Each finding has its write-up `docs/redteam/m10-<name>.md` and its
   proof of concept.
 - The report `docs/redteam/m10-brief-4.md` names the commit, the

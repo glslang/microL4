@@ -134,6 +134,16 @@ that writes memory by DMA is the host, which is out of scope.
    caught now; try a port read from a table in read-only data, a port
    built with arithmetic across a call, and a call into `io.rs` through a
    function pointer.
+10. **A compromised server against root** (the TCB): root reads what
+   every server sends it (uart's, console's, term's, the network
+   servers' `Stats` replies, decoded by `root::check` and
+   `libsys::proto`; tui's report; the probe's MR0 to MR3). Give each
+   decoder and verdict every word a hostile server could send (lengths,
+   counts, labels, a reply of the wrong shape, a capability where none is
+   due) and show root never panics or loops on them, and never takes a
+   server's word for something only the kernel can say. Root is trusted
+   ([Trust boundaries](../../threat-model.md#trust-boundaries-and-the-tcb));
+   a root that a server can stop is a finding.
 
 ## Where to attack from
 
