@@ -1,0 +1,28 @@
+# M10 red team, brief 1, attack 9 (I1; user/root/src/redteam/caps.rs):
+# root starts uart, console, term, tui, virtio-net and net as test=tui and
+# test=net do, and before each server starts, a probe thread whose CSpace
+# reaches that server's CNode through a guard tries every slot through the
+# CNode's own capability in slot 1, as the server could: which slots hold
+# a capability, which refuse Mutate data (endpoints and notifications),
+# which mint a new badge, whether a Call through such a copy fails at
+# once, which receive (Read) and which cap fault, CancelBadgedSends (all
+# four rights), and for the rest IOPort_In8 of COM1's scratch register
+# and IRQHandler_Ack. Every slot must match its fill entry: every Write
+# capability badged, none with Read, every receive endpoint unbadged with
+# Read and no Write, nothing unlisted.
+cmdline: test=redteam-caps-servers
+exit: success
+nic: virtio-net
+expect: root: cmdline "test=redteam-caps-servers"
+expect: redteam: caps: uart: probed 16 slots, 0 wrong
+expect: redteam: caps: console: probed 16 slots, 0 wrong
+expect: redteam: caps: term: probed 16 slots, 0 wrong
+expect: redteam: caps: tui: probed 16 slots, 0 wrong
+expect: redteam: caps: virtio-net: probed 16 slots, 0 wrong
+expect: redteam: caps: net: probed 16 slots, 0 wrong
+expect: redteam: caps: every server's CNode holds exactly its slot table
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB
+forbid: TEST FAIL
+forbid: KERNEL PANIC
+forbid: WRONG

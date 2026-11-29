@@ -1415,6 +1415,21 @@ fn fill(ipc: Ipc, cnode: CPtr, server: &str, entries: &[Fill<'_>]) {
         };
         r.unwrap_or_else(|e| fail!("servers: {server}'s {what}: {e}"));
     }
+    // M10 red team, brief 1: `test=redteam-caps-servers` probes the CNode
+    // before the server starts; otherwise this does nothing.
+    let mut listed = [const {
+        crate::redteam::caps::Listed {
+            slot: u64::MAX,
+            what: "",
+        }
+    }; 16];
+    for (l, &(what, dest, ..)) in listed.iter_mut().zip(entries) {
+        *l = crate::redteam::caps::Listed {
+            slot: dest.index,
+            what,
+        };
+    }
+    crate::redteam::caps::probe(ipc, cnode, server, &listed[..entries.len().min(16)]);
 }
 
 /// A server's VSpace and IPC buffer frame.
