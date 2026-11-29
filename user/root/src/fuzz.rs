@@ -830,10 +830,7 @@ pub fn update(m: &mut Model, inv: &Inv, res: &Result) {
     if inv.number != 1 || !kind.is_kernel_object() || code != 0 || res.rdi != 0 {
         // A Send or NBSend may have done it too, unseen.
         if matches!(inv.number, 3 | 4) && kind.is_kernel_object() {
-            match label {
-                0x01 | 0x10 | 0x11 | 0x13..=0x18 | 0x60..=0x63 => forget(m, inv),
-                _ => {}
-            }
+            unfollowed(m, inv);
         }
         return;
     }
@@ -849,17 +846,13 @@ pub fn update(m: &mut Model, inv: &Inv, res: &Result) {
                     m.set(inv.mrs[4].wrapping_add(i), k);
                 }
             } else {
-                forget(m, inv);
+                unfollowed(m, inv);
             }
         }
         0x10 if on_c && inv.mrs[1] == 8 => {
             // Every capability derived from it is gone, wherever it was.
             let k = m.get(inv.mrs[0]);
-            for s in m.slots.iter_mut() {
-                if *s == k || k == Kind::Untyped || *s == Kind::Unknown {
-                    *s = Kind::Unknown;
-                }
-            }
+            revoked(m, k);
             // The revoked slot keeps its capability, C's own included.
             m.slots[(inv.mrs[0] & 0xFF) as usize] = k;
         }
@@ -900,35 +893,60 @@ pub fn update(m: &mut Model, inv: &Inv, res: &Result) {
             m.set(dest, kp);
         }
         0x12 => {}
-        0x10..=0x18 => {
-            forget(m, inv);
-            forget_named(m, inv, on_c);
-        }
+        0x10..=0x18 | 0x60..=0x63 | 0x70 => unfollowed(m, inv),
         _ => {}
     }
 }
 
-/// After a CNode call the model could not follow, marks unknown every slot
-/// of C it names through C as a root, below `slot::FREE` too: the
-/// destination (the invoked CNode, when it is C), and a Move's or
-/// Mutate's source, or a Rotate's pivot and source (MR6), when their roots
-/// are C; a Copy's or Mint's source keeps its capability.
-fn forget_named(m: &mut Model, inv: &Inv, on_c: bool) {
-    let c = exact(slot::C);
-    if on_c {
-        m.set(inv.mrs[0], Kind::Unknown);
-    }
+/// After a call that may have changed C's slots in a way the model cannot
+/// follow (a `Send` or `NBSend`, which runs but returns no reply, or a
+/// `Call` it does not model), marks unknown every slot it could have
+/// written, below `slot::FREE` too: the destination and source words of
+/// its label's layout (`docs/abi.md`), taken as slots of C whichever CNode
+/// they resolve in, since a copy of C has C's slots; a Retype's whole
+/// destination range; and, for a Revoke, every slot that could descend
+/// from the revoked one. Then [`forget`]'s words.
+fn unfollowed(m: &mut Model, inv: &Inv) {
+    let w = inv.mrs;
+    let mut unknown = |n: u64| m.set(n, Kind::Unknown);
     match inv.label() {
-        0x15 | 0x16 if inv.caps[0] == c => m.set(inv.mrs[2], Kind::Unknown),
-        0x17 => {
-            if inv.caps[0] == c {
-                m.set(inv.mrs[3], Kind::Unknown);
-            }
-            if inv.caps[1] == c {
-                m.set(inv.mrs[6], Kind::Unknown);
+        0x01 => {
+            for i in 0..w[5].min(256) {
+                unknown(w[4].wrapping_add(i));
             }
         }
+        0x11 | 0x13 | 0x14 | 0x18 | 0x62 => unknown(w[0]),
+        0x15 | 0x16 => {
+            unknown(w[0]);
+            unknown(w[2]);
+        }
+        0x17 => {
+            unknown(w[0]);
+            unknown(w[3]);
+            unknown(w[6]);
+        }
+        0x60 | 0x63 => unknown(w[1]),
+        0x61 => unknown(w[3]),
+        0x70 => unknown(w[2]),
+        0x10 => {
+            // The revoked slot keeps its capability, C's own included.
+            let k = m.get(w[0]);
+            revoked(m, k);
+            m.slots[(w[0] & 0xFF) as usize] = k;
+        }
         _ => {}
+    }
+    forget(m, inv);
+}
+
+/// After a revoke of a slot of kind `k`, which stays, marks unknown every
+/// slot that could have held a descendant: those of kind `k`, and every
+/// slot if `k` is an untyped or unknown, whose children may be anything.
+fn revoked(m: &mut Model, k: Kind) {
+    for s in m.slots.iter_mut() {
+        if *s == k || matches!(k, Kind::Untyped | Kind::Unknown) || *s == Kind::Unknown {
+            *s = Kind::Unknown;
+        }
     }
 }
 
@@ -1213,6 +1231,52 @@ mod tests {
         update(&mut m, &inv, &ok);
         assert_eq!(m.resolve(exact(slot::FRAME)), None);
         assert_eq!(m.resolve(exact(slot::C)), None);
+    }
+
+    /// Codex's case on 0bf1c97: a CNode call by `NBSend` runs but returns
+    /// no reply, so the model cannot tell whether it did anything; every
+    /// slot it could have written is unknown afterwards, below
+    /// `slot::FREE` too.
+    #[test]
+    fn calls_the_model_cannot_follow_leave_their_slots_unknown() {
+        let mut m = Model::start(false);
+        let none = Result {
+            number: 4,
+            rdi: 0,
+            rsi: 0,
+        };
+        let mut inv = Inv::NONE;
+        inv.number = 4;
+        inv.rdi = exact(slot::C);
+        inv.caps[0] = exact(slot::C);
+        // NBSend: delete slot 27 (a frame), then copy slot 8 into it.
+        inv.rsi = info(0x11, 0, 2);
+        inv.mrs[..2].copy_from_slice(&[slot::FRAME, 8]);
+        update(&mut m, &inv, &none);
+        assert_eq!(m.get(slot::FRAME), Kind::Unknown);
+        let mut m = Model::start(false);
+        inv.rsi = info(0x13, 1, 5);
+        inv.mrs[..5].copy_from_slice(&[slot::FRAME, 8, slot::NTFN, 8, 15]);
+        update(&mut m, &inv, &none);
+        assert_eq!(m.get(slot::FRAME), Kind::Unknown);
+        assert_eq!(
+            m.get(slot::NTFN),
+            Kind::Notification,
+            "a Copy's source keeps it"
+        );
+        // An NBSend Move empties its source and fills its destination.
+        let mut m = Model::start(false);
+        inv.rsi = info(0x15, 1, 4);
+        inv.mrs[..4].copy_from_slice(&[40, 8, slot::EP, 8]);
+        update(&mut m, &inv, &none);
+        assert_eq!((m.get(40), m.get(slot::EP)), (Kind::Unknown, Kind::Unknown));
+        // An NBSend revoke of an untyped may delete anything derived from it.
+        let mut m = Model::start(false);
+        inv.rsi = info(0x10, 0, 2);
+        inv.mrs[..2].copy_from_slice(&[slot::ARENA, 8]);
+        update(&mut m, &inv, &none);
+        assert_eq!(m.get(slot::FRAME), Kind::Unknown);
+        assert_eq!(m.get(slot::ARENA), Kind::Untyped, "the revoked slot stays");
     }
 
     #[test]
