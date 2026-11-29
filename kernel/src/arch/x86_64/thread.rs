@@ -34,6 +34,7 @@ pub fn forget(t: TcbRef) {
 }
 
 /// Most TCBs the debug check of the queues walks before it calls a cycle.
+#[cfg(feature = "debug")]
 const QUEUE_LIMIT: usize = 1 << 20;
 
 /// Ends a kernel entry: [`sched::schedule`] picks the thread to run, which
@@ -44,7 +45,14 @@ pub fn exit_to_scheduled() -> ! {
     let next = {
         let mut k = Objects::begin();
         let next = sched::schedule(&mut k);
+        // The whole check walks every queued thread, so a task that keeps
+        // many runnable below everyone would make every exit as long
+        // (`docs/redteam/m10-exit-check-walk.md`): debug kernels only,
+        // which make no timing claim. Every kernel built with debug
+        // assertions checks the part that takes constant time.
+        #[cfg(feature = "debug")]
         debug_assert_eq!(sched::check_exit(&k, QUEUE_LIMIT).err(), None);
+        debug_assert_eq!(sched::check_exit_current(&k).err(), None);
         next.map(|t| {
             tcb::activate(&mut k, t);
             switch_to(&mut k, t);

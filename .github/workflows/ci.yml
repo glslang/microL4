@@ -135,16 +135,25 @@ jobs:
       # redteam-hyperv (vmcall, vmmcall and the synthetic MSRs from ring 3,
       # the real SynIC frames refused as IPC buffers, the Hypervisor
       # capability's narrowing and argument edges on the real hypervisor).
+      # Brief 9: redteam-sched (R6's shares and T2 on a real tick, the
+      # paging and IPC stretches) and, on the release kernel,
+      # redteam-sched-release (the cancel loops over every TCB the largest
+      # untyped holds, the exit's cost, the reset and revoke under a fast
+      # PIT).
       - name: Build the M10 check images
         run: |
           for spec in redteam-exceptions redteam-movss redteam-entry redteam-tlb redteam-paging \
-              "redteam-paging-servers:net.ip=192.168.77.2/24 net.gw=192.168.77.1" redteam-hyperv; do
+              "redteam-paging-servers:net.ip=192.168.77.2/24 net.gw=192.168.77.1" redteam-hyperv \
+              redteam-sched; do
             test=${spec%%:*}
             extra=${spec#"$test"}
             cargo xtask image --cmdline "test=$test${extra:+ ${extra#:}}"
             mkdir -p "target/xtask/m10-check/$test"
             mv target/xtask/image/disk.vhdx "target/xtask/m10-check/$test/disk.vhdx"
           done
+          cargo xtask image --kernel release --cmdline "test=redteam-sched sched.release=1"
+          mkdir -p target/xtask/m10-check/redteam-sched-release
+          mv target/xtask/image/disk.vhdx target/xtask/m10-check/redteam-sched-release/disk.vhdx
       - name: Upload the M10 check VHDXs
         uses: actions/upload-artifact@v4
         with:

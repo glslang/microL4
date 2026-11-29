@@ -71,8 +71,8 @@ fn slot(i: usize) -> SlotAddr {
 /// (the last) at 255 and 255; idle current.
 fn world(params: &[(u8, u8)]) -> TestKernel {
     let mut k = TestKernel::new(SLOTS, MEM_END - SLOTS);
-    for i in 0..THREADS {
-        let (p, m) = if i == OUTSIDER { (255, 255) } else { params[i] };
+    let all = params[..OUTSIDER].iter().copied().chain([(255, 255)]);
+    for (i, (p, m)) in all.enumerate() {
         tcb::init(&mut k, t(i));
         let cap = Cap::new(CapType::Tcb, t(i).get(), TCB_BITS, Rights::NONE, false, 0);
         cdt::insert_root(&mut k, slot(i), cap);
@@ -124,6 +124,7 @@ fn exit(k: &mut TestKernel) {
 /// the current one (T1).
 fn check_exit_state(k: &TestKernel) -> Result<(), String> {
     check_exit(k, THREADS).map_err(String::from)?;
+    check_exit_current(k).map_err(String::from)?;
     let cur = k.scheduler().current();
     for i in 0..THREADS {
         let runnable = k.state(t(i)).is_runnable();
@@ -213,6 +214,38 @@ fn the_mcp_ceiling_at_its_edges() {
         set(&mut k, label::SET_SCHED_PARAMS, 3, 1, &[81, 0]),
         Err(range(80))
     );
+}
+
+/// The release kernel's constant-time exit check
+/// (`docs/redteam/m10-exit-check-walk.md`) refuses what `check_exit`
+/// refuses of the current thread: a pending action, a queued or stopped
+/// current thread, a queued thread above it, and idling with one queued.
+#[test]
+fn the_constant_time_exit_check_catches_the_current_thread_s_faults() {
+    let params = [(10, 0), (20, 0), (0, 0), (0, 0), (0, 0)];
+    let mut k = world(&params);
+    assert_eq!(check_exit_current(&k), Ok(()));
+    k.set_state(t(0), crate::tcb::ThreadState::Running);
+    append(&mut k, t(0));
+    assert!(check_exit_current(&k).is_err(), "idle with a thread queued");
+    dequeue(&mut k, t(0));
+    make_runnable(&mut k, t(0));
+    exit(&mut k);
+    assert_eq!(check_exit_current(&k), Ok(()));
+    k.set_state(t(1), crate::tcb::ThreadState::Running);
+    append(&mut k, t(1));
+    assert!(check_exit_current(&k).is_err(), "a queued thread above");
+    dequeue(&mut k, t(1));
+    make_runnable(&mut k, t(1));
+    assert!(check_exit_current(&k).is_err(), "a pending switch");
+    exit(&mut k);
+    assert_eq!(k.scheduler().current(), Some(t(1)));
+    assert_eq!(check_exit_current(&k), Ok(()));
+    append(&mut k, t(1));
+    assert!(check_exit_current(&k).is_err(), "the current thread queued");
+    dequeue(&mut k, t(1));
+    k.set_state(t(1), crate::tcb::ThreadState::Inactive);
+    assert!(check_exit_current(&k).is_err(), "a stopped current thread");
 }
 
 /// A value an attacker's setter passes.
