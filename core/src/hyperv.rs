@@ -23,6 +23,8 @@
 use core::fmt;
 
 pub mod invocation;
+#[cfg(test)]
+mod redteam;
 
 pub use invocation::{Hypercalls, HypervisorCap, PostMessage, SignalEvent, hypervisor_cap};
 

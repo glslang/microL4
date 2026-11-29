@@ -9,6 +9,7 @@
 mod channel;
 mod codec;
 mod hostile;
+mod redteam;
 mod setup;
 
 use std::string::String;

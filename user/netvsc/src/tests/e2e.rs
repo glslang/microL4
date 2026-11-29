@@ -60,7 +60,7 @@ mod owners;
 mod peer;
 #[allow(dead_code)]
 #[path = "../../../net/src/tests/preempt.rs"]
-mod preempt;
+pub(super) mod preempt;
 
 use owners::owned_once;
 use peer::{Peer, Spec};

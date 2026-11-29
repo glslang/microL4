@@ -16,6 +16,7 @@
 mod data;
 mod e2e;
 mod hostile;
+mod redteam;
 mod setup;
 
 use std::boxed::Box;
