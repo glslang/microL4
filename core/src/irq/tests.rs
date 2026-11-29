@@ -30,31 +30,31 @@ mod model;
 // ---------------------------------------------------------------------------
 
 /// Root slots: IRQControl, a root.
-const S_CONTROL: u64 = 20;
+pub(super) const S_CONTROL: u64 = 20;
 /// Notification 0's original, unbadged, Read and Write.
-const S_N0: u64 = 21;
+pub(super) const S_N0: u64 = 21;
 /// Notification 0 minted with badge [`B0`], Read and Write: an original.
-const S_N0_BADGED: u64 = 22;
+pub(super) const S_N0_BADGED: u64 = 22;
 /// A copy of [`S_N0`] with Read only.
-const S_N0_READ: u64 = 23;
+pub(super) const S_N0_READ: u64 = 23;
 /// Notification 1 with badge [`B1`] and Write only, a root of its own.
-const S_N1: u64 = 24;
+pub(super) const S_N1: u64 = 24;
 /// Slots 25 to 31 are free for handlers.
-const S_H: u64 = 25;
+pub(super) const S_H: u64 = 25;
 const S_H2: u64 = 26;
 const S_H3: u64 = 27;
 
-const B0: u64 = 1 << 32;
+pub(super) const B0: u64 = 1 << 32;
 const B1: u64 = 1 << 33;
 
 /// QEMU's I/O APIC version, with the EOI register, and Hyper-V's, without.
-const QEMU: u8 = 0x20;
+pub(super) const QEMU: u8 = 0x20;
 const HYPERV: u8 = 0x11;
 
 /// The IPC world with q35's routes and one I/O APIC of `version`, the
 /// IRQControl capability and notification capabilities. The boot CPU's
 /// local APIC ID is 3, so destination words are seen.
-fn world(version: u8) -> World {
+pub(super) fn world(version: u8) -> World {
     let mut w = World::new();
     w.k.dev = FakeDevices::q35(version);
     w.k.dev.apic_id = 3;
@@ -86,7 +86,7 @@ fn world(version: u8) -> World {
 /// with Remote IRR set. Under Miri, which finds nothing in this safe code
 /// that the native run does not, only the last: the walks would multiply
 /// each test's time, as `World`'s own checkpoint decides.
-fn checked(w: &World) {
+pub(super) fn checked(w: &World) {
     if !cfg!(miri) {
         w.check();
         check(&w.k).unwrap();
@@ -108,18 +108,18 @@ fn kernel_reply(w: &World, t: usize) -> (u64, Vec<u64>) {
 }
 
 /// The reply an invocation failing with `err` gives.
-fn error(err: SyscallError) -> (u64, Vec<u64>) {
+pub(super) fn error(err: SyscallError) -> (u64, Vec<u64>) {
     let (words, n) = err.detail();
     (err.code(), words[..n].to_vec())
 }
 
-fn ok(words: &[u64]) -> (u64, Vec<u64>) {
+pub(super) fn ok(words: &[u64]) -> (u64, Vec<u64>) {
     (0, words.to_vec())
 }
 
 /// Thread `t` (A to D, which have buffers) calls invocation `label` on
 /// `cptr` with `mrs` and the extra capabilities `caps`; returns the reply.
-fn invoke(
+pub(super) fn invoke(
     w: &mut World,
     t: usize,
     cptr: u64,
@@ -144,7 +144,7 @@ fn invoke(
 }
 
 /// A calls `GetISA(isa)` into root slot `slot`.
-fn get_isa(w: &mut World, isa: u64, slot: u64) -> (u64, Vec<u64>) {
+pub(super) fn get_isa(w: &mut World, isa: u64, slot: u64) -> (u64, Vec<u64>) {
     invoke(w, A, S_CONTROL, label::GET_ISA, &[isa, slot, 64], &[S_ROOT])
 }
 
@@ -160,11 +160,11 @@ fn get_ioapic(w: &mut World, gsi: u64, trigger: u64, polarity: u64, slot: u64) -
     )
 }
 
-fn ack(w: &mut World, h: u64) -> (u64, Vec<u64>) {
+pub(super) fn ack(w: &mut World, h: u64) -> (u64, Vec<u64>) {
     invoke(w, A, h, label::ACK, &[], &[])
 }
 
-fn set_ntfn(w: &mut World, h: u64, n: u64) -> (u64, Vec<u64>) {
+pub(super) fn set_ntfn(w: &mut World, h: u64, n: u64) -> (u64, Vec<u64>) {
     invoke(w, A, h, label::SET_NOTIFICATION, &[], &[n])
 }
 
@@ -180,7 +180,7 @@ fn delete(w: &mut World, slot: u64) {
 /// The CPU takes the highest vector the local APIC holds, with the
 /// current thread interrupted: delivery, EOI, then the scheduler. Returns
 /// the vector and what delivery did, or `None` if nothing was pending.
-fn interrupt(w: &mut World) -> Option<(u8, Delivery)> {
+pub(super) fn interrupt(w: &mut World) -> Option<(u8, Delivery)> {
     let v = w.k.dev.take()?;
     let irq = irq_of_vector(v).expect("only device vectors in these tests");
     let d = deliver(&mut w.k, irq);
@@ -196,7 +196,7 @@ fn pulse(w: &mut World, gsi: u32) {
     w.k.dev.set_line(gsi, false);
 }
 
-fn entry(w: &World, irq: u8) -> Entry {
+pub(super) fn entry(w: &World, irq: u8) -> Entry {
     w.k.dev.table.entry(irq)
 }
 
@@ -206,15 +206,15 @@ fn rte(w: &World, gsi: u32) -> (u32, u32) {
     io.entries[usize::from(pin)]
 }
 
-fn masked(w: &World, gsi: u32) -> bool {
+pub(super) fn masked(w: &World, gsi: u32) -> bool {
     rte(w, gsi).0 & apic::REDIRECTION_MASKED != 0
 }
 
-fn node(w: &World, irq: u8) -> Cap {
+pub(super) fn node(w: &World, irq: u8) -> Cap {
     w.cap(node_slot(&w.k, irq))
 }
 
-fn nt(w: &World, i: usize) -> Notification {
+pub(super) fn nt(w: &World, i: usize) -> Notification {
     notification(&w.k, ntfn(i))
 }
 

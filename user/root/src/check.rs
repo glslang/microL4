@@ -13,6 +13,8 @@ pub mod console;
 pub mod ipcntfn;
 pub mod net;
 pub mod pingpong;
+#[cfg(test)]
+mod redteam;
 pub mod tui;
 
 /// The names of `test=threads`' threads, by index.

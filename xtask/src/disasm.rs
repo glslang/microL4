@@ -700,12 +700,14 @@ fn immediate(op: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
+mod redteam;
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// Three io.rs functions and their callers, as llvm-objdump 23 prints
     /// a release kernel built from M7's tree.
-    const SYMBOLS: &str = "\
+    pub(super) const SYMBOLS: &str = "\
 kernel:\tfile format elf64-x86-64
 
 SYMBOL TABLE:
@@ -718,7 +720,7 @@ ffffffff800029b0 l     F .text\t0000000000000144 .hidden <l4core::cap::Cap as co
 ffffffff80078000 l     O .bss\t0000000000000001 .hidden kernel::arch::x86_64::rootimage::TAKEN
 ";
 
-    const LISTING: &str = "\
+    pub(super) const LISTING: &str = "\
 kernel:\tfile format elf64-x86-64
 
 Disassembly of section .text:
@@ -765,7 +767,7 @@ ffffffff80009095:      \tret
 
     /// `LISTING` with `lines` added to the end of `pic::init`, which its
     /// symbol's size covers to `0xffffffff80005230`.
-    fn planted(lines: &str) -> Scan {
+    pub(super) fn planted(lines: &str) -> Scan {
         let at = LISTING.find("\t\t...").unwrap();
         let listing = format!("{}{lines}\n{}", &LISTING[..at], &LISTING[at..]);
         scan(SYMBOLS, &listing)
@@ -831,7 +833,7 @@ ffffffff80009095:      \tret
 
     /// `LISTING` with a function `name` at `0xffffffff80006000`, 0x40
     /// bytes, holding `lines`.
-    fn with_function(name: &str, lines: &str) -> Scan {
+    pub(super) fn with_function(name: &str, lines: &str) -> Scan {
         let symbols =
             format!("{SYMBOLS}ffffffff80006000 l     F .text\t0000000000000040 .hidden {name}\n");
         let at = LISTING.find("\nffffffff80009070 <").unwrap() + 1;

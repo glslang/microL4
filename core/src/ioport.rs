@@ -323,4 +323,6 @@ pub fn after_delete<E: IoPorts + ?Sized>(e: &mut E, cap: Cap) {
 }
 
 #[cfg(test)]
+mod redteam;
+#[cfg(test)]
 mod tests;
