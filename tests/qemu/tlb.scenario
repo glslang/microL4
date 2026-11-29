@@ -18,11 +18,11 @@ expect: microL4 kernel
 expect: cmdline: "test=tlb"
 expect: root: microL4 root task
 expect: root: cmdline "test=tlb"
-expect: tlb: page 0x500000 mapped read-write; a new page table maps page 0x600000
-expect: tlb: ok   phase 1, Frame_Remap to read-only (invlpg): the access after it faulted at 0x500000
+expect: tlb: page 0x5f0000 mapped read-write; a new page table maps page 0x600000
+expect: tlb: ok   phase 1, Frame_Remap to read-only (invlpg): the access after it faulted at 0x5f0000
 expect: fsr 0x7
 expect: tlb: ok   phase 1: Frame_Remap read-write, then the fault reply: the access restarted and found 0xfffffffff814a112
-expect: tlb: ok   phase 2, Frame_Unmap (invlpg): the access after it faulted at 0x500000
+expect: tlb: ok   phase 2, Frame_Unmap (invlpg): the access after it faulted at 0x5f0000
 expect: fsr 0x4
 expect: tlb: ok   phase 2: Frame_Map, then the fault reply: the access restarted and found 0xfffffffff814a112
 expect: tlb: ok   phase 3, PageTable_Unmap (CR3 reload): the access after it faulted at 0x600000

@@ -45,8 +45,10 @@ use crate::fail;
 use crate::spawn::{self, STACKS, Thread};
 
 /// A page under the root task's own page table, which covers the 2 MiB
-/// from 0x400000, above its image, IPC buffer and BootInfo.
-const PAGE: u64 = 0x50_0000;
+/// from 0x400000, above its image, IPC buffer and BootInfo: near that
+/// table's top, so the image can grow toward it (the check in `run`
+/// fails the test the day it reaches it).
+const PAGE: u64 = 0x5F_0000;
 /// A page in the next 2 MiB, which no page table covers until the test
 /// maps one.
 const TABLE_PAGE: u64 = 0x60_0000;

@@ -229,8 +229,8 @@ extern "C" fn helper(ep: u64, buffer: u64, _: u64, _: u64) -> ! {
 }
 
 /// Where the helper maps a frame it received, under the root task's page
-/// table (as `test=captransfer`'s pages).
-const H_PAGE: u64 = 0x50_3000;
+/// table, near its top (as `test=captransfer`'s pages).
+const H_PAGE: u64 = 0x5F_3000;
 
 /// 0 for success, else the error code plus 1.
 fn result<T>(r: Result<T, Error>) -> u64 {

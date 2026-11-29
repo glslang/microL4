@@ -54,9 +54,11 @@ use crate::fail;
 use crate::spawn::{self, STACKS, Space, Thread};
 
 /// Where C maps F, and where S maps its copy, under the root task's page
-/// table, which covers the 2 MiB from 0x400000, above its image.
-const CLIENT_PAGE: u64 = 0x50_1000;
-const SERVER_PAGE: u64 = 0x50_2000;
+/// table, which covers the 2 MiB from 0x400000, above its image: near
+/// that table's top, so the image can grow toward them (`run` checks
+/// they are free).
+const CLIENT_PAGE: u64 = 0x5F_1000;
+const SERVER_PAGE: u64 = 0x5F_2000;
 /// S's priority, below the root task's 255.
 const SERVER_PRIORITY: u64 = 200;
 
