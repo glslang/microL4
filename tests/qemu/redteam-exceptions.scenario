@@ -18,11 +18,12 @@ expect: microL4 kernel
 expect: root: cmdline "test=redteam-exceptions"
 expect: redteam: exceptions: 80 probes in thread
 expect: probe 1 (int 2, the NMI vector): label 3, 0xd/0x12
-expect: probe 3 (int 18, the #MC vector): label 3, 0xd/0x92
+# Probes 3 and 67 without their '#' words (" #" starts a comment).
+expect: MC vector): label 3, 0xd/0x92
 expect: probe 51 (popfq asking for IOPL 3, then cli): label 3, 0xd/0x0
 expect: probe 61 (TF set across syscall (Yield)): label 3, 0x1/0x0
 expect: probe 65 (AC and DF set, a misaligned read, Yield, then int3): label 3, 0x3/0x0
-expect: probe 67 (x87 #MF delivered by fwait): label 3, 0x10/0x0
+expect: MF delivered by fwait): label 3, 0x10/0x0
 expect: entry: warning: RSP 0x800000000000 at or above 2^47 exits as 0
 expect: probe 74 (syscall (Yield) with a non-canonical RSP, then int3): label 3, 0x3/0x0
 expect: rsp 0x0

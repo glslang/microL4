@@ -11,4 +11,5 @@ qemu_args: -global hpet.msi=on
 exit: failure
 expect: microL4 kernel
 expect: redteam-vectors: a fixed message, data 0xd, to 0xfee00000 by FSB
-expect: fatal trap from ring 3: #GP general protection (vector 13) in ring 2
+# (No '#' words below: " #" starts a comment, even in an expect.)
+expect: general protection (vector 13) in ring 2

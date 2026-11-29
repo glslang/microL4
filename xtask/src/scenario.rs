@@ -181,6 +181,16 @@ pub fn parse(name: &str, text: &str) -> Result<Scenario> {
             .split_once(':')
             .ok_or_else(|| err("expected `key: value`"))?;
         let value = match value.find(" #") {
+            // A comment is " # " and its words: " #" right before text is
+            // what the guest prints (`#GP`, `#DF`), which the cut would
+            // drop without a word (M10's fresh re-check found five expects
+            // cut so).
+            Some(i) if value[i + 2..].starts_with(|c: char| !c.is_whitespace()) => {
+                return Err(err(
+                    "\" #\" right before text would start a comment here: write the text without its '#', or \" # \" for a comment",
+                )
+                .into());
+            }
             Some(i) => &value[..i],
             None => value,
         }
@@ -1046,6 +1056,14 @@ expect: TEST PASS   # the kernel's success marker
                 nic: None,
             }
         );
+    }
+
+    #[test]
+    fn a_hash_right_before_text_is_refused_not_cut() {
+        let e = parse("x", "exit: failure\nexpect: fatal trap: #DF double fault\n").unwrap_err();
+        assert!(e.to_string().contains("x.scenario:2"), "{e}");
+        let s = parse("x", "exit: failure\nexpect: double fault # the panic\n").unwrap();
+        assert_eq!(s.steps, vec![expect("double fault")]);
     }
 
     #[test]

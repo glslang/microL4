@@ -8,4 +8,5 @@ qemu_args: -global hpet.msi=on
 exit: failure
 expect: microL4 kernel
 expect: redteam-vectors: a fixed message, data 0x8, to 0xfee00000 by FSB
-expect: fatal trap: #DF double fault (vector 8) in ring 2
+# (No '#' words below: " #" starts a comment, even in an expect.)
+expect: double fault (vector 8) in ring 2
