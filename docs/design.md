@@ -43,6 +43,7 @@ source (`manual/parts/*.tex`) and kernel files in
 | [User-level drivers and console](#user-level-drivers-and-console) | (user-space servers: `uart`, `console`) | M7 |
 | [Framebuffer, terminal and TUI](#framebuffer-terminal-and-tui) | (user-space servers: `fb`, `term`, `tui`) | M8 |
 | [Networking](#networking) | (user-space servers: `virtio-net`, `vmbus`, `netvsc`, `net`, `echo`) | M9 |
+| [Red team (M10)](#red-team-m10) | | M10 |
 | [Open questions](#open-questions) | | |
 
 ## Kernel execution model
@@ -8301,6 +8302,30 @@ quarantine, `Frame_GetAddress`'s rights, a narrowed capability's range,
 (2026-11-29) answered the guest OS ID, contact with no UNLOAD, `SignalEvent`
 on a monitored channel, the monitor page and the buffer sizes, and left the
 COM1 loss open: it did not come back.
+
+## Red team (M10)
+
+M10 attacks the guarantees the invariants tables above state.
+[`threat-model.md`](threat-model.md) names the attacker, lists each
+guarantee once with where it is stated, what enforces it and which brief
+attacks it, draws the trust boundaries, and holds the accepted risks, the
+severity scale and how a finding is proven and kept. The nine briefs,
+each a session of its own, are in [`redteam/briefs/`](redteam/briefs/):
+
+| Brief | Attacks |
+| --- | --- |
+| [1](redteam/briefs/1-capabilities.md) | capability confusion: rights, data words, guards, lookup depth, the servers' slot tables |
+| [2](redteam/briefs/2-revoke-delete.md) | revoke and delete with IPC queued, preemption and nested finalisation |
+| [3](redteam/briefs/3-untyped-retype.md) | untyped and retype: overlap, alignment, arithmetic, device and kernel memory |
+| [4](redteam/briefs/4-address-spaces.md) | address spaces: aliases, tables in use, rights, stale translations |
+| [5](redteam/briefs/5-entry-exit.md) | entry and exit: `sysretq`, `swapgs`, the IST stacks, flags, SMEP and SMAP |
+| [6](redteam/briefs/6-syscall-fuzzer.md) | system-call arguments: the host and ring-3 fuzzers and their million invocations |
+| [7](redteam/briefs/7-interrupts-ports-dma.md) | interrupts, I/O ports and DMA, a hostile device and the wire |
+| [8](redteam/briefs/8-hyperv.md) | the Hypervisor capability, the SynIC and a hostile VMBus host |
+| [9](redteam/briefs/9-scheduler.md) | the scheduler: the MCP ceiling, time slices, the cancel loops' worst case |
+
+Each finding is written up in `redteam/m10-<name>.md` and each brief's
+report in `redteam/m10-brief-<n>.md`.
 
 ## Open questions
 
