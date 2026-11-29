@@ -165,3 +165,20 @@ does. `redteam-tlb` has never run on Hyper-V.
 - The report `docs/redteam/m10-brief-4.md` names the commit, the
   guarantees attacked, what held and by which test, the findings, and
   what was left untried and why.
+
+## After the run
+
+Brief 4 ran at `c043e6c` and found nothing on QEMU and the host; its
+report is [`m10-brief-4.md`](../m10-brief-4.md). Attacks 1 and 2 wait
+for the owner's Hyper-V run. Its notes on this brief:
+
+- **Attack 3** has the two Unmaps the other way round: a table's own
+  Unmap empties it; its parent's Unmap or deletion is what leaves it
+  unreachable with its entries.
+- **Attack 6**: `USER_TOP - 0x20_0000` is not 2 MiB-aligned, so it is an
+  `AlignmentError`, not a range case; the highest 2 MiB frame that maps
+  is at `0x7FFF_FFC0_0000`. And `0xFFFF_FFFF_FFE0_0000` cannot wrap: the
+  check, `vaddr > USER_TOP - size`, never adds the size.
+- **Attack 7**: a VSpace slot holds a PML4 or nothing. `TCB_Configure`
+  and `TCB_SetSpace` refuse anything else, and only CNodes and TCBs
+  become Zombies.

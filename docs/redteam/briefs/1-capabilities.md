@@ -180,3 +180,21 @@ differential check of decoded invocation sequences against `model/`
 - The report `docs/redteam/m10-brief-1.md` names the commit, the
   guarantees attacked, what held and by which test, the findings, and
   what was left untried and why.
+
+## After the run
+
+Brief 1 ran at `f9cd8ab` and found nothing; its report is
+[`m10-brief-1.md`](../m10-brief-1.md). Its notes on this brief:
+
+- **Attack 10's Rotate of endpoint copies** cannot happen: Rotate applies
+  Mutate's data word to both capabilities it moves, and an endpoint or
+  notification refuses every word, 0 included (abi, "Capability data").
+  The test rotates another object's copies among the endpoint's, and
+  checks that a Rotate of endpoints is refused.
+- **Attack 3's root slot "holding a Zombie, an endpoint or nothing"**
+  cannot be reached for a running thread: `TCB_Configure` and
+  `TCB_SetSpace` install only a CNode. Only a dead TCB's slot 0 can hold a
+  Zombie. `InvalidRoot` is covered on the host.
+- **R16's re-test** (attack 6): servers do hold unbadged capabilities they
+  can mint from, their receive endpoints. What holds is that none of them
+  has Write, so no badge a server mints can send.

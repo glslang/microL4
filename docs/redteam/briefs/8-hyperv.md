@@ -177,3 +177,24 @@ offer wins. Nothing has run `vmcall` or touched a synthetic MSR from ring
 - The report `docs/redteam/m10-brief-8.md` names the commit, the
   guarantees attacked, what held and by which test, the findings, the R4
   re-test, and what was left untried and why.
+
+## After the run
+
+Brief 8 ran at `9b93f1f` and found one low finding, accepted; its report
+is [`m10-brief-8.md`](../m10-brief-8.md). `redteam-hyperv` waits for the
+owner's Hyper-V run. Its notes on this brief:
+
+- **"Make `vmbus` or `netvsc` crash ... on what a hostile VMBus host
+  sends"**, and attack 6's "never panic": the design has both stop on
+  purpose on a host that refuses them (`vmbus` when the host takes none
+  of its versions or fails 20 posts, `netvsc` on a refused setup step or
+  `SignalEvent`), which is the host denying service. The threat model's
+  "Out of scope" now allows a driver to stop on a host that refuses it.
+  Attack 6's rescind of `netvsc`'s channel mid-traffic is the finding: it
+  ends `netvsc` at its next signal with no refusal
+  ([`m10-netvsc-rescind-panic.md`](../m10-netvsc-rescind-panic.md),
+  [R25](../../threat-model.md#accepted-risks)).
+- **Attack 3's "fewer registers than `3 + ceil(size / 8)`"** is
+  `TruncatedMessage` only after the three value checks: a size of 241
+  with no payload is `InvalidArgument(2)`, in the order the abi's table
+  gives.

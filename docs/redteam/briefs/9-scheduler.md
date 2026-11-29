@@ -151,3 +151,22 @@ that receives another's TCB capability is the case to look for.
 - The report `docs/redteam/m10-brief-9.md` names the commit, the
   guarantees attacked, what held and by which test, the findings, the
   measurements, and what was left untried and why.
+
+## After the run
+
+Brief 9 ran at `13aac47` and found one medium finding, fixed; its report
+is [`m10-brief-9.md`](../m10-brief-9.md). Its images wait for the owner's
+Hyper-V run. Its notes on this brief:
+
+- **Attack 2's "R6 expects A to take nearly all"**: yielding before each
+  tick alone took 77 to 79% under TCG, against its peer's 18%. Nearly
+  all comes with a higher thread's help: a thread that calls a server
+  one priority up before each tick took 56 to 58%, and its peer 0.9 to
+  1.5%, waiting up to a second, since the server's reply runs the caller
+  ahead of its peer by the tie rule. T2's bound does not hold for that
+  peer. The threat model's R6 and T2 now say so.
+- **Attacks 4 and 5** look for long stretches in single operations. The
+  one found was in every exit: every xtask kernel, the release kernel
+  included, has debug assertions, and each exit's `sched::check_exit`
+  walked every queued thread (T4, medium; fixed in `01537bc`,
+  [`m10-exit-check-walk.md`](../m10-exit-check-walk.md)).

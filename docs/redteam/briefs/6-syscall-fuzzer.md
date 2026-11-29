@@ -361,3 +361,24 @@ whether it is worth building and says why in the report.
   the findings, and what the fuzzers cannot reach (the Hypervisor
   invocations on QEMU, IRQControl and IOPortControl issues, which only
   the host fuzzer covers).
+
+## After the run
+
+Brief 6 ran at `f9cd8ab` and found nothing; its report is
+[`m10-brief-6.md`](../m10-brief-6.md). Its notes on this brief:
+
+- **The estimate of 10,000 to 20,000 invocations a second** holds only
+  for cargo's release profile (22,893). The scenarios boot dev-profile
+  builds, whose debug assertions and unoptimised user code gave 3,273 to
+  4,032 a second on either kernel, two QEMUs at once. 100,000 a seed
+  still fits a boot (about 30 s).
+- **"`CPtr` `n << 8` is slot `n`"** holds only for a slot without a
+  CNode: a CNode there takes the low 8 bits on. So C in slot 1 is
+  reachable only as `0x101` through a guard-0 copy, which both fuzzers
+  use.
+
+Since then, brief 9's fix (`01537bc`) changed one statement of "How 'no
+kernel panic' is checked": the whole `sched::check_exit` runs at every
+exit in the selftest kernel only, and every kernel built with debug
+assertions runs the constant-time `sched::check_exit_current`
+([`m10-exit-check-walk.md`](../m10-exit-check-walk.md)).
