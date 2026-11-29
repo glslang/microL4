@@ -129,11 +129,15 @@ does. `redteam-tlb` has never run on Hyper-V.
    Check physical identity instead: once `test=tui` and `test=net` have
    set up, take `Frame_GetAddress` (M9) of every frame capability root
    mapped into a server, copies included, and of every frame root keeps
-   mapped itself, and require each physical page to appear in one VSpace
-   only, writable in at most one, but for the frame queues' frame (mapped
-   in the driver and, as a copy, in `net`, by design); then show a copy
-   of a server's data frame mapped into a second VSpace is caught by the
-   check. Cover every server's data, stack and IPC buffer frames, term's
+   mapped itself, and require of each physical page: if it is mapped
+   writable anywhere, it is mapped in that one VSpace only, but for the
+   frame queues' frame (mapped writable in the driver and, as a copy, in
+   `net`, by design). Pages mapped only read-only may appear in many
+   VSpaces: root's image text and read-only data are, by design, its own
+   frames copied with Read and mapped read-only (text executable) into
+   every server (`servers.rs`, `Role::Text` and `Role::ReadOnly`). Then
+   show a copy of a server's data frame mapped into a second VSpace, read
+   only or writable, is caught by the check. Cover every server's data, stack and IPC buffer frames, term's
    framebuffer frames and the device frames. (Codex found this
    gap on PR #11, at the start of M10.)
 
