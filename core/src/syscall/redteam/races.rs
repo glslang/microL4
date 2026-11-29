@@ -269,7 +269,23 @@ fn dead_names_nothing(w: &World) -> Result<(), String> {
     let mut every: BTreeSet<TcbRef> = w.fixed.iter().copied().collect();
     every.extend((0..4).map(|i| TcbRef::new(EXTRA_TCBS + (i << TCB_BITS)).unwrap()));
     every.extend(arena_tcbs(w));
-    for &t in &every {
+    every.extend(alive.iter().copied());
+    dead_threads_are_clean(w, &alive, &every, &eps, &ntfns)
+}
+
+/// The thread half of [`dead_names_nothing`], over the threads `every`
+/// whose memory is still theirs: each one `alive` does not hold is
+/// `Inactive`, unqueued, unbound and without a fault; each live one is
+/// blocked only on, and bound only to, an object a capability names.
+fn dead_threads_are_clean(
+    w: &World,
+    alive: &BTreeSet<TcbRef>,
+    every: &BTreeSet<TcbRef>,
+    eps: &BTreeSet<u64>,
+    ntfns: &BTreeSet<u64>,
+) -> Result<(), String> {
+    let k = &w.k;
+    for &t in every {
         let state = k.state(t);
         if !alive.contains(&t) {
             if state != ThreadState::Inactive
@@ -1380,4 +1396,91 @@ fn a_thread_deletes_its_own_last_tcb_capability_from_its_own_cspace() {
             break;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// K13 and M14 under brief 6's random calls
+// ---------------------------------------------------------------------------
+
+/// Whether a live capability other than an untyped, a reply capability or
+/// a Zombie names memory at `addr`: a dead TCB's memory reused.
+fn reused(w: &World, l: &Live, addr: u64) -> bool {
+    l.slots.iter().any(|&s| {
+        let c = w.cap(s);
+        !matches!(
+            c.cap_type(),
+            CapType::Null
+                | CapType::Untyped
+                | CapType::Reply
+                | CapType::Zombie
+                | CapType::IrqControl
+                | CapType::IoPortControl
+                | CapType::IrqHandler
+                | CapType::IoPort
+                | CapType::Hypervisor
+        ) && c.object() <= addr
+            && addr < c.object() + (1 << c.size_bits())
+    })
+}
+
+/// Brief 6's random system calls, with [`dead_names_nothing`]'s checks
+/// after every step over every TCB the run has seen, until its memory is
+/// used again: no queue, binding, reply capability, scheduler queue or
+/// `current` names a finalised thread, and no thread waits on or is bound
+/// to an object no capability names. The default run is short; with
+/// `REDTEAM_SEEDS=<n>`, `n` seeds of 100,000 steps.
+#[test]
+#[cfg_attr(miri, ignore = "a long random search")]
+fn random_calls_leave_nothing_naming_the_dead() {
+    let seeds: Option<u64> = std::env::var("REDTEAM_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let (n, steps) = seeds.map_or((3, 6000), |n| (n, 100_000));
+    // Steps that ended with a dead thread to check.
+    let mut with_dead = 0;
+    for seed in 101..101 + n {
+        let mut r = Rng(seed);
+        let mut done = 0;
+        while done < steps {
+            let mut w = World::new(seed % 2 == 0);
+            let mut seen: BTreeSet<TcbRef> = w.fixed.iter().copied().collect();
+            for i in 0..EPOCH.min(steps - done) {
+                let step = done + i;
+                if let Err(e) = w.step(&mut r).and_then(|()| w.check(step)) {
+                    panic!("seed {seed}, step {step}: {e}");
+                }
+                let l = live(&w);
+                let alive = threads_of(&w);
+                seen.extend(alive.iter().copied());
+                seen.retain(|t| alive.contains(t) || !reused(&w, &l, t.get()));
+                if seen.len() > alive.len() {
+                    with_dead += 1;
+                }
+                let caps = |ty| {
+                    l.slots
+                        .iter()
+                        .map(|&s| w.cap(s))
+                        .filter(|c| c.cap_type() == ty)
+                        .map(|c| c.object())
+                        .collect::<BTreeSet<u64>>()
+                };
+                let (eps, ntfns) = (caps(CapType::Endpoint), caps(CapType::Notification));
+                let current = w.k.scheduler().current();
+                let res = dead_threads_are_clean(&w, &alive, &seen, &eps, &ntfns).and_then(|()| {
+                    match current {
+                        Some(c) if !alive.contains(&c) => Err(format!("current {c:x?} is dead")),
+                        _ => Ok(()),
+                    }
+                });
+                if let Err(e) = res {
+                    panic!("seed {seed}, step {step}: {e}");
+                }
+                if w.dead {
+                    break;
+                }
+            }
+            done += EPOCH;
+        }
+    }
+    std::println!("{n} seeds of {steps}: {with_dead} steps ended with a dead thread to check");
 }
