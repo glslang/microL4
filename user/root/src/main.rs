@@ -112,7 +112,9 @@ fn main(bi: &'static BootInfo) -> ! {
     let test = cmdline::value(bi.cmdline(), "test");
     // A kernel without `debug` has no DebugPutChar: test=release and
     // test=release_fault print only once console runs.
-    if !matches!(test, Some("release" | "release_fault")) {
+    // Nor has the fuzzer's release seed (`fuzz.release=1`).
+    let release_fuzz = cmdline::value(bi.cmdline(), "fuzz.release") == Some("1");
+    if !matches!(test, Some("release" | "release_fault")) && !release_fuzz {
         summary(bi);
     }
     match test {

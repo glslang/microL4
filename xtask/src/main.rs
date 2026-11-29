@@ -43,6 +43,11 @@ commands:
                     the host render's (Source: microL4 host render),
                     which only MICROL4_BLESS=1 cargo test -p xtask
                     tui_screendumps writes
+  fuzz [--seeds <a>-<b>] [--count <n>] [--kernel release] [--release]
+                    the M10 fuzzer campaign: test=redteam-fuzz, one
+                    scenario a seed (default seeds 1-10 at 100000
+                    invocations each, the million), two at a time, logs in
+                    target/xtask/scenarios/fuzz-<seed>/; no host tests
   clippy            clippy with -D warnings on every crate and target
   gdb               boot under QEMU paused, with GDB attached
   acpidump [-- <qemu args>]
@@ -58,6 +63,8 @@ options:
                     (image defaults to test=hello, run and gdb to none)
   --kernel <name>   the kernel image, run and gdb boot: selftest (the
                     default), or release, built without features
+  --seeds <a>-<b>   the seeds fuzz runs
+  --count <n>       invocations a fuzz seed makes
   --out <file>      where acpidump writes the dump
   --from-log <file> the COM1 log acpidump reads instead of booting QEMU
 ";
@@ -71,6 +78,8 @@ struct Options {
     from_log: Option<PathBuf>,
     bless: bool,
     nic: bool,
+    seeds: Option<(u64, u64)>,
+    count: Option<u64>,
     rest: Vec<String>,
 }
 
@@ -85,6 +94,8 @@ fn parse_args() -> Result<Options> {
         from_log: None,
         bless: false,
         nic: false,
+        seeds: None,
+        count: None,
         rest: Vec::new(),
     };
     while let Some(a) = args.next() {
@@ -102,6 +113,16 @@ fn parse_args() -> Result<Options> {
             }
             "--bless" => opts.bless = true,
             "--nic" => opts.nic = true,
+            "--seeds" => {
+                let v = args.next().ok_or("--seeds needs <a>-<b>")?;
+                let (a, b) = v.split_once('-').unwrap_or((&v, &v));
+                let (a, b) = (a.parse()?, b.parse()?);
+                if a > b {
+                    return Err(format!("--seeds {v}: empty").into());
+                }
+                opts.seeds = Some((a, b));
+            }
+            "--count" => opts.count = Some(args.next().ok_or("--count needs a number")?.parse()?),
             "--" => opts.rest.extend(args.by_ref()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}").into()),
             _ => opts.rest.push(a),
@@ -191,6 +212,10 @@ fn dispatch(opts: &Options) -> Result<ExitCode> {
             return qemu::run_gdb(&disk, art.kernel(kernel)?, &dir);
         }
         "test" => return test(profile, &opts.rest, opts.bless),
+        "fuzz" => {
+            let (a, b) = opts.seeds.unwrap_or((1, 10));
+            return fuzz(profile, kernel, a..=b, opts.count.unwrap_or(100_000));
+        }
         "acpidump" => {
             return acpidump::run(
                 profile,
@@ -283,6 +308,69 @@ fn test(profile: compile::Profile, only: &[String], bless: bool) -> Result<ExitC
     })
 }
 
+/// The scenario `cargo xtask fuzz` runs for one seed
+/// (`docs/threat-model.md`, "The fuzzer campaign needs one xtask
+/// command"): `test=redteam-fuzz` with the seed and count, the start and
+/// end lines, no `KERNEL PANIC` or `TEST FAIL`, and the success exit; on
+/// the release kernel W prints through COM1's IOPort (`fuzz.release=1`).
+fn fuzz_scenario(seed: u64, count: u64, kernel: Kernel) -> String {
+    let release = kernel == Kernel::Release;
+    let mut s = format!(
+        "cmdline: test=redteam-fuzz fuzz.seed={seed} fuzz.count={count}{}\n",
+        if release { " fuzz.release=1" } else { "" }
+    );
+    if release {
+        s.push_str("kernel: release\n");
+    }
+    s.push_str(&format!(
+        "forbid: KERNEL PANIC\nforbid: TEST FAIL\n\
+         expect: redteam: fuzz: seed {seed}: {count} invocations in epochs of\n\
+         expect: redteam: fuzz: seed {seed}: {count} invocations,\n\
+         expect: TEST PASS\nexit: success\n"
+    ));
+    s
+}
+
+/// `cargo xtask fuzz`: the fuzzer's seeds, each a scenario of its own
+/// under the 60-second limit, through the same `scenario::run_all`; no
+/// host tests.
+fn fuzz(
+    profile: compile::Profile,
+    kernel: Kernel,
+    seeds: std::ops::RangeInclusive<u64>,
+    count: u64,
+) -> Result<ExitCode> {
+    let scenarios = seeds
+        .map(|seed| scenario::parse(&format!("fuzz-{seed}"), &fuzz_scenario(seed, count, kernel)))
+        .collect::<Result<Vec<_>>>()?;
+    let art = compile::build(profile, &[Kernel::Selftest, Kernel::Release])?;
+    let goldens = scenario::Goldens {
+        dir: root().join("tests/qemu/golden"),
+        bless: false,
+        qemu: qemu::version()?,
+    };
+    let results = scenario::run_all(&scenarios, &art, &xtask_dir().join("scenarios"), &goldens);
+    let failed: Vec<&str> = results
+        .iter()
+        .filter(|r| !r.passed)
+        .map(|r| r.name.as_str())
+        .collect();
+    println!(
+        "\nfuzz: {} seeds of {count} invocations: {} passed, {} failed",
+        results.len(),
+        results.len() - failed.len(),
+        failed.len()
+    );
+    if !failed.is_empty() {
+        println!("failed: {}", failed.join(", "));
+    }
+    Ok(if failed.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 /// The workspace root.
 pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -344,4 +432,24 @@ pub fn output(cmd: &mut Command) -> Result<String> {
         .into());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod fuzz_tests {
+    use super::*;
+
+    #[test]
+    fn the_fuzz_scenarios_parse_with_their_checks() {
+        for kernel in [Kernel::Selftest, Kernel::Release] {
+            let s = scenario::parse("fuzz-7", &fuzz_scenario(7, 100_000, kernel)).unwrap();
+            assert_eq!(s.kernel, kernel);
+            assert!(s.cmdline.contains("fuzz.seed=7 fuzz.count=100000"));
+            assert_eq!(
+                s.cmdline.contains("fuzz.release=1"),
+                kernel == Kernel::Release
+            );
+            assert_eq!(s.forbid, ["KERNEL PANIC", "TEST FAIL"]);
+            assert_eq!(s.steps.len(), 3);
+        }
+    }
 }

@@ -1,0 +1,10 @@
+# M10 brief 6: the ring-3 system-call fuzzer, one seed of 20,000
+# invocations (user/root/src/redteam/fuzz.rs). `cargo xtask fuzz` runs the
+# million.
+cmdline: test=redteam-fuzz fuzz.seed=1 fuzz.count=20000
+forbid: KERNEL PANIC
+forbid: TEST FAIL
+expect: redteam: fuzz: seed 1: 20000 invocations in epochs of 5000
+expect: redteam: fuzz: seed 1: 20000 invocations,
+expect: TEST PASS
+exit: success

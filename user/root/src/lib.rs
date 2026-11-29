@@ -12,5 +12,6 @@ extern crate std;
 
 pub mod check;
 pub mod flood;
+pub mod fuzz;
 pub mod network;
 pub mod process;
