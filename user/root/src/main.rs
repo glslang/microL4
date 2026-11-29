@@ -114,7 +114,9 @@ fn main(bi: &'static BootInfo) -> ! {
     // test=release_fault print only once console runs.
     // Nor has the fuzzer's release seed (`fuzz.release=1`).
     let release_fuzz = cmdline::value(bi.cmdline(), "fuzz.release") == Some("1");
-    if !matches!(test, Some("release" | "release_fault")) && !release_fuzz {
+    // Nor has brief 9's release run (`sched.release=1`).
+    let release_sched = cmdline::value(bi.cmdline(), "sched.release") == Some("1");
+    if !matches!(test, Some("release" | "release_fault")) && !release_fuzz && !release_sched {
         summary(bi);
     }
     match test {

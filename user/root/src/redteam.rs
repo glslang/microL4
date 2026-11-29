@@ -48,6 +48,10 @@
 //! - `test=redteam-hyperv` ([`hyperv`]), the M10 brief 8's: `vmcall`,
 //!   `vmmcall` and every synthetic MSR from ring 3, and on Hyper-V the
 //!   SynIC frames as IPC buffers and the Hypervisor capability's narrowing.
+//! - `test=redteam-sched` ([`sched`]), the M10 brief 9's: the MCP
+//!   ceiling, time shares at one priority (R6 and T2), the cancel loops'
+//!   worst case and the other long stretches, timed by a PIT-woken thread
+//!   (R2, T4), and no livelock under a PIT at its fastest.
 //!
 //! Every other test ends with `TEST PASS` and `DebugHalt(0)`, or `TEST FAIL`.
 
@@ -63,6 +67,7 @@ mod paging;
 mod probes;
 mod races;
 mod retype;
+mod sched;
 mod vector;
 mod vm;
 
@@ -194,6 +199,7 @@ pub fn run(bi: &'static BootInfo, name: &str) -> ! {
         "redteam-paging-servers" => pages::run(bi),
         "redteam-races" => races::run(bi),
         "redteam-hyperv" => hyperv::run(bi),
+        "redteam-sched" => sched::run(bi),
         other => fail!("unknown red-team test {other:?}"),
     }
 }

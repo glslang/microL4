@@ -1,0 +1,31 @@
+# M10 red team, brief 9: the scheduler attacked from ring 3
+# (user/root/src/redteam/sched.rs). The MCP ceiling at its edges; time
+# shares at one priority for two spinners, a thread that yields before
+# each tick and one that calls a higher server before each tick (R6), a
+# Call pair, a Yield loop and a notification ping-pong beside a spinner
+# (T2); then, timed by a thread the PIT wakes at about 1 kHz, the cancel
+# loops over every TCB the largest untyped holds (R2, T4), a revoke of
+# them, a 64 MiB reset, fully mapped paging structures deleted and
+# 120-word IPC with three capabilities (T4, K10); and a reset and a
+# revoke that finish under the PIT at its fastest (no livelock). The
+# lines print the measurements; TCG's timings show only their shape.
+cmdline: test=redteam-sched sched.tcbs=8192
+exit: success
+expect: microL4 kernel
+expect: root: cmdline "test=redteam-sched sched.tcbs=8192"
+expect: redteam: sched: MCP ceiling: SetPriority, SetMCPriority and SetSchedParams refuse
+expect: redteam: sched: shares: two spinners:
+expect: redteam: sched: R6: the yielding thread took
+expect: redteam: sched: 2000 Calls of 120 words and 3 capabilities
+expect: redteam: sched: deleting a PML4 with 256 PDPTs mapped:
+expect: redteam: sched: cancel loops:
+expect: redteam: sched: CancelBadgedSends of a badge none sent
+expect: redteam: sched: deleting an endpoint's last capability (cancel_all_ipc)
+expect: redteam: sched: deleting a notification's last capability (cancel_all_signals)
+expect: redteam: sched: a retype that resets the whole untyped
+expect: redteam: sched: no livelock:
+expect: redteam: sched: every scheduler attack ran to its end
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB
+forbid: KERNEL PANIC
+forbid: TEST FAIL
