@@ -408,6 +408,24 @@ $expect = [ordered]@{
         'redteam: entry: lar, lsl, verr and verw on 0x0 to 0x4f: 8 visible',
         'redteam: entry: flags: phase 2:', 'redteam: entry: every entry and exit attack held',
         'TEST PASS'
+    # Brief 4 (docs/redteam/m10-brief-4.md). redteam-paging-servers starts
+    # vmbus, netvsc and net, so the VM's adapter must be on the switch
+    # (New-L4Switch.ps1, "At M9"); its image carries the M9 run's net.ip.
+    'redteam-tlb' = 'boot: entering the root task',
+        'redteam: tlb: after Frame_Unmap, a read', 'redteam: tlb: after PDPT_Unmap, a read',
+        'redteam: tlb: after a revoke and reuse of its untyped, a read',
+        'redteam: tlb: after Frame_Unmap of a 2 MiB frame, a read',
+        'redteam: tlb: after Frame_Remap of a 2 MiB frame to read-only, a write', 'TEST PASS'
+    'redteam-paging' = 'boot: entering the root task',
+        "redteam: paging: the reused structure's 1024 words are as written",
+        'redteam: paging: two VSpaces, one address: each thread sees its own frame',
+        'redteam: paging: no translation survived a VSpace switch',
+        'redteam: paging: the loaded PML4 deleted under two threads: the kernel survived',
+        'TEST PASS'
+    'redteam-paging-servers' = 'boot: entering the root task', 'vmbus: netvsc channel',
+        'each checked live; every page mapped writable is in one VSpace',
+        'redteam: pages: only VSpace', "mapped read-only in root's VSpace: caught",
+        'redteam: pages: I2 holds by physical identity', 'TEST PASS'
 }
 $failed = @()
 foreach ($test in $expect.Keys) {
@@ -425,6 +443,9 @@ finding, handled then. Besides that, each settles:
 | Test | Brief | What to record from the log | What it settles |
 | --- | --- | --- | --- |
 | `redteam-exceptions` | 5 | probes 37 to 43, 48 to 50 and 52 (the 11 `retfq` and `iretq` probes QEMU 8.2 stops at a SMAP `#PF`, `label 5, 0x0/0x1`): `label 3, 0xd/<selector>`, the CPU's `#GP` on the selector, and probe 53's `iretq` to kernel text a fetch VMFault (`label 5, 0x1/0x15`); probe 10: `label 3, 0x1/0x0`, `int1` as `#DB` (QEMU gives `#UD`, `0x6`); probes 18, 19, 52 and 54 (non-canonical data, stack and RIP): `0xd` or `0xc` where QEMU gives a `#PF`; probe 68 (`#XM`) and 69, 71, 72 (MXCSR reserved bits): `0x13` and `0xd` where QEMU raises nothing | the 11 SMAP probes and `int1` left open by `STATUS.md`; whether a real CPU agrees with every `Expect` that allows two outcomes |
+| `redteam-tlb` | 4 | every `after ...: a read (write) of ... faults` line, eleven of them, and the two 2 MiB ones above all | the M5 red team's stale-translation test on a real TLB for the first time: every unmap, remap, delete and revoke flushes before the next user instruction (M10), and `invlpg` of a 2 MiB page's address drops its large-page entry (H5), which no CPU had checked |
+| `redteam-paging` | 4 | the four `unmapped, revoked and retyped as frames full of PTEs` (and `PDEs`) fault lines, each `fsr 0x4` or `0x6`, and both `1024 words are as written` lines; the three `two VSpaces, one address` rounds and `no translation survived a VSpace switch`; the rest as on QEMU (`tests/qemu/redteam-paging.scenario`) | that a table's Unmap leaves no paging-structure cache entry behind, so a walk never reads or sets accessed and dirty bits in a table's reused memory (design, "TLB maintenance"); that no user leaf is global (M2, M6), as a CR3 write at the switch drops it; neither can fail under TCG |
+| `redteam-paging-servers` | 4 | the mapping count (QEMU: 2496 in 7 VSpaces), `only VSpace <n> maps the framebuffer`, both `caught` lines | I2 with Hyper-V's servers: the SynIC frames in vmbus alone, netvsc's channel and monitor frames in netvsc alone, the frame queues' frame in netvsc and net only, none writable anywhere else |
 | `redteam-movss` | 5 | the five probe lines; the same as at the M5 check (`docs/redteam/m5-movss-db.md`) | that the M5 fix still holds on the M10 tree |
 | `redteam-entry` | 5 | the `CPU vendor` line (AMD's `sysretq` keeps SS's hidden attributes; a 64-bit thread does not notice); `cpu: meltdown:` (R1); the last page's `mov ss; syscall` and `mov ss; int3` lines (`0x1` at `0x7fffffffeffe` on QEMU; on a CPU `0x1` at `0x7ffffffff000` or a VMFault there for the first, `0x3` at `0x7ffffffff000` for the second, after the ring-0 `#DB` the kernel returns from); probes 0 to 3 and 23 (`pop ss`, and `mov ss` with TF before a `#PF`, `int 0x30`, an `iretq` into `syscall` with RSP 2^47, and `sysenter`): any vector, but a `fatal trap` at a stub other than `trap_vector_03` means the CPU delivered the deferred `#DB` there; probe 3 gets past its `iretq` only on a CPU, and must end `0x1` or `0x3` with `rsp 0x0`; the `XCR0 reads` line and probes 11, 12 and 14 (AVX, `vzeroupper`, `xgetbv 1`); `flags: phase 2`'s single steps, each a ring-3 `#DB` on IST4 and every 128th a stepped `syscall` whose `#DB` the kernel takes and returns from at `syscall_entry` | the deferred single steps of brief 5 attack 3 before a fault, a device vector's `#GP` and `sysenter`, which QEMU never defers; K2 at the last page on a CPU; K5's ring-0 `#DB` at `syscall_entry` thousands of times; the CPU vendor for R8 |
 

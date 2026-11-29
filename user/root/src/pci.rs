@@ -25,10 +25,13 @@ use libsys::bootinfo::{CAP_INIT_VSPACE, CAP_IRQ_CONTROL, Ecam as EcamRange};
 use libsys::device::{Msi, irq_control_get_msi};
 use libsys::mem::{Mmio, Regs};
 use libsys::objects::{CarveError, Carver};
-use libsys::vspace::{self, HUGE_PAGE, PAGE, READ_WRITE, Table, UNCACHED};
+use libsys::vspace::{HUGE_PAGE, PAGE, READ_WRITE, Table, UNCACHED};
 use libsys::{BootInfo, CPtr, Error, Ipc, ObjectAlloc, ObjectType, Slot, println};
 
 use crate::fail;
+// `libsys::vspace`, with `frame_map` and `frame_unmap` recorded for
+// `test=redteam-paging-servers` (M10 brief 4).
+use crate::redteam::pages::vspace;
 
 /// Where root maps ECAM in its own VSpace: the 2 MiB frame that holds bus
 /// `b` at `WINDOW` + (its address - the segment's base rounded down to 2

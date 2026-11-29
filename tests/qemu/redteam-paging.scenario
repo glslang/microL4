@@ -1,0 +1,45 @@
+# M10 red team, brief 4 (user/root/src/redteam/paging.rs): the paging rules
+# from ring 3. A prober thread in the root task's VSpace (no CR3 write
+# between the root task's change and its access) and threads in small
+# VSpaces of their own touch what the root task maps and unmaps.
+# 1. Stale paging-structure caches: a page table, then a page directory,
+#    unmapped after a walk through it, its untyped revoked and retyped as
+#    frames full of entries that would map a frame of ours: the old address
+#    faults and no accessed or dirty bit appears.
+# 2. Global entries: two VSpaces map different frames at one address,
+#    threads of each alternate, each sees its own frame, and an address only
+#    one maps faults in the other.
+# 3. Aliases: a 2 MiB frame and a page table never share an entry; Copy and
+#    Mint refuse table capabilities; copies of a mapped frame, here and in
+#    another VSpace, unmap and delete one by one.
+# 4. Relocation: mapped frames and tables moved, mutated, swapped and
+#    Zombie-swapped, then unmapped through their new slots; the untyped
+#    revoked and reused.
+# 5. The range's edges, rights never widened, and the cache types of RAM
+#    and device frames.
+# 6. TCB_Configure refuses a non-PML4 VSpace; a thread whose VSpace was
+#    revoked, and two threads whose loaded PML4 one of them deletes, fault
+#    on their next fetch.
+# QEMU's TCG cannot fail parts 1 and 2: the M10 Hyper-V image carries them.
+cmdline: test=redteam-paging
+exit: success
+expect: root: cmdline "test=redteam-paging"
+expect: redteam: paging: a page table unmapped, revoked and retyped as frames full of PTEs: a read
+expect: redteam: paging: the reused structure's 1024 words are as written
+expect: redteam: paging: a page directory unmapped, revoked and retyped as frames full of PDEs: a read
+expect: redteam: paging: the reused structure's 1024 words are as written
+expect: redteam: paging: two VSpaces, one address: each thread sees its own frame
+expect: redteam: paging: no translation survived a VSpace switch
+expect: redteam: paging: a 2 MiB frame and a page table never share an entry
+expect: redteam: paging: Copy and Mint refuse every table capability
+expect: redteam: paging: CNode_Delete of VSpace B's copy: a read
+expect: redteam: paging: moved, mutated, rotated and Zombie-swapped mappings unmap from where they are
+expect: redteam: paging: the range's edges hold for 4 KiB, 2 MiB and the tables
+expect: redteam: paging: Map, Remap and execute never widen a capability's rights
+expect: redteam: paging: a device frame maps only uncached or write-combining
+expect: redteam: paging: a thread whose VSpace was revoked faults on its first fetch
+expect: redteam: paging: the loaded PML4 deleted under two threads: the kernel survived
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB
+forbid: TEST FAIL
+forbid: KERNEL PANIC

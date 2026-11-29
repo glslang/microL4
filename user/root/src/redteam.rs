@@ -34,6 +34,12 @@
 //!   instructions on every selector, selectors across a switch (R8), and
 //!   flags toggled under timer ticks and single steps with a GS base on a
 //!   fake per-CPU area.
+//! - `test=redteam-paging` ([`paging`]), the M10 brief 4's: stale
+//!   paging-structure caches and global entries (which only a real TLB can
+//!   fail), aliases, relocated mappings, the range's edges, rights and cache
+//!   types, and threads whose VSpace dies under them; and
+//!   `test=redteam-paging-servers` ([`pages`]): every page mapped writable
+//!   in the servers' VSpaces is in one VSpace only, by physical address.
 //!
 //! Every other test ends with `TEST PASS` and `DebugHalt(0)`, or `TEST FAIL`.
 
@@ -42,6 +48,8 @@ mod entry;
 mod fuzz;
 mod ipc;
 mod irq;
+pub(crate) mod pages;
+mod paging;
 mod probes;
 mod retype;
 mod vm;
@@ -168,6 +176,8 @@ pub fn run(bi: &'static BootInfo, name: &str) -> ! {
         "redteam-caps" => caps::run(bi),
         "redteam-caps-servers" => caps::servers(bi),
         "redteam-entry" => entry::run(bi),
+        "redteam-paging" => paging::run(bi),
+        "redteam-paging-servers" => pages::run(bi),
         other => fail!("unknown red-team test {other:?}"),
     }
 }
