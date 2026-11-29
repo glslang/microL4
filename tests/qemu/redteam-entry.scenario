@@ -25,7 +25,8 @@ expect: redteam: entry: last page: syscall Yield at 0x7fffffffeffe: VMFault at 0
 expect: redteam: entry: last page: 21 cases, none faulted in ring 0
 expect: redteam: entry: writers: RFLAGS with each of 64 bits ran as (v & 0xcd5) | 0x202
 expect: redteam: entry: writers: ReadRegisters gives RSP 0x800000000000; CopyRegisters gives RSP 0x0
-expect: redteam: entry: int n: every vector 0 to 255 gave #GP with code 8n + 2, but int 3 #BP
+# int n's line, without its '#' words (" #" starts a comment).
+expect: GP with code 8n + 2, but int 3
 expect: redteam: entry: 24 probes in thread
 expect: redteam: entry: XCR0 reads 0x0:0x3 from ring 3
 expect: redteam: entry: lar, lsl, verr and verw on 0x0 to 0x4f: 8 visible
