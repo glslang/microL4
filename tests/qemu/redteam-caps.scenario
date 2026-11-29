@@ -1,0 +1,27 @@
+# M10 red team, brief 1 (docs/redteam/briefs/1-capabilities.md;
+# user/root/src/redteam/caps.rs): capability confusion from ring 3. A
+# live chain of 4,092 untyped copies reaches depth 4093; objects retyped
+# two levels further sit at 4095, the limit, and Copy, Mint, Retype,
+# TCB_Configure, TCB_SetSpace, TCB_SetIPCBuffer,
+# IRQHandler_SetNotification and an IPC transfer of them are refused while
+# the same paths one level up work; one CNode_Revoke deletes the chain.
+# Then rights (CancelBadgedSends with three of four rights, rights words
+# with bits 4 to 63, no Call without Grant or GrantReply, no signal
+# without Write, no bind, poll or Recv without Read: cap faults), slot
+# arguments' depths and guards through two levels, TCB slots (wrong
+# types, a CSpace whose guard fails every lookup stops its thread after
+# one call, binding one to one), and finalisation (only the last of
+# interleaved copies releases a waiter).
+cmdline: test=redteam-caps
+exit: success
+expect: root: cmdline "test=redteam-caps"
+expect: redteam: caps: depth chain: 4092 live copies to 4093
+expect: redteam: caps: transfer:
+expect: redteam: caps: rights:
+expect: redteam: caps: lookups:
+expect: redteam: caps: TCB slots:
+expect: redteam: caps: finalisation:
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB
+forbid: TEST FAIL
+forbid: KERNEL PANIC

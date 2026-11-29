@@ -424,3 +424,6 @@ fn empty_slot<K: Kernel + ?Sized>(k: &mut K, slot: SlotAddr, cleanup: Option<Cap
         k.after_delete(c);
     }
 }
+
+#[cfg(test)]
+mod redteam;

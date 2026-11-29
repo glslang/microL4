@@ -23,9 +23,14 @@
 //!   from BootInfo alone, device untyped three deep, a 64 MiB reset
 //!   preempted while another thread acts on its untyped or its arguments,
 //!   and stale state in reused memory.
+//! - `test=redteam-caps` and `test=redteam-caps-servers` ([`caps`]), the
+//!   M10 red team's brief 1: the depth chain, rights, lookups, TCB slots
+//!   and finalisation, and a probe of every server's CNode before it
+//!   starts.
 //!
 //! Every other test ends with `TEST PASS` and `DebugHalt(0)`, or `TEST FAIL`.
 
+pub(crate) mod caps;
 mod fuzz;
 mod ipc;
 mod irq;
@@ -152,6 +157,8 @@ pub fn run(bi: &'static BootInfo, name: &str) -> ! {
         "redteam-irq" => irq::run(bi),
         "redteam-fuzz" => fuzz::run(bi),
         "redteam-retype" => retype::run(bi),
+        "redteam-caps" => caps::run(bi),
+        "redteam-caps-servers" => caps::servers(bi),
         other => fail!("unknown red-team test {other:?}"),
     }
 }
