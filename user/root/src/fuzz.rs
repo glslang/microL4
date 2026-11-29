@@ -824,7 +824,16 @@ pub fn update(m: &mut Model, inv: &Inv, res: &Result) {
     if received && inv.recv[0] == exact(slot::C) && inv.recv[2] == 8 {
         m.set(inv.recv[1], Kind::Unknown);
     }
-    let Some((n, kind)) = target else {
+    // A call through a CPtr the model cannot name, or to a slot whose kind
+    // it has lost, may still reach C through an alias (a copy of C in
+    // another CNode), so whatever it could write is unknown, unless the
+    // kernel answered with an error, which changes nothing (Codex's
+    // finding on 95c9dbf).
+    let error = inv.number == 1 && res.rdi == 0 && code != 0;
+    let Some((n, kind)) = target.filter(|&(_, k)| k != Kind::Unknown) else {
+        if matches!(inv.number, 1 | 3 | 4) && !error {
+            unfollowed(m, inv);
+        }
         return;
     };
     if inv.number != 1 || !kind.is_kernel_object() || code != 0 || res.rdi != 0 {
@@ -900,13 +909,20 @@ pub fn update(m: &mut Model, inv: &Inv, res: &Result) {
 
 /// After a call that may have changed C's slots in a way the model cannot
 /// follow (a `Send` or `NBSend`, which runs but returns no reply, or a
-/// `Call` it does not model), marks unknown every slot it could have
-/// written, below `slot::FREE` too: the destination and source words of
+/// `Call` it does not model, through a target it can name or not), marks
+/// unknown every slot a label that writes slots could have written, below
+/// `slot::FREE` too: the destination and source words of
 /// its label's layout (`docs/abi.md`), taken as slots of C whichever CNode
 /// they resolve in, since a copy of C has C's slots; a Retype's whole
 /// destination range; and, for a Revoke, every slot that could descend
 /// from the revoked one. Then [`forget`]'s words.
 fn unfollowed(m: &mut Model, inv: &Inv) {
+    if !matches!(
+        inv.label(),
+        0x01 | 0x10 | 0x11 | 0x13..=0x18 | 0x60..=0x63 | 0x70
+    ) {
+        return;
+    }
     let w = inv.mrs;
     let mut unknown = |n: u64| m.set(n, Kind::Unknown);
     match inv.label() {
@@ -1277,6 +1293,49 @@ mod tests {
         update(&mut m, &inv, &none);
         assert_eq!(m.get(slot::FRAME), Kind::Unknown);
         assert_eq!(m.get(slot::ARENA), Kind::Untyped, "the revoked slot stays");
+    }
+
+    /// Codex's case on 95c9dbf: a call through a CPtr the model cannot
+    /// resolve may still reach C (a copy of C in A's slot 15, named
+    /// `0xc0f`), so a success there leaves the slots it names unknown; an
+    /// error reply leaves the model as it was.
+    #[test]
+    fn calls_through_targets_the_model_cannot_name_leave_their_slots_unknown() {
+        let mut m = Model::start(false);
+        assert_eq!(m.resolve(0xc0f), None);
+        let mut inv = Inv::NONE;
+        inv.number = 1;
+        inv.rdi = 0xc0f;
+        inv.rsi = info(0x11, 0, 2);
+        inv.mrs[..2].copy_from_slice(&[slot::FRAME, 8]);
+        let before = m;
+        let err = Result {
+            number: 1,
+            rdi: 0,
+            rsi: 3 << 12,
+        };
+        update(&mut m, &inv, &err);
+        assert_eq!(m, before);
+        let ok = Result {
+            number: 1,
+            rdi: 0,
+            rsi: 0,
+        };
+        update(&mut m, &inv, &ok);
+        assert_eq!(m.get(slot::FRAME), Kind::Unknown);
+        // And through a slot whose kind the model has lost.
+        let mut m = Model::start(false);
+        m.set(40, Kind::Unknown);
+        inv.rdi = exact(40);
+        inv.number = 4;
+        update(&mut m, &inv, &ok);
+        assert_eq!(m.get(slot::FRAME), Kind::Unknown);
+        // A label that writes no slot changes nothing.
+        let mut m = Model::start(false);
+        let before = m;
+        inv.rsi = info(0x12, 0, 2);
+        update(&mut m, &inv, &ok);
+        assert_eq!(m, before);
     }
 
     #[test]
