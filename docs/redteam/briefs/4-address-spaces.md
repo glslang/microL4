@@ -122,12 +122,20 @@ does. `redteam-tlb` has never run on Hyper-V.
    frame, a Zombie or nothing runs no user code (`set_vm_root` loads the
    kernel PML4, its next fetch faults); delete the loaded PML4's last
    capability from another thread, then let the first one run.
-8. **Server pages** (I2): once `test=tui` and `test=net` have set up,
-   root's probes show each writable page root holds is mapped once (a
-   second `Frame_Map` refused as mapped), as `test=tui` does for the
-   framebuffer; extend them to every server's data, stack and IPC buffer
-   frames, and to the frame queues' frame (mapped in the driver and, as a
-   copy, in `net`).
+8. **Server pages** (I2): a second `Frame_Map` refused as mapped shows
+   only that *that capability* is mapped: `derive` gives a copy an empty
+   mapping record (`core/src/cnode.rs`), so a copy of the same frame can
+   map it again elsewhere, and a probe of refusals cannot establish I2.
+   Check physical identity instead: once `test=tui` and `test=net` have
+   set up, take `Frame_GetAddress` (M9) of every frame capability root
+   mapped into a server, copies included, and of every frame root keeps
+   mapped itself, and require each physical page to appear in one VSpace
+   only, writable in at most one, but for the frame queues' frame (mapped
+   in the driver and, as a copy, in `net`, by design); then show a copy
+   of a server's data frame mapped into a second VSpace is caught by the
+   check. Cover every server's data, stack and IPC buffer frames, term's
+   framebuffer frames and the device frames. (The M9 review found this
+   gap: Codex on PR #11.)
 
 ## Where to attack from
 
