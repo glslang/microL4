@@ -175,8 +175,9 @@ jobs:
       - run: cargo xtask clippy
 
   miri:
-    # Two shards, so each stays well inside the time limit as tests grow:
-    # the M5 thread, IPC and address-space modules, and everything else.
+    # Three shards, so each stays well inside the time limit as tests grow:
+    # the system-call dispatch (from M10 its fuzzer and revoke races), the
+    # M5 thread, IPC and address-space modules, and everything else.
     name: Miri on core (${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -184,8 +185,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - shard: system calls
+            args: "syscall::"
           - shard: threads, IPC and paging
-            args: "ipc:: syscall:: tcb:: sched:: regs:: vspace::"
+            args: "ipc:: tcb:: sched:: regs:: vspace::"
           - shard: the rest
             args: "--skip ipc:: --skip syscall:: --skip tcb:: --skip sched:: --skip regs:: --skip vspace::"
     steps:
