@@ -45,6 +45,9 @@
 //!   types, and threads whose VSpace dies under them; and
 //!   `test=redteam-paging-servers` ([`pages`]): every page mapped writable
 //!   in the servers' VSpaces is in one VSpace only, by physical address.
+//! - `test=redteam-hyperv` ([`hyperv`]), the M10 brief 8's: `vmcall`,
+//!   `vmmcall` and every synthetic MSR from ring 3, and on Hyper-V the
+//!   SynIC frames as IPC buffers and the Hypervisor capability's narrowing.
 //!
 //! Every other test ends with `TEST PASS` and `DebugHalt(0)`, or `TEST FAIL`.
 
@@ -52,6 +55,7 @@ pub(crate) mod caps;
 mod devices;
 mod entry;
 mod fuzz;
+mod hyperv;
 mod ipc;
 mod irq;
 pub(crate) mod pages;
@@ -189,6 +193,7 @@ pub fn run(bi: &'static BootInfo, name: &str) -> ! {
         "redteam-paging" => paging::run(bi),
         "redteam-paging-servers" => pages::run(bi),
         "redteam-races" => races::run(bi),
+        "redteam-hyperv" => hyperv::run(bi),
         other => fail!("unknown red-team test {other:?}"),
     }
 }
