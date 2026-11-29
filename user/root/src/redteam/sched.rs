@@ -1072,8 +1072,9 @@ fn cancel_loops(ipc: Ipc, objects: &mut ObjectAlloc<'_>, pit: &Pit, w: &Waiters,
     ok(cnode_delete(root(e4)), "deleting the endpoint");
 
     // Attack 5's converse: the PIT as fast as it goes, H acknowledging
-    // every interrupt, and U dirtied again so its next retype resets all.
-    let frames = 1u64 << (u_bits - 21);
+    // every interrupt, and 16 MiB of U dirtied, so its next retype resets
+    // them in 4,096 chunks: under TCG each restart costs milliseconds.
+    let frames = (1u64 << (u_bits - 21)).min(8);
     let fslots = objects
         .slots
         .alloc(frames)
@@ -1110,7 +1111,8 @@ fn cancel_loops(ipc: Ipc, objects: &mut ObjectAlloc<'_>, pit: &Pit, w: &Waiters,
     let revoke_wakes = H_WAKES.load(Relaxed) - wakes;
     pit.periodic(PIT_1KHZ);
     println!(
-        "redteam: sched: no livelock: with the PIT at divisor {PIT_FAST}, a reset of 2^{u_bits} bytes took {} us across {reset_wakes} interrupts, and a revoke of {k} TCBs {} us across {revoke_wakes}",
+        "redteam: sched: no livelock: with the PIT at divisor {PIT_FAST}, a reset of {} MiB took {} us across {reset_wakes} interrupts, and a revoke of {k} TCBs {} us across {revoke_wakes}",
+        frames * 2,
         us(t),
         us(t2)
     );
