@@ -14,7 +14,7 @@ every exit; `l4core::sched::check_exit`, which walks every queued thread.
 lengthen has a preemption point, but the cancel loops) and "Scheduling"
 (the invariants table); `docs/threat-model.md`, T4 and K14.
 
-**Status:** fixed in commit `<fix>`. Found by brief 9 at `13aac47`.
+**Status:** fixed in commit `11afb92`. Found by brief 9 at `13aac47`.
 
 ## What breaks
 
