@@ -821,7 +821,8 @@ pub fn update(m: &mut Model, inv: &Inv, res: &Result) {
     let target = m.resolve(inv.rdi).map(|n| (n, m.get(n)));
     // A received message's capabilities land in the receive slot.
     let received = matches!(inv.number, 1 | 2 | 5 | 8) && (res.rsi >> 7) & 3 != 0;
-    if received && inv.recv[0] == exact(slot::C) && inv.recv[2] == 8 {
+    // Whatever its root and depth: an alias of C may be the root.
+    if received {
         m.set(inv.recv[1], Kind::Unknown);
     }
     // A call through a CPtr the model cannot name, or to a slot whose kind
@@ -847,8 +848,8 @@ pub fn update(m: &mut Model, inv: &Inv, res: &Result) {
     let ix = |w: u64| (w & 0xFF, w);
     match label {
         0x01 => {
-            let to_c = (inv.mrs[3] == 0 && inv.caps[0] == exact(slot::C))
-                || (inv.mrs[2] == slot::C && inv.mrs[3] == 8 && inv.caps[0] == exact(slot::C));
+            let to_c = is_c(m, inv.caps[0])
+                && (inv.mrs[3] == 0 || (inv.mrs[2] == slot::C && inv.mrs[3] == 8));
             let k = Kind::of_object_type(inv.mrs[0]);
             if to_c {
                 for i in 0..inv.mrs[5].min(256) {
@@ -868,7 +869,7 @@ pub fn update(m: &mut Model, inv: &Inv, res: &Result) {
         0x11 if on_c && inv.mrs[1] == 8 => m.set(inv.mrs[0], Kind::Empty),
         0x13 | 0x14 if on_c && inv.mrs[1] == 8 && inv.mrs[3] == 8 => {
             let (src, _) = ix(inv.mrs[2]);
-            let k = if inv.caps[0] == exact(slot::C) {
+            let k = if is_c(m, inv.caps[0]) {
                 m.get(src)
             } else {
                 Kind::Unknown
@@ -877,18 +878,21 @@ pub fn update(m: &mut Model, inv: &Inv, res: &Result) {
         }
         0x15 | 0x16 if on_c && inv.mrs[1] == 8 && inv.mrs[3] == 8 => {
             let (src, _) = ix(inv.mrs[2]);
-            let k = if inv.caps[0] == exact(slot::C) {
+            let k = if is_c(m, inv.caps[0]) {
                 let k = m.get(src);
                 m.set(src, Kind::Empty);
                 k
             } else {
+                // The source root may be C through an alias.
+                m.set(src, Kind::Unknown);
                 Kind::Unknown
             };
             m.set(inv.mrs[0], k);
         }
         0x17 if on_c
             && [inv.mrs[1], inv.mrs[4], inv.mrs[7]] == [8; 3]
-            && inv.caps[..2] == [exact(slot::C); 2] =>
+            && is_c(m, inv.caps[0])
+            && is_c(m, inv.caps[1]) =>
         {
             // The pivot's capability to the destination, the source's to
             // the pivot; the source is empty unless it is the destination
@@ -905,6 +909,14 @@ pub fn update(m: &mut Model, inv: &Inv, res: &Result) {
         0x10..=0x18 | 0x60..=0x63 | 0x70 => unfollowed(m, inv),
         _ => {}
     }
+}
+
+/// Whether `cptr`, a capability argument's root, names C itself as the
+/// model knows it: C's own CPtr while slot 1 still holds C as W left it.
+/// Once a call writes slot 1, `0x101` may name another CNode (Codex's
+/// finding on ef3ad03), and every root is taken as an alias of C's.
+fn is_c(m: &Model, cptr: u64) -> bool {
+    cptr == exact(slot::C) && m.get(slot::C) == Kind::CNode
 }
 
 /// After a call that may have changed C's slots in a way the model cannot
@@ -1336,6 +1348,47 @@ mod tests {
         inv.rsi = info(0x12, 0, 2);
         update(&mut m, &inv, &ok);
         assert_eq!(m, before);
+    }
+
+    /// Codex's case on ef3ad03: once slot 1 holds another CNode, `0x101`
+    /// as a root may name it, so a Retype, Copy, Mint, Move or Mutate
+    /// whose root is `0x101` is followed only while slot 1 is still C;
+    /// otherwise what it could have written is unknown.
+    #[test]
+    fn roots_named_0x101_are_c_only_while_slot_1_is() {
+        let mut m = Model::start(false);
+        let ok = Result {
+            number: 1,
+            rdi: 0,
+            rsi: 0,
+        };
+        let mut inv = Inv::NONE;
+        inv.number = 1;
+        inv.rdi = exact(slot::C);
+        inv.caps[..2].copy_from_slice(&[exact(slot::C); 2]);
+        // Swap A into slot 1.
+        inv.rsi = info(0x17, 2, 8);
+        inv.mrs = [slot::C, 8, 0, slot::CNODE_A, 8, 0, slot::C, 8];
+        update(&mut m, &inv, &ok);
+        assert_eq!(m.get(slot::C), Kind::Unknown);
+        // A frame retyped from the arena, named 0x300 (which does not go
+        // through slot 1), into root 0x101, depth 0, at 8: the kernel may
+        // have made it in A.
+        inv.rdi = slot::ARENA << 8;
+        assert_eq!(m.resolve(inv.rdi), Some(slot::ARENA));
+        inv.rsi = info(0x01, 1, 6);
+        inv.mrs = [5, 0, 0, 0, slot::NTFN, 1, 0, 0];
+        update(&mut m, &inv, &ok);
+        assert_eq!(m.get(slot::NTFN), Kind::Unknown);
+        // A Move into 40 whose source root is not C's own CPtr may still
+        // move one of C's slots, through an alias.
+        let mut m = Model::start(false);
+        inv.rdi = exact(slot::C);
+        inv.caps[0] = 0xc0f;
+        inv.rsi = info(0x15, 1, 4);
+        inv.mrs[..4].copy_from_slice(&[40, 8, slot::EP, 8]);
+        update(&mut m, &inv, &ok);
+        assert_eq!((m.get(40), m.get(slot::EP)), (Kind::Unknown, Kind::Unknown));
     }
 
     #[test]
