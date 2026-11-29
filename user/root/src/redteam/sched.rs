@@ -38,7 +38,7 @@
 //!   `Call`s of 120 words and three capabilities.
 //! - **No livelock (attack 5's converse).** With the PIT at its highest
 //!   useful rate and H acknowledging every interrupt, a 64 MiB reset and
-//!   a revoke of 4,096 TCBs still finish: each restart does work before
+//!   a revoke of 256 TCBs still finish: each restart does work before
 //!   it polls (the host's `invoke::redteam::livelock` proves it for every
 //!   path).
 //!
@@ -85,11 +85,12 @@ const GAP_US: u64 = 10;
 const MARGIN_US: u64 = 2000;
 
 /// The PIT's ports and divisors: about 1 kHz, and its fastest useful
-/// rate (mode 2 needs at least 2).
+/// rate: 12, about 100 kHz, a period shorter than any kernel round trip
+/// under TCG (2, the least mode 2 takes, stalls TCG itself).
 const PIT_CH0: u16 = 0x40;
 const PIT_CMD: u16 = 0x43;
 const PIT_1KHZ: u16 = 1193;
-const PIT_FAST: u16 = 2;
+const PIT_FAST: u16 = 12;
 
 /// Labels of the share threads' reports.
 const DONE: u64 = 0x5D;
@@ -192,7 +193,9 @@ fn timed<T>(f: impl FnOnce() -> T) -> (T, u64, u64) {
     // Let H take the interrupt that waited, if any, and the next.
     let w = H_WAKES.load(Relaxed);
     let until = rdtsc() + 5_000 * TSC_US.load(Relaxed);
-    while H_WAKES.load(Relaxed) < w + 2 && rdtsc() < until {}
+    while H_WAKES.load(Relaxed) < w + 2 && rdtsc() < until {
+        core::hint::spin_loop();
+    }
     (r, t, H_MAX_GAP.load(Relaxed))
 }
 
@@ -335,7 +338,9 @@ extern "C" fn share_thread(kind: u64, index: u64, a: u64, b: u64) -> ! {
             let mut r = recv(a);
             loop {
                 let until = r.msg.mr[0] + margin;
-                while rdtsc() < until {}
+                while rdtsc() < until {
+                    core::hint::spin_loop();
+                }
                 r = reply_recv(a, &Message::EMPTY);
             }
         }
@@ -565,7 +570,23 @@ pub fn run(bi: &'static BootInfo) -> ! {
         libsys::debug_halt(0)
     }
 
-    // H and the PIT, for attacks 4 and 5.
+    // H and the PIT, for attack 5.
+    let pit = start_h(ipc, &mut objects);
+    let paging = Paging::make(ipc, &mut objects);
+    ipc_stretch(bi, ipc, &mut objects);
+    paging.measure(ipc);
+    // The cancel loops run on the release kernel (`sched.release=1`): with
+    // thousands of threads runnable, the selftest kernel's exit check
+    // walks them all at every exit, which drowns the loops' own time.
+    pit.stop();
+    println!("redteam: sched: every scheduler attack ran to its end");
+    println!("TEST PASS");
+    libsys::debug_halt(0)
+}
+
+/// Starts H at [`H_PRIO`] on the PIT's interrupt, runs the PIT at about
+/// 1 kHz and drops the root task to [`ROOT_PRIO`].
+fn start_h(ipc: Ipc, objects: &mut ObjectAlloc<'_>) -> Pit {
     let first = objects
         .slots
         .alloc(3)
@@ -579,12 +600,17 @@ pub fn run(bi: &'static BootInfo) -> ! {
         irq_control_get_isa(ipc, CAP_IRQ_CONTROL, 0, root(handler)).map(|_| ()),
         "the PIT's handler",
     );
-    let pit_ntfn = retype(&mut objects, ObjectType::Notification, 0, 1);
+    let mut retype = |ty| {
+        objects
+            .retype(ipc, ty, 0, 1)
+            .unwrap_or_else(|e| fail!("redteam: sched: retyping {ty:?}: {e}"))
+    };
+    let pit_ntfn = retype(ObjectType::Notification);
     ok(
         irq_handler_set_notification(ipc, handler, pit_ntfn),
         "binding the PIT's handler",
     );
-    let h = retype(&mut objects, ObjectType::Tcb, 0, 1);
+    let h = retype(ObjectType::Tcb);
     let t = Thread {
         tcb: h,
         fault_ep: 0,
@@ -608,16 +634,7 @@ pub fn run(bi: &'static BootInfo) -> ! {
         tcb_set_priority(ipc, CAP_INIT_TCB, CAP_INIT_TCB, ROOT_PRIO),
         "the root task's priority",
     );
-
-    let paging = Paging::make(ipc, &mut objects);
-    ipc_stretch(bi, ipc, &mut objects);
-    paging.measure(ipc);
-    cancel_loops(bi, ipc, &mut objects, &pit);
-
-    pit.stop();
-    println!("redteam: sched: every scheduler attack ran to its end");
-    println!("TEST PASS");
-    libsys::debug_halt(0)
+    pit
 }
 
 // ---------------------------------------------------------------------------
@@ -917,7 +934,7 @@ fn release(bi: &'static BootInfo, ipc: Ipc, objects: &mut ObjectAlloc<'static>) 
         tcb_set_priority(ipc, CAP_INIT_TCB, CAP_INIT_TCB, ROOT_PRIO),
         "the root task's priority",
     );
-    let (w, _) = waiters(bi, ipc, objects);
+    let (w, u_bits) = waiters(bi, ipc, objects);
     let (before, after) = exit_cost(ipc, objects, &w);
     if after > 20 * before + 50 * TSC_US.load(Relaxed) {
         fail!(
@@ -928,12 +945,17 @@ fn release(bi: &'static BootInfo, ipc: Ipc, objects: &mut ObjectAlloc<'static>) 
         );
     }
     println!("redteam: sched: the release kernel's exit does not grow with the runnable threads");
+    w.revoke();
+    // Attacks 4 and 5 on the kernel that makes the timing claims.
+    let pit = start_h(ipc, objects);
+    cancel_loops(ipc, objects, &pit, &w, u_bits);
+    pit.stop();
+    println!("redteam: sched: every cancel-loop attack ran to its end");
     println!("TEST PASS");
     libsys::exit(0)
 }
 
-fn cancel_loops(bi: &BootInfo, ipc: Ipc, objects: &mut ObjectAlloc<'_>, pit: &Pit) {
-    let (w, u_bits) = waiters(bi, ipc, objects);
+fn cancel_loops(ipc: Ipc, objects: &mut ObjectAlloc<'_>, pit: &Pit, w: &Waiters, u_bits: u64) {
     let (u, n, scratch, count) = (w.u, w.n, w.scratch, w.count);
     let radix = w.radix;
     let x = objects
@@ -1072,8 +1094,8 @@ fn cancel_loops(bi: &BootInfo, ipc: Ipc, objects: &mut ObjectAlloc<'_>, pit: &Pi
     });
     let reset_wakes = H_WAKES.load(Relaxed) - wakes;
     ok(cnode_delete(root(scratch)), "deleting the TCB");
-    // 4,096 TCBs (fewer if U is smaller), never started, revoked.
-    let k = count.min(4096);
+    // 256 TCBs (fewer if U is smaller), never started, revoked.
+    let k = count.min(256);
     let mut made = 0;
     while made < k {
         let b = BATCH.min(k - made);

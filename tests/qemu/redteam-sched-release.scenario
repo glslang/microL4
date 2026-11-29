@@ -1,10 +1,14 @@
-# M10 red team, brief 9: the release kernel's exit must not grow with
-# the threads runnable below the caller (user/root/src/redteam/sched.rs,
-# `sched.release=1`). 8,192 TCBs, which any thread with 16 MiB of
+# M10 red team, brief 9, on the release kernel, which makes the timing
+# claims (user/root/src/redteam/sched.rs, `sched.release=1`; root prints
+# through console). First, the exit must not grow with the threads
+# runnable below the caller: 8,192 TCBs, which any thread with 16 MiB of
 # untyped can make at priority 0, block as senders and are released
 # together, then spin below the root task; the shortest Yield must stay
 # within 20 times its time with none queued, plus 50 us. Before the fix
-# (docs/redteam/m10-exit-check-walk.md) every exit walked them all.
+# (docs/redteam/m10-exit-check-walk.md) every exit walked them all. Then
+# the cancel loops over them (R2, T4), timed by a thread the PIT wakes at
+# about 1 kHz, a revoke of them, a 64 MiB reset, and a reset and a revoke
+# that finish under the PIT at its fastest (no livelock).
 kernel: release
 cmdline: test=redteam-sched sched.release=1 sched.tcbs=8192
 exit: success
@@ -12,6 +16,15 @@ expect: loader: microL4 loader
 expect: root: cmdline "test=redteam-sched sched.release=1 sched.tcbs=8192"
 expect: redteam: sched: exit cost: the shortest Yield takes
 expect: redteam: sched: the release kernel's exit does not grow with the runnable threads
+expect: redteam: sched: cancel loops: 8192 waiters
+expect: redteam: sched: CancelBadgedSends of a badge none sent
+expect: redteam: sched: CancelBadgedSends releasing every sender
+expect: redteam: sched: deleting an endpoint's last capability (cancel_all_ipc)
+expect: redteam: sched: deleting a notification's last capability (cancel_all_signals)
+expect: redteam: sched: revoking the untyped of every blocked waiter
+expect: redteam: sched: a retype that resets the whole untyped
+expect: redteam: sched: no livelock:
+expect: redteam: sched: every cancel-loop attack ran to its end
 expect: TEST PASS
 forbid: KERNEL PANIC
 forbid: TEST FAIL

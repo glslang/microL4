@@ -466,6 +466,39 @@ pub fn check<E: Scheduling + ?Sized>(e: &E, limit: usize) -> Result<usize, &'sta
     Ok(total)
 }
 
+/// What [`check_exit`] checks of the current thread and the bitmap, in
+/// constant time, so that every kernel can run it at every exit: the action
+/// is `ResumeCurrent`, the current thread is runnable and not queued, or
+/// idle with the bitmap empty, and no queued priority is above the current
+/// thread's. [`check_exit`] walks every queued thread, which a task that
+/// keeps many runnable would make as long as it likes
+/// (`docs/redteam/m10-exit-check-walk.md`), so only debug kernels run it.
+pub fn check_exit_current<E: Scheduling + ?Sized>(e: &E) -> Result<(), &'static str> {
+    let s = e.scheduler();
+    if s.action != Action::ResumeCurrent {
+        return Err("kernel exit with a pending action");
+    }
+    if (s.l1 == 0) != (s.l2 == [0; PRIORITIES / 64]) {
+        return Err("l1 does not match l2");
+    }
+    match s.current {
+        Some(c) => {
+            if !e.state(c).is_runnable() {
+                return Err("current thread not runnable at kernel exit");
+            }
+            if e.queued(c) {
+                return Err("current thread queued at kernel exit");
+            }
+            if s.highest().is_some_and(|h| h > e.priority(c)) {
+                return Err("a queued thread has a higher priority than the current one");
+            }
+        }
+        None if s.highest().is_some() => return Err("idle while a thread is queued"),
+        None => {}
+    }
+    Ok(())
+}
+
 /// [`check`], plus what holds when a kernel entry ends: the action is
 /// `ResumeCurrent`, the current thread is runnable and not queued, or idle
 /// with every queue empty, and no queued thread has a higher priority.
