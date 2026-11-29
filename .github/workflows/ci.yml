@@ -131,11 +131,14 @@ jobs:
       # 4 KiB and 2 MiB, on a real TLB), redteam-paging (stale
       # paging-structure caches, global entries) and redteam-paging-servers
       # (I2 by physical address with the SynIC, netvsc and frame-queue
-      # frames; after `:` the rest of its command line).
+      # frames; after `:` the rest of its command line). Brief 8:
+      # redteam-hyperv (vmcall, vmmcall and the synthetic MSRs from ring 3,
+      # the real SynIC frames refused as IPC buffers, the Hypervisor
+      # capability's narrowing and argument edges on the real hypervisor).
       - name: Build the M10 check images
         run: |
           for spec in redteam-exceptions redteam-movss redteam-entry redteam-tlb redteam-paging \
-              "redteam-paging-servers:net.ip=192.168.77.2/24 net.gw=192.168.77.1"; do
+              "redteam-paging-servers:net.ip=192.168.77.2/24 net.gw=192.168.77.1" redteam-hyperv; do
             test=${spec%%:*}
             extra=${spec#"$test"}
             cargo xtask image --cmdline "test=$test${extra:+ ${extra#:}}"

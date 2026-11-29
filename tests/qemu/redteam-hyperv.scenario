@@ -1,0 +1,19 @@
+# M10 red team, brief 8 (user/root/src/redteam/hyperv.rs): vmcall,
+# vmmcall, and rdmsr and wrmsr of every synthetic MSR the kernel touches,
+# from ring 3: each must end in its own fault (#UD, #GP(0)), never in ring
+# 0. QEMU's TCG has no Hyper-V interface, so here the probes show TCG's
+# behaviour and slots 12 to 14 are null; the SynIC frames as IPC buffers
+# and the Hypervisor capability's narrowing run on the owner's Hyper-V
+# image (microl4-vhdx-m10-check, tools/hyperv/README.md).
+cmdline: test=redteam-hyperv
+exit: success
+expect: microL4 kernel
+expect: root: cmdline "test=redteam-hyperv"
+expect: redteam: hyperv: 30 probes in thread
+expect: redteam: hyperv: all 30 probes ended in their own fault
+expect: redteam: hyperv: no Hypervisor capability (slots 12 to 14 null
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB
+forbid: KERNEL PANIC
+forbid: TEST FAIL
+forbid: WRONG
