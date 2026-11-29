@@ -388,9 +388,10 @@ mod fairness {
 
     /// Time units in a tick; a slice is one tick.
     const TICK: u64 = 10;
-    /// Ticks before the counts start, and ticks counted.
+    /// Ticks before the counts start, and ticks counted (fewer under
+    /// Miri, which takes about 185 s over a call pair's 200).
     const WARM: u64 = 3;
-    const ROUNDS: u64 = 200;
+    const ROUNDS: u64 = if cfg!(miri) { 20 } else { 200 };
 
     const NTFN0: u64 = S_FREE;
     const NTFN1: u64 = S_FREE + 1;
