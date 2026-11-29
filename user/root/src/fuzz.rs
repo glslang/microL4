@@ -194,7 +194,16 @@ impl Model {
         self.slots[(n & 0xFF) as usize]
     }
 
+    /// Records what slot `n` now holds. Slot 1 is C's self-reference only
+    /// as W left it: a CNode a call puts there may be another one (A,
+    /// rotated in), so the model stops resolving through it until the next
+    /// epoch (Codex's finding on cb3089d).
     fn set(&mut self, n: u64, k: Kind) {
+        let k = if n & 0xFF == slot::C && k != Kind::Empty {
+            Kind::Unknown
+        } else {
+            k
+        };
         self.slots[(n & 0xFF) as usize] = k;
     }
 
@@ -851,7 +860,8 @@ pub fn update(m: &mut Model, inv: &Inv, res: &Result) {
                     *s = Kind::Unknown;
                 }
             }
-            m.set(inv.mrs[0], k);
+            // The revoked slot keeps its capability, C's own included.
+            m.slots[(inv.mrs[0] & 0xFF) as usize] = k;
         }
         0x11 if on_c && inv.mrs[1] == 8 => m.set(inv.mrs[0], Kind::Empty),
         0x13 | 0x14 if on_c && inv.mrs[1] == 8 && inv.mrs[3] == 8 => {
@@ -1173,6 +1183,36 @@ mod tests {
             (m.get(40), m.get(slot::EP), m.get(slot::NTFN)),
             (Kind::Unknown, Kind::Unknown, Kind::Unknown)
         );
+    }
+
+    /// Codex's case on cb3089d: whatever a call puts in slot 1 may be
+    /// another CNode, so the model stops resolving through it; a revoke of
+    /// slot 1 leaves C there.
+    #[test]
+    fn the_model_trusts_slot_1_only_as_w_left_it() {
+        let mut m = Model::start(false);
+        let ok = Result {
+            number: 1,
+            rdi: 0,
+            rsi: 0,
+        };
+        let mut inv = Inv::NONE;
+        inv.number = 1;
+        inv.rdi = exact(slot::C);
+        // A revoke of slot 1 keeps C there.
+        inv.rsi = info(0x10, 0, 2);
+        inv.mrs[..2].copy_from_slice(&[slot::C, 8]);
+        update(&mut m, &inv, &ok);
+        assert_eq!(m.resolve(exact(slot::FRAME)), Some(slot::FRAME));
+        // Swap slots 1 and 12 by a Rotate through 12, from the start: CNode
+        // A is in slot 1.
+        let mut m = Model::start(false);
+        inv.caps[..2].copy_from_slice(&[exact(slot::C); 2]);
+        inv.rsi = info(0x17, 2, 8);
+        inv.mrs = [slot::C, 8, 0, slot::CNODE_A, 8, 0, slot::C, 8];
+        update(&mut m, &inv, &ok);
+        assert_eq!(m.resolve(exact(slot::FRAME)), None);
+        assert_eq!(m.resolve(exact(slot::C)), None);
     }
 
     #[test]
