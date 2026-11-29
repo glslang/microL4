@@ -332,10 +332,13 @@ fn tell_w(number: u64) {
     unsafe { rtf_syscall(&mut f) };
 }
 
-fn f_fail(code: u64, words: [u64; 8]) -> ! {
+/// Publishes check `code`'s words and the call that broke it, whether or
+/// not tracing has reached it, then asks W to end the run.
+fn f_fail(code: u64, words: [u64; 8], inv: &Inv) -> ! {
     let s = shared();
     s.fail = code;
     s.fail_words = words;
+    s.current = inv_words(inv);
     loop {
         tell_w(FAIL);
     }
@@ -453,12 +456,12 @@ extern "C" fn f_main(seed: u64, stop_at: u64, trace_from: u64, flags: u64) -> ! 
         if others_in != others_out {
             words[1..7].copy_from_slice(&others_out[..6]);
             words[7] = rdx;
-            f_fail(1, words);
+            f_fail(1, words, &inv);
         }
         // RSP comes back as F left it, if it was a user address.
         if inv.rsp.is_some_and(|r| r < 0x0000_8000_0000_0000) && o[13] != inv.rsp.unwrap() {
             words[1] = o[13];
-            f_fail(2, words);
+            f_fail(2, words, &inv);
         }
         let outcome;
         if rdi == FAULTED {
@@ -467,7 +470,7 @@ extern "C" fn f_main(seed: u64, stop_at: u64, trace_from: u64, flags: u64) -> ! 
             if rsi != inv.rsi || mrs != sent {
                 words[1] = rsi;
                 words[2..6].copy_from_slice(&mrs);
-                f_fail(3, words);
+                f_fail(3, words, &inv);
             }
             outcome = fuzz::FAULTED;
         } else if inv.number == 1 && kind.is_kernel_object() {
@@ -486,7 +489,7 @@ extern "C" fn f_main(seed: u64, stop_at: u64, trace_from: u64, flags: u64) -> ! 
                     words[1] = rdi;
                     words[2] = rsi;
                     words[3..7].copy_from_slice(&mrs);
-                    f_fail(4, words);
+                    f_fail(4, words, &inv);
                 }
             }
         } else {
@@ -497,7 +500,7 @@ extern "C" fn f_main(seed: u64, stop_at: u64, trace_from: u64, flags: u64) -> ! 
                 words[1] = rdi;
                 words[2] = rsi;
                 words[3..7].copy_from_slice(&mrs);
-                f_fail(5, words);
+                f_fail(5, words, &inv);
             }
             outcome = fuzz::NO_REPLY;
         }
