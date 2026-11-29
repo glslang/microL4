@@ -845,6 +845,8 @@ fn start_qemu<'a>(
     let w_gr = Rights(Rights::WRITE.0 | Rights::GRANT_REPLY.0);
     cnode_copy(ipc, root_slot(copy), root_slot(queues), Rights::ALL)
         .unwrap_or_else(|e| fail!("servers: copying the frame queues' frame: {e}"));
+    // M10 brief 4: the physical-page check's one allowed sharing.
+    crate::redteam::pages::queues_are(queues, copy);
     for (what, dest, src, rights, badge) in [
         ("NV badged IRQ", nv_irq, nv, Rights::WRITE, IRQ),
         ("NV badged FRAMES", nv_frames, nv, Rights::WRITE, FRAMES),
@@ -1180,6 +1182,8 @@ fn start_hyperv<'a>(
     let w_gr = Rights(Rights::WRITE.0 | Rights::GRANT_REPLY.0);
     cnode_copy(ipc, root_slot(copy), root_slot(queues), Rights::ALL)
         .unwrap_or_else(|e| fail!("servers: copying the frame queues' frame: {e}"));
+    // M10 brief 4: the physical-page check's one allowed sharing.
+    crate::redteam::pages::queues_are(queues, copy);
     for (what, dest, src, rights, badge) in [
         ("NB badged SINT", nb_sint, nb, Rights::WRITE, SINT),
         (

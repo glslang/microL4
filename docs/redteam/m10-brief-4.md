@@ -188,14 +188,15 @@ mapped writable is in one VSpace only but the frame queues' frame (the
 driver's and net's at `frames::WINDOW`), and one VSpace, not root's, maps
 the framebuffer. A copy of a server's data frame mapped read-only, then
 read-write, in root's VSpace is caught each time, and the check passes again
-once it is unmapped. The frame queues' exception covers two VSpaces at most:
-a physical page mapped at their window by a third, read-only or not, is
-reported, and a copy of the queues' frame mapped there in root's VSpace,
-read-only, then read-write, is caught each time (Codex's finding on 13aac47:
-the exception first went by the window's address alone, so a third VSpace
-mapping the queues there passed). Term maps the framebuffer at the same
-address in its own VSpace, a different physical page, which the
-framebuffer's own rule covers. Every server's data, stack and IPC buffer frames,
+once it is unmapped. The frame queues' exception covers the queues' two
+capabilities alone, the original the driver maps and `net`'s copy, which
+`servers.rs` names to the check (`pages::queues_are`): a mapping through any
+other slot that shares a writable page is reported, and a third copy of the
+queues' frame mapped at their window in root's VSpace, read-only, then
+read-write, is caught each time. (The exception first went by the window's
+address alone, so a third VSpace mapping the queues there passed, Codex's
+finding on 13aac47; then by a count of two VSpaces, which a wrong pair
+would still pass, the fresh reviewer's.) Every server's data, stack and IPC buffer frames,
 term's framebuffer and state frames, virtio-net's DMA and region frames and
 the frame queues' are in the record. On Hyper-V the same image adds vmbus,
 netvsc and the SynIC frames (**open until the owner's run**).
