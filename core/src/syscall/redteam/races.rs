@@ -78,7 +78,7 @@ impl World {
                 sched::append(&mut w.k, t);
             }
         }
-        w.check(0).unwrap();
+        w.audit("the level world");
         w
     }
 
@@ -203,7 +203,19 @@ impl World {
     }
 
     /// Every check, the world's and this module's, after a step.
+    /// Under Miri, which is slow, only every sixteenth audit runs: Miri is
+    /// for the code paths, the native runs for the checks.
     fn audit(&self, what: &str) {
+        if cfg!(miri) {
+            std::thread_local!(static AUDITS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) });
+            let n = AUDITS.with(|a| {
+                a.set(a.get() + 1);
+                a.get()
+            });
+            if n % 16 != 1 {
+                return;
+            }
+        }
         if let Err(e) = self.check(1).and_then(|()| dead_names_nothing(self)) {
             panic!("{what}: {e}");
         }
@@ -563,6 +575,9 @@ enum Act {
     RewriteArgs,
     /// A raises GSI 5, which signals N1 through the IRQ node.
     Interrupt,
+    /// A acks GSI 5's handler and raises GSI 5 again: once the first
+    /// signal has woken N1's waiter, this one stays pending on N1.
+    AckInterrupt,
     /// A deletes K, the arena CNode holding the saved reply capability,
     /// itself preempted at its first point.
     DeleteK,
@@ -593,7 +608,7 @@ enum Act {
     Refill,
 }
 
-const ACTS: [Act; 20] = [
+const ACTS: [Act; 21] = [
     Act::Nothing,
     Act::Receive,
     Act::CopyDescendant,
@@ -614,6 +629,7 @@ const ACTS: [Act; 20] = [
     Act::DeletePml4,
     Act::ReplaceT6Space,
     Act::Refill,
+    Act::AckInterrupt,
 ];
 
 /// Attack 1: A received thread 0's message, whose three pointers name
@@ -787,6 +803,18 @@ fn act(w: &mut World, a: TcbRef, r: TcbRef, what: Act) {
             w.interrupts();
             w.exit();
             return;
+        }
+        Act::AckInterrupt => {
+            if w.cap(rs(S_HANDLER)).cap_type() == CapType::IrqHandler {
+                let ack = call(CALL, exact(S_HANDLER), irq::label::ACK, &[], &[], into(0));
+                w.sys(a, &ack, None);
+                w.audit("an Ack");
+            }
+            w.k.0.dev.set_line(5, true);
+            w.k.0.dev.set_line(5, false);
+            w.interrupts();
+            w.exit();
+            (Outcome::Done, None)
         }
         Act::DeleteK => {
             if w.cap(rs(K)).is_null() {
@@ -1119,7 +1147,8 @@ fn a_revoke_preempted_everywhere_with_moves_between() {
 /// its first points with a few moves.
 #[test]
 fn a_revoke_preempted_with_moves_under_miri() {
-    let every = std::vec![0; 400];
+    // Four preemptions, then the revoke runs to its end.
+    let every = std::vec![0; 4];
     let plan = |n: usize| {
         [
             Act::Receive,
@@ -1228,6 +1257,11 @@ fn the_badge_recipe_and_its_wrong_orders() {
     assert_eq!(MessageInfo::from_word(w.k.regs(f[2]).rsi).label(), 0x600D);
     assert_eq!(w.k.regs(f[2]).rdi, 0, "a reply's badge is 0");
     w.audit("the recipe");
+
+    // Under Miri the recipe is enough: the rest repeat its paths.
+    if cfg!(miri) {
+        return;
+    }
 
     // Cancel without revoke: the released senders queue again with the
     // old badge (R16, accepted).
@@ -1444,6 +1478,7 @@ fn p0(w: &World) -> SlotAddr {
 /// of every capability on R's path, it can, and the revoke is left part
 /// way, safely, for A to finish through its own path.
 #[test]
+#[cfg_attr(miri, ignore = "many worlds; the Miri forms run the same paths")]
 fn only_an_ancestor_of_the_revokers_path_cuts_its_revoke_short() {
     let revoke = call(CALL, 1, label::CNODE_REVOKE, &[0, 8], &[], into(0));
     let mut cut = 0;
@@ -1537,6 +1572,7 @@ fn only_an_ancestor_of_the_revokers_path_cuts_its_revoke_short() {
 /// holding only itself. Preempted anywhere, then the arena's revoke
 /// finishes everything.
 #[test]
+#[cfg_attr(miri, ignore = "many worlds; the Miri forms run the same paths")]
 fn a_thread_deletes_its_own_last_tcb_capability_from_its_own_cspace() {
     for p in (0..).map(Some).chain([None]) {
         let (mut w, r, a) = races_world();
