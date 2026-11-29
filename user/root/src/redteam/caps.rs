@@ -33,6 +33,15 @@
 //!   blocked on the endpoint restarts (and cap faults) only when its last
 //!   capability goes.
 //!
+//! - **A Zombie in view** (attacks 3, 5 and 8): a thread deletes a
+//!   CNode of 2^18 slots (2^20 if that is too quick), its last capability,
+//!   and a second thread of its priority runs when the timer preempts the
+//!   deletion: it finds a Zombie in the slot, moves it with Mutate, and
+//!   finds that no invocation, Copy, Mint, IPC transfer, lookup root or
+//!   `TCB_Configure` takes it; the first
+//!   thread's restarted Delete then finds the slot empty, and deleting the
+//!   moved Zombie finishes the CNode.
+//!
 //! `test=redteam-caps-servers` ([`servers`]) starts uart, console, term,
 //! tui, virtio-net and net as `test=tui` and `test=net` do, with a probe
 //! in [`crate::servers`]'s `fill`: before each server starts, a thread
@@ -350,6 +359,7 @@ pub fn run(bi: &BootInfo) -> ! {
     lookups(&mut a);
     tcb_slots(bi, &mut a, fe, fe_badged);
     finalisation(&mut a, fe, fe_badged);
+    zombie_in_view(bi, &mut a, x);
     println!("TEST PASS");
     libsys::debug_halt(0)
 }
@@ -1049,6 +1059,234 @@ fn finalisation(a: &mut Alloc<'_, '_>, fe: CPtr, fe_badged: CPtr) {
     println!(
         "redteam: caps: finalisation: copies of an endpoint and a CNode interleaved by Move and Rotate; the waiter restarted only when the endpoint's last capability went"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A Zombie in view
+// ---------------------------------------------------------------------------
+
+/// The big CNode's slot, the slot its Zombie moves to, a TCB for
+/// `TCB_Configure`, the helper's endpoint and a free slot, for
+/// [`zombie_watcher`].
+static Z_SLOT: AtomicU64 = AtomicU64::new(0);
+static Z_MOVED: AtomicU64 = AtomicU64::new(0);
+static Z_TCB: AtomicU64 = AtomicU64::new(0);
+static Z_HELPER: AtomicU64 = AtomicU64::new(0);
+static Z_FREE: AtomicU64 = AtomicU64::new(0);
+/// The watcher's findings: 0 while it looks, then 1 if it never saw the
+/// Zombie, else 2 plus a bit per check that went wrong.
+static Z_SEEN: AtomicU64 = AtomicU64::new(0);
+/// Times the watcher looked, and whether the deleter returned.
+static Z_LOOKS: AtomicU64 = AtomicU64::new(0);
+static Z_DELETED: AtomicBool = AtomicBool::new(false);
+
+/// Deletes the big CNode's capability, then waits on `ntfn` for ever.
+extern "C" fn zombie_deleter(slot: u64, ntfn: u64, _: u64, _: u64) -> ! {
+    let r = cnode_delete(root(slot));
+    Z_DELETED.store(r.is_ok(), Ordering::Relaxed);
+    loop {
+        libsys::wait(ntfn);
+    }
+}
+
+/// Yields until the big CNode's slot holds a Zombie, while the deleter's
+/// Delete is preempted; then checks what a Zombie allows and moves it.
+extern "C" fn zombie_watcher(buffer: u64, ntfn: u64, _: u64, _: u64) -> ! {
+    let ipc = spawn::thread_ipc(buffer);
+    let z = Z_SLOT.load(Ordering::Relaxed);
+    let seen = loop {
+        Z_LOOKS.fetch_add(1, Ordering::Relaxed);
+        if !occupied(ipc, root(z)) {
+            break 1;
+        }
+        // A CNode capability takes a reserved label as IllegalOperation;
+        // a Zombie is InvalidCapability 0, as an empty slot.
+        let r = invoke(Some(ipc), z, 0x19, &[], &[]);
+        if kernel(r) == Err(SyscallError::InvalidCapability(0)) {
+            break 2 | zombie_checks(ipc, z);
+        }
+        libsys::yield_now();
+    };
+    Z_SEEN.store(seen, Ordering::Relaxed);
+    loop {
+        libsys::wait(ntfn);
+    }
+}
+
+/// What the watcher tries on the Zombie in root slot `z`: a bit for each
+/// that went otherwise than the abi says. It moves the Zombie first, so
+/// that the deleter, if the timer lets it run again meanwhile, finds its
+/// slot empty and the rest is tried on the moved Zombie alone.
+fn zombie_checks(ipc: Ipc, z: CPtr) -> u64 {
+    let d = Z_FREE.load(Ordering::Relaxed);
+    let tcb = Z_TCB.load(Ordering::Relaxed);
+    let x = Z_HELPER.load(Ordering::Relaxed);
+    let moved = Z_MOVED.load(Ordering::Relaxed);
+    let mut wrong = 0;
+    let mut want = |bit: u64, got: Result<(), SyscallError>, want: Result<(), SyscallError>| {
+        if got != want {
+            wrong |= 1 << bit;
+        }
+    };
+    // Any capability moves; Mutate's data leaves a Zombie alone.
+    want(
+        8,
+        kernel(cnode_mutate(ipc, root(moved), root(z), 0x3F)),
+        Ok(()),
+    );
+    want(
+        2,
+        kernel(cnode_copy(ipc, root(d), root(moved), Rights::ALL)),
+        ILLEGAL,
+    );
+    want(
+        3,
+        kernel(cnode_mint(ipc, root(d), root(moved), Rights::ALL, 5)),
+        ILLEGAL,
+    );
+    // As a slot argument's root: InvalidRoot, the source's.
+    want(
+        4,
+        kernel(cnode_copy(
+            ipc,
+            root(d),
+            Slot::new(moved, 0, 18),
+            Rights::ALL,
+        )),
+        Err(SyscallError::FailedLookup {
+            source: true,
+            failure: LookupFailure::InvalidRoot,
+        }),
+    );
+    want(
+        5,
+        kernel(tcb_configure(ipc, tcb, 0, moved, 0, CAP_INIT_VSPACE, None)),
+        ILLEGAL,
+    );
+    if occupied(ipc, root(z)) || !occupied(ipc, root(moved)) {
+        wrong |= 1 << 9;
+    }
+    // An IPC transfer of the moved Zombie: nothing processed.
+    let got = transfer(ipc, x, moved);
+    if got != [0, 0, 0, u64::MAX] {
+        wrong |= 1 << 6;
+    }
+    // A capability lookup stops at it: a Call on it is an invocation of
+    // the Zombie.
+    if call_label(moved) != (INVALID_CAPABILITY, 0) {
+        wrong |= 1 << 7;
+    }
+    wrong
+}
+
+/// Attacks 3, 5 and 8 on a Zombie caught in view: with a CNode of 2^18
+/// slots, which TCG takes several slices to clear, or if a faster machine
+/// clears it in one, with one of 2^20.
+fn zombie_in_view(bi: &BootInfo, a: &mut Alloc<'_, '_>, x: CPtr) {
+    for radix in [18, 20] {
+        if catch_zombie(bi, a, x, radix) {
+            return;
+        }
+    }
+    fail!("redteam: caps: the watcher never saw the Zombie, with 2^20 slots to clear");
+}
+
+/// One try of [`zombie_in_view`] with a CNode of `2^radix` slots; false if
+/// the deletion finished before the watcher saw its Zombie.
+fn catch_zombie(bi: &BootInfo, a: &mut Alloc<'_, '_>, x: CPtr, radix: u64) -> bool {
+    Z_SEEN.store(0, Ordering::Relaxed);
+    Z_LOOKS.store(0, Ordering::Relaxed);
+    Z_DELETED.store(false, Ordering::Relaxed);
+    let ipc = a.ipc;
+    let big = a.obj(ObjectType::CNode, radix, "a big CNode");
+    let moved = a.slot();
+    let free = a.slot();
+    let tcb = a.obj(ObjectType::Tcb, 0, "a TCB");
+    let ntfn = a.obj(ObjectType::Notification, 0, "a notification");
+    Z_SLOT.store(big, Ordering::Relaxed);
+    Z_MOVED.store(moved, Ordering::Relaxed);
+    Z_FREE.store(free, Ordering::Relaxed);
+    Z_TCB.store(tcb, Ordering::Relaxed);
+    Z_HELPER.store(x, Ordering::Relaxed);
+    let deleter = a.obj(ObjectType::Tcb, 0, "the deleter");
+    let watcher = a.obj(ObjectType::Tcb, 0, "the watcher");
+    let buffer = spawn::root_frame_buffer(bi, 2)
+        .unwrap_or_else(|| fail!("redteam: caps: no third KiB of the root task's buffer frame"));
+    let threads = [
+        (
+            Thread {
+                tcb: deleter,
+                fault_ep: 0,
+                stack: STACKS[3],
+                entry: zombie_deleter,
+                args: [big, ntfn, 0, 0],
+            },
+            None,
+        ),
+        (
+            Thread {
+                tcb: watcher,
+                fault_ep: 0,
+                stack: STACKS[4],
+                entry: zombie_watcher,
+                args: [buffer.addr, ntfn, 0, 0],
+            },
+            Some(buffer),
+        ),
+    ];
+    for (t, buffer) in threads {
+        let tcb = t.tcb;
+        ok(
+            "starting the deleter and the watcher",
+            spawn::prepare_with(
+                ipc,
+                &t,
+                spawn::Space {
+                    buffer,
+                    ..spawn::Space::ROOT
+                },
+            )
+            .and_then(|()| tcb_set_priority(ipc, tcb, CAP_INIT_TCB, PROBE_PRIORITY)),
+        );
+    }
+    ok("resuming the deleter", tcb_resume(deleter));
+    ok("resuming the watcher", tcb_resume(watcher));
+    // Both run, at one priority below the helper's, until each waits.
+    spawn::let_others_run(ipc);
+    let seen = Z_SEEN.load(Ordering::Relaxed);
+    let looks = Z_LOOKS.load(Ordering::Relaxed);
+    match seen {
+        2 => {}
+        1 => {
+            println!(
+                "redteam: caps: 2^{radix} slots cleared before the watcher looked again ({looks} looks)"
+            );
+            for t in [deleter, watcher] {
+                ok("suspending", tcb_suspend(t));
+            }
+            return false;
+        }
+        0 => fail!("redteam: caps: the watcher did not finish"),
+        w => fail!(
+            "redteam: caps: the Zombie allowed what it should not: {:#x}",
+            w & !2
+        ),
+    }
+    if !Z_DELETED.load(Ordering::Relaxed) || occupied(ipc, root(big)) {
+        fail!("redteam: caps: the deleter's restarted Delete did not end with its slot empty");
+    }
+    // Deleting the moved Zombie finishes the CNode.
+    ok("deleting the moved Zombie", cnode_delete(root(moved)));
+    if occupied(ipc, root(moved)) {
+        fail!("redteam: caps: the moved Zombie survived its Delete");
+    }
+    for t in [deleter, watcher] {
+        ok("suspending", tcb_suspend(t));
+    }
+    println!(
+        "redteam: caps: a Zombie in view after {looks} looks: no invocation, Copy, Mint, transfer, lookup root or CSpace; moved by Mutate, the restarted Delete found its slot empty, and deleting the moved Zombie finished the CNode"
+    );
+    true
 }
 
 // ---------------------------------------------------------------------------

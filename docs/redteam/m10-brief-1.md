@@ -2,7 +2,8 @@
 
 **Brief:** [`briefs/1-capabilities.md`](briefs/1-capabilities.md).
 **Ran against:** `f9cd8ab` (threat model, briefs: the lead's decisions at
-the start of M10); the tests are commit `5feb2ef` and its follow-up.
+the start of M10); the tests and this report are the three commits on
+it, from `5feb2ef` (`git log f9cd8ab..`).
 **Guarantees attacked:** A1 to A7, A9 to A13, I1, and R16's exploitability
 in the system root builds ([threat model](../threat-model.md#a--gain-authority)).
 **Findings:** none. Every attack the brief lists first was tried; every
@@ -14,7 +15,7 @@ guarantee held. The tests stay as regression tests in `cargo xtask test`.
 | --- | --- | --- |
 | `core/src/cnode/redteam.rs` | `CNode_Copy`, `CNode_Mint`, `CNode_Mutate` and each half of `CNode_Rotate` (and the swap) through `l4core::invoke::invoke`, on a capability of every type and form: CNode, Endpoint and Notification badged and not, a plain copy, Hypervisor unrestricted and restricted, IOPort, IRQHandler, Frame mapped and not, device and not, 4 KiB and 2 MiB, PageTable, PageDirectory, PDPT, PML4, Untyped with and without a child, TCB, Reply, Zombie, IRQControl, IOPortControl. Ten rights words (each right, none, all, bits 4 to 63 set) and 68 data words (the boundary words, CNode guards of size 0, 1, 2, 57, 58, 59, 61, 62 and 63 with bits set above `guard_size` and above bit 58, every row of the Hypervisor Mint data word table, bits 26 and 63). Sources at depth 0, 4094 and 4095. Each result is compared field by field with an oracle written from `docs/abi.md`'s Rights, Capability data and Mint data word tables, not from `cnode.rs`: the copy's whole capability, its node (depth, original, `low`, its place right after its source), the source after (an untyped's watermark full), and no word of memory changed by a failed attempt. About 16,000 attempts per depth; planting `guard_size + radix > 65` or a Frame copy that keeps its mapping record fails it at once | host, and under Miri (sampled, 78 s) |
 | the same, `plain_copies_have_no_children_whatever_is_derived_from_them` | attack 10's host half: a copy of a plain copy, a Mint with badge 0 from it, a badge from that, a copy of the badge; revoking each plain copy deletes nothing, the badged one survives its source's deletion, a second badge is refused, the original's revoke reaches everything | host, Miri |
-| `user/root/src/redteam/caps.rs`, `test=redteam-caps` (`tests/qemu/redteam-caps.scenario`) | ring 3, the root task and threads of its own: the depth chain, IPC transfer of what `derive` refuses, rights, lookups, TCB slots and finalisation (below) | every `cargo xtask test` |
+| `user/root/src/redteam/caps.rs`, `test=redteam-caps` (`tests/qemu/redteam-caps.scenario`) | ring 3, the root task and threads of its own: the depth chain, IPC transfer of what `derive` refuses, rights, lookups, TCB slots, finalisation and a Zombie caught in view (below) | every `cargo xtask test` |
 | the same, `test=redteam-caps-servers` (`tests/qemu/redteam-caps-servers.scenario`, `nic: virtio-net`) | I1: before each of uart, console, term, tui, virtio-net and net starts, a probe thread whose CSpace reaches that very CNode through a guard tries all 16 slots through the CNode's own capability in slot 1, as the server could; a hook at the end of `servers::fill` (`user/root/src/servers.rs`), which does nothing unless this test enabled it | every `cargo xtask test` |
 
 ## Attack by attack
@@ -108,8 +109,8 @@ guarantee held. The tests stay as regression tests in `cargo xtask test`.
    carries capabilities only with Grant) and `test=captransfer`; brief 1
    adds the refused types through IPC in ring 3 (attack 5). A receive slot
    reached only through a Zombie: a lookup stops at the Zombie
-   (`cspace::resolve`), and `receive_slot` then finds no CNode; not
-   reproduced in ring 3 (below).
+   (`cspace::resolve`), and `receive_slot` then finds no CNode (host);
+   in ring 3 the Zombie below is no lookup root and does not transfer.
 8. **TCB slots and binding** (A12, A13). `redteam-caps`: an endpoint as
    CSpace, a PDPT as VSpace, an endpoint as VSpace in `TCB_SetSpace`, a
    device frame as IPC buffer are `IllegalOperation`; a misaligned buffer
@@ -125,8 +126,8 @@ guarantee held. The tests stay as regression tests in `cargo xtask test`.
    QEMU, before each server starts: every slot `fill` did not fill is
    empty (slot 0, and each from the end of the server's table to 15);
    slot 1 is a CNode over the server's own (every probe goes through it);
-   each listed slot answers as its entry says. A badged entry refuses Mutate data (an endpoint or
-   notification), refuses a new badge, cannot receive (cap fault) and has
+   each listed slot answers as its entry says. A badged entry refuses
+   Mutate data (an endpoint or notification), refuses a new badge, cannot receive (cap fault) and has
    not all four rights; a receive endpoint ("with Read") mints a badge,
    whose copy cannot `Call` (no Write), receives, and has not all four
    rights; uart's slot 3 reads COM1's scratch register and slot 4 acks
@@ -156,6 +157,18 @@ guarantee held. The tests stay as regression tests in `cargo xtask test`.
     finalised) and the badged copy's copy leaves the thread blocked;
     deleting E's last capability restarts it, and its restarted `Recv`
     cap faults.
+
+**A Zombie in view** (attacks 3, 5 and 8, added). A thread deletes the
+last capability to a CNode of 2^18 slots, which takes TCG several time
+slices; a second thread at its priority runs when the timer preempts the
+deletion, finds a Zombie in the slot (it answers a reserved label with
+`InvalidCapability` 0, yet the slot is full), and moves it with Mutate
+(data ignored). The moved Zombie refuses Copy and Mint, is `InvalidRoot`
+as a slot argument's root, is `IllegalOperation` as a CSpace in
+`TCB_Configure`, transfers nothing by IPC, and a `Call` on it is
+`InvalidCapability` 0. The first thread's restarted Delete finds its slot
+empty and returns; deleting the moved Zombie finishes the CNode. (If a
+faster machine clears 2^18 slots inside one slice, the test tries 2^20.)
 
 ## Notes on the brief and the threat model
 
@@ -189,12 +202,12 @@ guarantee held. The tests stay as regression tests in `cargo xtask test`.
   `Hypercalls` and `PagingStore`, and its slot names paths from the
   root. Not done in the time; the decoder is covered by M4's random
   invocations with their audit and by this brief's oracle test.
-- **A Zombie in a nameable slot from ring 3** (as a CSpace or VSpace root,
-  as `src_root`, on a receive slot's path). A user can keep a Zombie in
-  view only by catching a preempted deletion from a higher-priority
-  thread woken mid-way; no ring-3 test does that yet. The host tests
-  (`revoke_and_delete_on_zombies`, the Zombie cases of
-  `configure_errors_in_order`, `cspace`) cover the logic.
+- **A Zombie on a receive slot's path, or as a VSpace root, in ring 3.**
+  The Zombie caught in view is tried as a CSpace root, a lookup root and
+  an extra capability; the rest is the host's
+  (`revoke_and_delete_on_zombies`, `configure_errors_in_order`,
+  `cspace`). A TCB's Zombie (five slots, a few preemption points) was not
+  caught.
 - **A probe on Hyper-V.** vmbus and netvsc are checked by review only; no
   VHDX was built, as the lead's decision allows.
 - **A thread running with a 2 MiB IPC buffer.** Accepted in ring 3; its

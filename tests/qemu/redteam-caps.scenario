@@ -11,7 +11,9 @@
 # arguments' depths and guards through two levels, TCB slots (wrong
 # types, a CSpace whose guard fails every lookup stops its thread after
 # one call, binding one to one), and finalisation (only the last of
-# interleaved copies releases a waiter).
+# interleaved copies releases a waiter), and a Zombie caught in view while
+# a deletion of a 2^18-slot CNode is preempted: no invocation, Copy, Mint,
+# lookup root, CSpace or transfer takes it, and it can be moved.
 cmdline: test=redteam-caps
 exit: success
 expect: root: cmdline "test=redteam-caps"
@@ -21,6 +23,7 @@ expect: redteam: caps: rights:
 expect: redteam: caps: lookups:
 expect: redteam: caps: TCB slots:
 expect: redteam: caps: finalisation:
+expect: redteam: caps: a Zombie in view after
 expect: TEST PASS
 expect: DEBUG HALT 0 from TCB
 forbid: TEST FAIL
