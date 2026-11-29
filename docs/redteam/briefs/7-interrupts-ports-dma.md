@@ -116,7 +116,14 @@ that writes memory by DMA is the host, which is out of scope.
    generation that changes mid-read, `DEVICE_NEEDS_RESET`, a garbage ISR)
    and a proptest that the driver never panics, never follows a bad
    element, never names memory outside its DMA frame, and keeps the frame
-   queues' owners' rules.
+   queues' owners' rules. Then the double fetch, the classic bug of
+   drivers that share memory with something hostile: a device that
+   rewrites a used element's `id` or `len`, and a hostile side of the
+   frame queues (a compromised driver against `net`, or `net` against the
+   driver) that rewrites an entry, a length or an index, between any two
+   of the other side's reads, with preemption at every access as the
+   end-to-end tests do but the peer hostile. Every value must be read
+   once, checked, and used as read.
 8. **The wire** (I9): extend `net`'s proptest with IHL and total-length
    extremes, IP options, fragments, UDP lengths 0, 7, 8 and past the
    payload, odd ICMP lengths, ARP with wrong hardware or protocol sizes,

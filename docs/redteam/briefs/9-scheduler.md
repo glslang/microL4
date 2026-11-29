@@ -104,7 +104,16 @@ that receives another's TCB capability is the case to look for.
    4 KiB is right on Hyper-V), in a revoke of a large tree, in deleting a
    PML4 with every lower entry mapped, and in IPC of 120 words and three
    capabilities; measure the PIT's latency under each. Brief 6's fuzzer
-   prints the longest invocation per label; use it.
+   prints the longest invocation per label; use it. The selftest kernel
+   already times, at the calibrated TSC rate, the longest stretch between
+   two polls of one operation and from its start to its first poll
+   (`arch::poll_stats`, `reset_stretches`; `test=retype` prints them), so
+   a kernel self-test can give these numbers without ring 3's entry and
+   exit in them. Then the converse: with the PIT at its highest rate, or a
+   level pin held high, show that each restart of a preemptible call does
+   at least one unit of work before it polls, so no interrupt rate
+   livelocks a reset, a revoke or a deletion that a thread above the
+   interrupt's waiter keeps restarting.
 6. **Priority inversion in the built system** (R7, T5): for every
    client and server pair, check root's constants (`servers.rs`:
    `UART_PRIORITY` 200, `CONSOLE_PRIORITY` 150, `TERM_PRIORITY` 125,

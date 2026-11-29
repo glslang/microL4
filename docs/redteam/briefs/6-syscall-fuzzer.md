@@ -32,8 +32,8 @@ generators this one grows from. Record `git log --oneline -1`.
 | A4 | A lookup ends within 64 levels and never overflows or panics, for any `CPtr`, depth and guard |
 | A9 | Send, Call and receive need their rights |
 | A15 | A fault reply sets only its type's registers |
-| A21 | Without `debug`, numbers 16 to 31 raise `UnknownSyscall` |
-| A22 | Debug system calls read no user memory |
+| A21 | Without `debug`, numbers 16 to 31 raise `UnknownSyscall` (the release seed issues 16, 17 and 18) |
+| A22 | Debug system calls read no user memory (review of `dispatch::debug_call`; the fuzzer issues only 18 on a debug kernel) |
 | M16 | Every slot address the kernel uses is a live slot |
 | M18 | The kernel touches an IPC buffer only through its frame, with the right rights, 128 words at most |
 | M19 | A receiver gets only the delivered words |
@@ -97,23 +97,47 @@ invocations without a kernel panic".
   every arena thread's, W's above F's.
 - **Recovery.** Every message W receives with F's badge (a fault, or a
   forged one: F holds a copy of its fault endpoint and can copy it to
-  arena threads) is answered with a reply that stops its sender (a
-  non-zero label), after which W restarts F. L's signal means F is not
-  runnable, so W restarts it. Restarting F is `TCB_Suspend`, then
-  `TCB_Configure` and `TCB_SetSchedParams` with F's own CSpace, VSpace,
-  IPC buffer, fault endpoint, priority and MCP, the fixed slots of C put
-  back, then `TCB_WriteRegisters` to the fuzz entry with a fresh stack and
-  resume. F's own state (the generator's state, its counter, its model of
-  C) is in its data pages, so it continues the stream where it stopped.
+  arena threads) is answered, and F goes on as cheaply as the fault type
+  allows: an `UnknownSyscall` by a label-0 reply whose 18 words set `rip`
+  past the `syscall` and one register F reads as "faulted"; a
+  `UserException` by one that sets `rip`, `rsp` and `rflags`; a
+  `CapFault` or `VMFault`, whose reply sets no register, by a reply that
+  stops it (a non-zero label) and one `TCB_WriteRegisters` to the fuzz
+  entry with a fresh stack and resume. About a quarter of the calls
+  fault (the unknown numbers, most raw `CPtr`s, receives on capabilities
+  that are not endpoints or notifications), so this path sets the rate.
+  The full restart, `TCB_Suspend`, then `TCB_Configure` and
+  `TCB_SetSchedParams` with F's own CSpace, VSpace, IPC buffer, fault
+  endpoint, priority and MCP, the fixed slots of C put back, then
+  `TCB_WriteRegisters` and resume, follows L's signal (F is not
+  runnable), the watchdog below, and every fault in a self epoch, where F
+  may have changed its own TCB. A forged message costs only time: its
+  reply goes to the forger. F's own state (the generator's state, its
+  counter, its model of C, and the call it is about to make, so that a
+  restart marks that call's effect unknown) is in its data pages, so it
+  continues the stream where it stopped.
 - **A spinning arena thread** at F's MCP would starve L. Root runs the PIT
   at 100 Hz on GSI 2, as `test=redteam-irq` does
   (`user/root/src/redteam/irq.rs`); at each tick W compares F's counter,
   which it reads through a read-only mapping of F's state page, with the
   last; after 20 ticks without progress it ends the epoch early.
 - **Epochs.** An epoch is 5,000 invocations (`fuzz.epoch=`). At each,
-  W suspends F, revokes the epoch's untyped (every arena object dies, and
-  every capability to one), rebuilds the starting set and restarts F. The
-  revoke itself is part of the test.
+  W suspends F; revokes the epoch's untyped (every arena object dies, and
+  every capability to one) and its own originals of everything else it
+  put in C (C itself, F's fault endpoint and TCB, the IRQHandlers, the
+  IOPort, the framebuffer untyped), so nothing F copied or moved
+  survives into the next epoch; then checks what no panic would show:
+  every slot of C is empty (a Move of a slot onto itself is
+  `FailedLookup` for an empty one, as `test=captransfer` asks), the arena
+  untyped retypes whole into one untyped of its own size (so no object
+  of the epoch is left inside it), and the canary frames hold their
+  pattern. A failed check is `TEST FAIL`. Then W rebuilds the starting
+  set and restarts F. The revoke itself is part of the test.
+- **Canaries.** W retypes a few frames from the arena's parent just
+  before and just after the arena, fills them with a pattern and maps
+  them in its own VSpace alone. A kernel write to memory F was not given
+  (a stray clear, a write through a stale translation, a retype in the
+  wrong place) breaks no assertion; only a check like this sees it.
 
 ### What F holds
 
@@ -157,7 +181,9 @@ Each invocation, from a SplitMix64 stream seeded by `fuzz.seed=<n>`:
    `Recv` 4%, `ReplyRecv` 4%, `Reply` 4%, `Yield` 2%, and 7% a number
    that is no system call (0, 9 to 15, 19 to 31, 32, 2^63, `u64::MAX`).
    Never 16 (`DebugPutChar`) or 17 (`DebugHalt`), which a debug kernel
-   would obey; 18 (`DebugDumpScheduler`) at most once an epoch.
+   would obey; 18 (`DebugDumpScheduler`) at most once an epoch. On the
+   release kernel, 16, 17 and 18 join the numbers that are no system call
+   (A21).
 2. **The target:** 80% a slot F's model says holds a capability, 10% one
    it says is empty, 10% a raw `CPtr` from the boundary words (the M4
    fuzzer's `BOUNDARY`, plus 255, 256, guard patterns and `u64::MAX`).
@@ -178,7 +204,14 @@ Each invocation, from a SplitMix64 stream seeded by `fuzz.seed=<n>`:
 6. **The other registers:** `rax`, `rbx`, `rbp` and `r12` to `r14`
    random; 1% of calls with RSP set to a boundary word (saved and put back
    after), 1% with TF, AC, DF or NT set before the `syscall`.
-7. **After it:** F updates its model of C from what succeeded (retype and
+7. **After it:** F checks what the ABI says the call left alone. After a
+   kernel reply, the registers past its `length` keep the values F wrote,
+   and its words are the error's detail words or the invocation's results
+   in their ranges (anything else there, a kernel address above all,
+   would be a leak no assertion catches); after `Send`, `NBSend` and `Reply`,
+   `rdi`, `rsi` and MR0 to MR3 are as F left them (abi, "Registers for
+   each system call"). A broken check is `TEST FAIL` with the invocation.
+   Then F updates its model of C from what succeeded (retype and
    Copy fill slots, Move moves them, Delete and Revoke empty them, what it
    cannot know it marks unknown), counts the outcome by object type, label
    and error, and stores its counter and state.
@@ -208,9 +241,11 @@ trips, a third of them 120-word messages both sides check, and takes
 150 µs, and the design records 80 to 90 µs for the fastest one-word one
 under TCG. Most fuzz calls are one system call that fails in decoding,
 with no switch, perhaps 30 to 40 µs; faults add a round trip through W
-and a restart, and retypes clear memory. **Estimate: 10,000 to 20,000
+and a resume, and retypes clear memory. **Estimate: 10,000 to 20,000
 invocations a second, so a million takes 50 to 100 s**, more than one
-60-second boot, whatever `timeout:` says. So:
+60-second boot, whatever `timeout:` says. With a quarter of the calls
+faulting (Recovery, above), each costing two or three times a round
+trip, the lower end, or 5,000 a second, is likelier. So:
 
 - `tests/qemu/redteam-fuzz.scenario`: `fuzz.seed=1 fuzz.count=20000`, a
   few seconds, in every `cargo xtask test`;
@@ -219,8 +254,17 @@ invocations a second, so a million takes 50 to 100 s**, more than one
   each by default, every boot well inside 60 s even at 5,000 a second;
 - one seed on the release kernel (`cargo xtask fuzz --kernel release
   --seeds 11-11`), where W prints through `libsys::output::Polled` on its
-  COM1 IOPort, as `watch` does, and ends through the exit port: the
-  kernel that ships has no debug calls and no `check_slot`.
+  COM1 IOPort, as `watch` does, and ends through the exit port: that
+  kernel has no debug calls and prints nothing. Like every kernel xtask
+  builds, it is built in the dev profile, so its debug assertions
+  (`check_exit`, `check_slot`) and overflow checks are still on;
+- one seed in cargo's release profile (optimised, no debug assertions,
+  wrapping arithmetic) on the release kernel, `cargo xtask fuzz --release
+  --kernel release --seeds 12-12`: no scenario or CI image boots that
+  build today, and code that
+  is wrong only when optimised (an inline `asm!` with a clobber missing,
+  undefined behaviour in `arch`) shows only there. If xtask's `--release`
+  does not build a bootable image, the report says so.
 
 Measure the real rate first: W prints invocations a second from the TSC
 in every progress line. If it is far from the estimate, change the split,
@@ -235,11 +279,22 @@ not the limit.
   failure; a release kernel's prints nothing and exits with failure
   (`kernel/src/main.rs`'s `panic`); both fail the scenario.
 - A hang (no interrupt, no progress) runs into the scenario's timeout;
-  W's progress lines say where it stopped.
-- The scenarios run in the default profile, so the kernel's
-  `debug_assert!`s are on: `sched::check_exit` at every exit
-  (`kernel/src/arch/x86_64/thread.rs`), and with `debug`,
-  `Objects::check_slot` on every slot address. An assertion is a panic.
+  W's progress lines say where it stopped. A triple fault resets the
+  machine, and xtask runs QEMU with `-no-reboot`, so QEMU exits with
+  status 0 (from memory), not `isa-debug-exit`'s success, and the
+  scenario fails rather than boot the test again.
+- The scenarios run in the dev profile, so the kernel's `debug_assert!`s
+  are on in both kernels: `sched::check_exit` at every exit
+  (`kernel/src/arch/x86_64/thread.rs`), and `Objects::check_slot` on
+  every slot address and `Objects::check` on every range it zeroes
+  (`kernel/src/arch/x86_64/objects.rs`; debug assertions, not the
+  `debug` feature); arithmetic overflow panics too. An assertion is a
+  panic.
+- What no panic shows: a kernel that writes memory it should not, leaks
+  a word, or leaves a capability behind. The epoch-end checks, the
+  canaries and F's after-call checks above look for those; `ipc::check`
+  and `cdt::check_slot` over every slot run only in the host fuzzer,
+  which is why it comes first.
 
 ### Replaying a failure
 
@@ -259,6 +314,16 @@ W keeps, per label, the longest invocation by the TSC (one entry, with
 interrupts off unless preempted), and prints the top ten at the end: the
 input brief 9 needs for the longest unpreemptible stretch (T4).
 
+### Optional: preemption on demand
+
+The selftest kernel can already make the n-th preemption point from now
+preempt with no interrupt pending (`arch::inject_preemption`, which the
+kernel's own `test=retype` uses). A selftest-only command-line key, read
+by kernel test code, that re-arms it at random (say `fuzz.kpreempt=<n>`)
+would restart calls at points the 100 Hz timer seldom reaches (K9). It
+is test code under `selftest` and changes no ABI; the session decides
+whether it is worth building and says why in the report.
+
 ## Attacks this enables
 
 - Every invocation of every object type with words around each check in
@@ -275,9 +340,11 @@ input brief 9 needs for the longest unpreemptible stretch (T4).
 - The host fuzzer covers every object type and runs a million steps in
   `cargo test` time with `REDTEAM_SEEDS`; its default run is short enough
   for CI.
-- `test=redteam-fuzz`, its scenario and `cargo xtask fuzz` exist;
-  `cargo xtask fuzz` has run its million, with the release seed, and no
-  `KERNEL PANIC`, on the commit the report names; the rate is measured.
+- `test=redteam-fuzz`, its scenario and `cargo xtask fuzz` exist, with
+  the epoch-end checks, the canaries and the after-call checks;
+  `cargo xtask fuzz` has run its million, with the release seed and the
+  release-profile seed, and no `KERNEL PANIC` or `TEST FAIL`, on the
+  commit the report names; the rate is measured.
 - Every crash, hang or broken guarantee either fuzzer found is a finding
   with a write-up and a minimal proof of concept (a host test where the
   logic allows), fixed or accepted.

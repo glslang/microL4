@@ -28,7 +28,8 @@ Record `git log --oneline -1`.
 | A3 | A Hypervisor Mint only narrows; a restricted capability acts only on its own connection with its own rights; `Eom` and `VpIndex` need an unrestricted one |
 | A19 | User code can neither make a hypercall nor touch a synthetic MSR |
 | M18 | The kernel never uses a SynIC page as an IPC buffer and never reads or writes the SIM or SIEF page after boot |
-| M21 | For a user, the hypervisor touches only the kernel's input page and the SynIC frames, apart from the pages a VMBus message names |
+| M21 | For a user, the hypervisor touches only the kernel's input page and the SynIC frames, apart from the pages a VMBus message names; no overlay page covers untyped or any kernel object but its own page |
+| K16 | A SINT is unmasked only while a handler exists, and its delivery follows the edge rule (at most three per Ack) |
 | K17 | The kernel calls the hypercall page only once the MSR reads back enabled at `.hvcall`; it touches a synthetic MSR only with its privilege bit |
 | I3 | `vmbus` names to the host only pages root gave it; `netvsc` can make the host write only its receive buffer |
 | I6 | `vmbus` and `netvsc` take nothing the host writes on trust; `netvsc` acknowledges every receive-buffer packet once |
@@ -121,7 +122,13 @@ offer wins. Nothing has run `vmcall` or touched a synthetic MSR from ring
    and lengths whose sum overflows 32 bits, the per-packet element of size
    0 at offset 0, NVSP completions for unknown IDs, receive sections past
    the buffer, and link changes after setup. Each must be counted and
-   refused, never followed, and never panic or loop.
+   refused, never followed, and never panic or loop. Then the double
+   fetch: the host writes the rings, the SIM slot and the receive buffer
+   while the guest reads them, so let `hvmock` rewrite a packet's header,
+   a length, an RNDIS offset or a message's size between any two of the
+   driver's reads of it (preemption at every access, as the end-to-end
+   tests do, with the host hostile). Every value must be read once,
+   checked, and used as read.
 7. **Pages named to the host** (I3, R5): `vmbus` names only pages
    computed from `vmbus::Start` and `vmbus::layout` (`hvmock` fails any
    other: `a_connect_naming_another_page_fails_the_test`,
@@ -132,7 +139,13 @@ offer wins. Nothing has run `vmcall` or touched a synthetic MSR from ring
 8. **The hypercall page** (K17): review `kernel/src/arch/x86_64/hyperv.rs`
    against ADR 0029: no capability unless the MSR reads back enabled at
    `.hvcall`; `HypercallMsr::off` for a page enabled elsewhere, which no
-   test reaches; the disassembly check's `.hvcall` rule.
+   test reaches; the disassembly check's `.hvcall` rule. Then M21's other
+   half: for every overlay the firmware or the kernel may have enabled
+   (the hypercall page, the SIM and SIEF, the VP assist page, the
+   reference TSC page; the monitor pages are `vmbus`'s, R4), say where it
+   lies and show that no untyped or kernel object but its own page covers
+   it (the design's "No hypervisor overlay page" row; at the M3 check the
+   firmware had left only SCONTROL on, which the kernel turned off).
 9. **A SINT flood** (K16, Hyper-V only): the host can send messages as
    fast as `vmbus` takes them; the kernel's delivery is the edge rule
    (three per Ack). Review, and measure on the owner's run if a probe is

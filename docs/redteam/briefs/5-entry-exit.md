@@ -95,7 +95,10 @@ Left open by name (`STATUS.md`, `docs/design.md`):
    `rflags`), with RIP, RSP and the bases at 2^47 - 1, 2^47, 2^48,
    `0xFFFF_8000_0000_0000` and `u64::MAX`, and RFLAGS with each bit set;
    read them back with `TCB_ReadRegisters` and resume. Every value must
-   read back sanitised and leave by `iretq` without a ring-0 fault.
+   read back sanitised and leave by `iretq` without a ring-0 fault. Also
+   A23: no invocation writes a debug register (read the TCB invocations'
+   decoder); `mov` to and from DR6 and DR7 from ring 3 after a single
+   step (the `mov dr7` probe exists) must fault.
 3. **Deferred single steps before every entry** (K5): `redteam-movss`
    covers `mov ss` before five entries. Add `pop ss`, and `mov ss` before
    a faulting load (#PF), `int 0x30` (a device vector, #GP), `syscall` in
@@ -113,7 +116,16 @@ Left open by name (`STATUS.md`, `docs/design.md`):
    ring 3 whose frame stays on IST4 while the handler runs on the kernel
    stack (`test=ring3` checks one). Read the entry stubs
    (`kernel/src/arch/x86_64/entry.rs`, `trap.rs`) for every path that
-   reads GS, and check each is keyed on the saved CS.
+   reads GS, and check each is keyed on the saved CS. Then the two
+   windows: list every instruction that runs in ring 0 with the user's
+   RSP or GS (`syscall_entry` up to its stack switch; `exit_sysret` from
+   its RSP load, and both exits from their `swapgs`, to `sysretq` or
+   `iretq`) and show that only an NMI, #MC or #DB can arrive there, each
+   on its own IST stack. For each pair of NMI, #MC, #DB and #DF, say
+   whether the second can arrive while the first's frame is live on its
+   IST stack, the nested-NMI and IST-reuse bugs of other kernels, and
+   what then (the design's answer: NMI and #MC never return, and a #DB
+   from ring 3 leaves IST4 for the kernel stack).
 6. **Flags in ring 0** (K3): the kernel has two `sti`, both in the
    `.text.idle` section (`trap.rs`'s `idle_loop` and, with `selftest`,
    `idle_loop_int`). Propose a source check like `stac`'s
@@ -124,7 +136,10 @@ Left open by name (`STATUS.md`, `docs/design.md`):
    entry stubs save the frame into the TCB, `copy_into_frame` and the IPC
    buffer go through the direct map. Probes 74 to 76 give `syscall` a
    non-canonical and a kernel RSP and `int3` a kernel RSP; add an
-   unmapped and an NX page as RSP, and a #PF taken with each.
+   unmapped and an NX page as RSP, and a #PF taken with each. And M3's
+   "never cleared": list every write of CR0, CR4 and EFER in
+   `kernel/src/` and show none after boot clears WP, SMEP, SMAP, PGE or
+   NXE (the PGE toggle of boot step 8 sets it again at once).
 8. **FP state** (M20, K7): every XSAVE header a thread can leave with
    `xrstor` (probes 70 to 72 try a bad header and reserved MXCSR bits);
    AVX with XCR0 = `0x3`
@@ -135,7 +150,17 @@ Left open by name (`STATUS.md`, `docs/design.md`):
 9. **Selectors** (R8): thread A loads DS, ES, FS and GS with each
    user-loadable selector, thread B reads its own after a switch: only
    the values may cross, the bases stay B's. Loading a kernel or TSS
-   selector faults (probes exist).
+   selector faults (probes exist). Then the descriptor tricks: `lar`,
+   `lsl`, `verr` and `verw` on every selector up to the GDT limit `0x37`
+   and past it, and on LDT selectors (TI = 1; there is no LDT); the TSS
+   descriptor's upper half (selector `0x30`) loaded as a data segment and
+   as a far-return target. espfix (Linux's fix for an `iretq` to a 16-bit
+   stack segment, which leaks RSP bits 16 to 31) needs a 16-bit SS and a
+   32-bit or 16-bit code segment, and the ABI's GDT has neither: confirm
+   that from the descriptors' bits. From memory, on AMD `sysretq` leaves
+   SS's hidden attributes as ring 0 had them, which a 64-bit thread does
+   not notice; record the owner's host's CPU vendor from the Hyper-V
+   run.
 10. **Recursion and the kernel stack** (K6): find any kernel path whose
     stack depth a user controls (the Zombie recursion is two levels; the
     derivation list is walked in loops). A depth-4095 chain (brief 1's)

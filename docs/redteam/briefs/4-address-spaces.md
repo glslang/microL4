@@ -72,6 +72,12 @@ does. `redteam-tlb` has never run on Hyper-V.
    the pattern must be unchanged: a walk through a stale cached table
    would set accessed and dirty bits in what is now a frame (design, "TLB
    maintenance"). On QEMU this cannot fail; it needs the Hyper-V image.
+   In the same image, **global entries** (M2, M6): map a page at X in
+   VSpace A and touch it, then run a thread of VSpace B, which maps
+   nothing at X, and touch X: it must fault. A user leaf with G = 1 would
+   survive the CR3 write at the switch, so this is the ring-3 check of
+   "no user translation is global". There is one core, so no TLB
+   shootdown to race (threat model, "Out of scope").
 3. **Tables still in use** (M9): unmap a page table that still holds
    mapped frames (it keeps its entries and is unreachable; Map refuses it
    until its own Unmap empties it), then `Frame_Unmap`, `Frame_Remap` and
@@ -85,7 +91,11 @@ does. `redteam-tlb` has never run on Hyper-V.
    (unmapped) mapped at a second address and in a second VSpace, which is
    allowed, then unmap and delete either; `Frame_Map` of a frame already
    mapped (refused); a 2 MiB frame where a page table is present, and a
-   page table where a 2 MiB frame is.
+   page table where a 2 MiB frame is. Self-maps, the classic way to turn a
+   page table into a frame: each level is its own type and maps only when
+   empty, so a structure mapped into itself or below itself needs a type
+   confusion (a table capability decoded as another level's, or a frame's
+   physical address that is a table's); look for one.
 5. **Back-references under relocation** (M9, M11): Move, Mutate and
    Rotate mapped frame and table capabilities between CNodes, put one in
    slot 0 of a CNode that is then deleted (the Zombie swaps it), save a
@@ -97,11 +107,17 @@ does. `redteam-tlb` has never run on Hyper-V.
 6. **Ranges and rights** (M5, M6, M7): `Frame_Map` and the table maps at
    `USER_MIN` - 1, `USER_MIN`, `USER_TOP - 0x1000`, `USER_TOP`, 2^47 - 1,
    2^47, the kernel half, and addresses with low bits set (ignored for
-   tables); `Frame_Remap` to more rights than the capability has, a RAM
-   frame to write-combining, a device frame to write-back, and a
-   write-only rights word (all refused); execute on a frame with Read only
-   is allowed (design, "Mapping": execute is a mapping choice), so check
-   it never yields a writable entry.
+   tables); a 2 MiB frame at `USER_TOP - 0x20_0000`, at `USER_TOP -
+   0x1000` (misaligned) and at `0xFFFF_FFFF_FFE0_0000`, where address
+   plus size wraps to 0; each attribute on a 2 MiB frame, whose PAT bit
+   is bit 12 of the entry, not bit 7 (PS); `Frame_Remap` to more rights
+   than the capability has, a RAM frame to write-combining, a device
+   frame to write-back, and a write-only rights word (all refused); and
+   from ring 3, what M4 says boot left: no kernel text, data or
+   `.rootimage` page is reachable through any user mapping or untyped
+   (brief 3's attack 6 is the untyped side). Execute on a frame with Read
+   only is allowed (design, "Mapping": execute is a mapping choice), so
+   check it never yields a writable entry.
 7. **The VSpace slot** (M10): a thread whose VSpace slot holds a PDPT, a
    frame, a Zombie or nothing runs no user code (`set_vm_root` loads the
    kernel PML4, its next fetch faults); delete the loaded PML4's last
@@ -120,14 +136,15 @@ does. `redteam-tlb` has never run on Hyper-V.
   and a test for the `finalise` item. These run under Miri in CI.
 - **Ring 3:** extend `user/root/src/redteam/vm.rs` (`test=redteam-tlb`)
   or add `test=redteam-paging` with its scenario; and give the owner the
-  VHDXs of attacks 1 and 2, since only a real TLB can fail them.
+  VHDXs of attacks 1 and 2 (the global-entry probe included), since only
+  a real TLB can fail them.
 
 ## Done when
 
 - Every attack above has been tried, with the test that shows it held or
   the finding that broke it.
-- The Hyper-V images of attacks 1 and 2 exist in CI with their README
-  rows, and the report says whether the owner has run them; the brief is
+- The Hyper-V images of attacks 1 and 2, with the global-entry probe,
+  exist in CI with their README rows, and the report says whether the owner has run them; the brief is
   not done on QEMU's evidence alone for M10.
 - Each finding has its write-up `docs/redteam/m10-<name>.md` and its
   proof of concept.

@@ -102,7 +102,14 @@ IPC model's limits"), so no random test mixes revoke with queued IPC.
      revoke deletes them: at a higher priority it can starve the revoker
      anyway; at the same priority, find whether the revoke still finishes,
      and say how long it takes;
-   - retypes from the untyped being revoked, or from a copy of it.
+   - retypes from the untyped being revoked, or from a copy of it;
+   - rewrites the revoker's arguments before its restart: its `rdi` and
+     MR words with `TCB_WriteRegisters` while it is `Restart`, or its IPC
+     buffer from a second thread in its VSpace, so the restarted call names
+     another slot, depth or object (K9: the call restarts with whatever
+     arguments it then has; the work done must stay done, and the new call
+     must act as a fresh one). Do the same to a preempted `CNode_Delete`
+     of a CNode; brief 3 does it to a preempted `Untyped_Retype`.
 6. **Zombies left behind** (M15): leave a Zombie with a call cut short,
    then Copy, Mint, Move, Rotate, invoke and look up through its slot;
    finish it with Delete and with a revoke of an ancestor untyped; under a
