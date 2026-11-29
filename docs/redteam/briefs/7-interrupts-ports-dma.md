@@ -168,3 +168,25 @@ that writes memory by DMA is the host, which is out of scope.
 - The report `docs/redteam/m10-brief-7.md` names the commit, the
   guarantees attacked, what held and by which test, the findings, and
   what was left untried and why.
+
+## After the run
+
+Brief 7 ran at `e540702` and found two things, both accepted by
+construction under R3; its report is [`m10-brief-7.md`](../m10-brief-7.md).
+Its notes on this brief:
+
+- **Attack 4's "the LAPIC refuses 0 to 15 (from memory)"**: QEMU 8.2's
+  local APIC delivers MSI vectors 0 to 15, and on 8 and 10 to 14 the
+  kernel misreads the frame
+  ([`m10-msi-exception-vectors.md`](../m10-msi-exception-vectors.md),
+  [R24](../../threat-model.md#accepted-risks)). Whether Hyper-V refuses
+  them is unchecked.
+- **Attack 4 names 16 and 19** as the vectors with no error code to
+  watch; they read right. The misread ones are the error-code vectors, 8
+  and 10 to 14, whose stubs push no error code because the CPU pushes
+  one, which an interrupt does not. The brief does not name them.
+- **Attack 4's `0xFF`**: an MSI there sets its ISR bit, which the kernel
+  never clears, so every interrupt stops
+  ([`m10-msi-spurious-vector.md`](../m10-msi-spurious-vector.md),
+  [R23](../../threat-model.md#accepted-risks)). The design's "`0xFF`
+  never" EOI'd holds only for the local APIC's own spurious interrupt.

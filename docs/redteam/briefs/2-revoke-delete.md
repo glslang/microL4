@@ -150,3 +150,27 @@ IPC model's limits"), so no random test mixes revoke with queued IPC.
 - The report `docs/redteam/m10-brief-2.md` names the commit, the
   guarantees attacked, what held and by which test, the findings, and
   what was left untried and why, with the R15 and R16 re-tests' results.
+
+## After the run
+
+Brief 2 ran at `a605c59` and found nothing; its report is
+[`m10-brief-2.md`](../m10-brief-2.md). Its notes on this brief:
+
+- **Attack 5's rewritten arguments "or its IPC buffer"**: `CNode_Revoke`
+  and `CNode_Delete` take their arguments in MR0 and MR1, which are
+  registers, and no capability, so only `TCB_WriteRegisters` can change
+  them. The buffer matters for the calls whose extra capabilities are
+  buffer words (Retype, Copy, Mint, Move, Mutate, Rotate).
+- **Attack 5's partial revoke "needs the last capability to a CNode on
+  that path"**, and R15's "holding a CNode on its path": a plain copy of
+  such a CNode cannot cut the revoke short, and deleting its original
+  hands its children to its untyped. What can is a revoke of an ancestor
+  of every capability to the CNode (its original or its untyped), or the
+  revoker's TCB. Root gives neither to a server or client. The threat
+  model's R15 now says so.
+- **Attack 5's same-priority copier**: the revoke finishes against one
+  and three copiers; about seven could hold it off, which only root can
+  make. The threat model records it as
+  [R26](../../threat-model.md#accepted-risks).
+- **K13** (threat model): its tests checked the queues and bindings of
+  live objects only; `dead_names_nothing` now checks from the dead side.

@@ -125,3 +125,15 @@ cannot reach kernel memory, nothing can.
 - The report `docs/redteam/m10-brief-3.md` names the commit, the
   guarantees attacked, what held and by which test, the findings, and
   what was left untried and why.
+
+## After the run
+
+Brief 3 ran at `f9cd8ab` and found nothing; its report is
+[`m10-brief-3.md`](../m10-brief-3.md). Its notes on this brief:
+
+- **Attack 1**: fixed-size types ignore `size_bits` at every value,
+  `u64::MAX` included, as `docs/abi.md` says. "Below 64" is seL4's rule
+  (design, Memory and retype, "Compared with seL4").
+- **Attack 4**: a new child untyped starts with its watermark at 0, so its
+  first retype clears nothing. Only an untyped that was filled and freed
+  resets all of it, which is how the test prepares its 64 MiB untyped.

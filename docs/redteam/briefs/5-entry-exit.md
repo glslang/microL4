@@ -191,3 +191,32 @@ Left open by name (`STATUS.md`, `docs/design.md`):
 - The report `docs/redteam/m10-brief-5.md` names the commit, the
   guarantees attacked, what held and by which test, the findings, the R8
   re-test, and what was left untried and why.
+
+## After the run
+
+Brief 5 ran at `3fbe07d` and found nothing on QEMU; its report is
+[`m10-brief-5.md`](../m10-brief-5.md). Its images wait for the owner's
+Hyper-V run. Its notes on this brief:
+
+- **Attack 1's "a `Call` that fails"** ends in a reply, not a fault: a
+  `Call` of an empty slot returns `InvalidCapability` by `sysretq`, as
+  `docs/abi.md` says. Only a `CPtr` that does not resolve gives a
+  CapFault. The test has both.
+- **Attack 3**: `pop ss` is invalid in 64-bit mode (`#UD`), so it defers
+  nothing. A `syscall` with a non-canonical RSP after `mov ss` with TF is
+  reachable only through an `iretq` in ring 3, which QEMU 8.2 stops at
+  SMAP.
+- **"The 11 SMAP probes"**: 12 of `redteam-exceptions`' probes stop at
+  QEMU's SMAP `#PF`; the twelfth, 53 (`iretq` to kernel text), allows
+  that outcome.
+- **K2's "an RSP at or above 2^47 reads back as 0"** is what a thread sees
+  after an exit and what every writer leaves. `TCB_ReadRegisters` of a
+  thread blocked in a fault, and its fault message, give the raw RSP, as
+  the abi's "reads return the stored values" says.
+- **K3's "kernel code with DF = AC = 0"** holds from each stub's `clac;
+  cld` on: a gate clears neither, so a stub's one or two pushes before
+  them run with the thread's AC and DF, onto the kernel stack, with no
+  effect. Its "user code runs with NT = 0" means after each exit: a
+  thread can set NT with `popfq`. The threat model's K2 and K3 now say so.
+- **Attack 6** asks for a source check of `sti` and `popf`; the run made
+  them rules of the release kernel's disassembly check instead.
