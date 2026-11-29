@@ -61,7 +61,9 @@ and `Reply`, `rdi`, `rsi` and MR0 to MR3 untouched; a preempted call's
 registers unchanged when it restarts (K9); a fault reply setting only its
 type's registers (A15); `UnknownSyscall` for 16 to 18 without `debug`
 (A21). The default run is three seeds of 6,000 steps (about 2 s);
-`REDTEAM_SEEDS=10` is the million (about 4 minutes), and
+`REDTEAM_SEEDS=10` is the million (about 4 minutes). A world whose
+threads are all gone ends its epoch early, and only the steps that ran
+count toward a seed's budget; the run prints how many worlds ended so.
 `a_short_random_run_under_miri` runs under Miri: six steps, which pass,
 but take about 4 minutes there, most of it the world's 6 MiB of fake
 memory; the lead may prefer to skip it under Miri in CI.
@@ -138,7 +140,7 @@ with two other briefs' builds.
 | `cargo xtask fuzz` (seeds 1 to 10, selftest kernel, dev profile) | 1,000,000 | 303,359 | 225,353 | 3,273 to 4,032 | 10 passed, about 30 s each; no epoch ended by the watchdog |
 | `cargo xtask fuzz --kernel release --seeds 11-11` (`fuzz.release=1`) | 100,000 | 31,226 | 23,274 | 3,719 | passed |
 | `cargo xtask fuzz --release --kernel release --seeds 12-12` (cargo's release profile: bootable) | 100,000 | 30,684 | 23,124 | 22,893 | passed, 7 s |
-| host, `REDTEAM_SEEDS=10` (`syscall::redteam`) | 1,000,000 steps | 316,907 | 213,056 | (4 minutes) | passed |
+| host, `REDTEAM_SEEDS=10` (`syscall::redteam`) | 1,000,000 steps | 316,907 | 213,056 | (4 minutes) | passed; no world ended early, so every step counted is one that ran |
 
 Seed 1's outcome table, by the target's kind in F's model (columns:
 `NoError`, error codes 1 to 10, faulted, no kernel reply):
