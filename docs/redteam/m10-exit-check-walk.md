@@ -2,10 +2,14 @@
 
 **Guarantee:** T4, attacked by brief 9 (also K14's run-time check).
 
-**Severity:** medium. A ring-3 task with only an untyped of its own can
+**Severity:** high. A ring-3 task with only an untyped of its own can
 make every kernel exit, for every thread at every priority, as long as it
 likes, so interrupts wait and every server slows; it gains no authority,
-reads nothing and crashes nothing.
+reads nothing and crashes nothing. The red team rated it medium, from its
+8,192 threads; the fresh reviewer rated it high, since with 2^18 threads
+an exit would take tens of milliseconds on hardware, longer than a 10 ms
+tick, which comes close to the threat model's "hang it". Fixed either
+way.
 
 **Where:** `kernel/src/arch/x86_64/thread.rs`, `exit_to_scheduled`, which
 ran `debug_assert_eq!(sched::check_exit(&k, QUEUE_LIMIT).err(), None)` at

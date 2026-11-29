@@ -8368,7 +8368,7 @@ report in `redteam/m10-brief-<n>.md`.
 **Results.** All nine briefs ran, and briefs 1 to 6 found nothing. Brief
 9 found that every exit of every xtask kernel, the release kernel
 included, walked every runnable thread under a debug assertion, which a
-task with only an untyped could lengthen at will (T4, medium); it is
+task with only an untyped could lengthen at will (T4, high); it is
 fixed in `01537bc` ([`m10-exit-check-walk.md`](redteam/m10-exit-check-walk.md);
 [Exit](#exit)). Brief 7 found that an MSI on `0xFF` is never EOI'd, so
 every interrupt stops, and that QEMU delivers MSIs on vectors 0 to 15,

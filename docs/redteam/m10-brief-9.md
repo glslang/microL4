@@ -14,7 +14,7 @@ measured.
 
 | Finding | Severity | Proof | Fix | Regression test |
 | --- | --- | --- | --- | --- |
-| [Every kernel exit walked every runnable thread](m10-exit-check-walk.md) (T4, K14's check) | medium | `redteam-sched-release`: a null `Yield` 15 us, then 19,015 us with 8,192 TCBs runnable at priority 0 (any thread with 16 MiB of untyped) | `11afb92`: the full `check_exit` walk only in debug kernels; every kernel runs `sched::check_exit_current`, constant time | the same scenario (12 to 18 us with 8,192 runnable); `sched::redteam::the_constant_time_exit_check_catches_the_current_thread_s_faults` |
+| [Every kernel exit walked every runnable thread](m10-exit-check-walk.md) (T4, K14's check) | medium (high at 2^18 threads, by the fresh reviewer) | `redteam-sched-release`: a null `Yield` 15 us, then 19,015 us with 8,192 TCBs runnable at priority 0 (any thread with 16 MiB of untyped) | `11afb92`: the full `check_exit` walk only in debug kernels; every kernel runs `sched::check_exit_current`, constant time | the same scenario (12 to 18 us with 8,192 runnable); `sched::redteam::the_constant_time_exit_check_catches_the_current_thread_s_faults` |
 
 ## What held, and by which test
 
