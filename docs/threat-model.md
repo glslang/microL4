@@ -1,10 +1,12 @@
 # microL4 threat model
 
-Status: M10 (2026-11-29), written at commit `d62b3db`. M10 starts here
+Status: M10 (2026-11-29), written at commit `d62b3db` and spec-checked
+against seL4 and the design at `29f8622`. M10 starts here
 (PLAN.md, "M10 · Red team"). This note names the attacker, lists every
 guarantee the design claims against it with what enforces it today and
 which brief attacks it, draws the trust boundaries, gathers the accepted
-risks, and says how a finding is rated, proven and kept. The nine briefs
+risks, compares them with seL4's, and says how a finding is rated, proven
+and kept. The nine briefs
 are in [`redteam/briefs/`](redteam/briefs/). `docs/design.md` and
 `docs/abi.md` stay the authority on what the kernel does: where this note
 disagrees with them, this note has a bug.
@@ -15,6 +17,7 @@ disagrees with them, this note has a bug.
 - [Assets and guarantees](#assets-and-guarantees)
 - [Trust boundaries and the TCB](#trust-boundaries-and-the-tcb)
 - [Accepted risks](#accepted-risks)
+- [Compared with seL4](#compared-with-sel4)
 - [Severity and outcomes](#severity-and-outcomes)
 - [How a finding is proven and kept](#how-a-finding-is-proven-and-kept)
 
@@ -79,9 +82,27 @@ starts cover the attackers above:
   flushing, a non-goal in design, Kernel entry and exit, "Compared with
   seL4"), cache and TLB timing, and the TSC every thread may read
   ([R9](#accepted-risks)).
-- **Physical access, the build, and a developer's mistake.** The
-  toolchain, xtask and the disassembly check guard the build against
-  mistakes, not against an attacker ([R14](#accepted-risks)).
+- **Information flow.** microL4 claims no confidentiality or
+  noninterference property. seL4 proves intransitive noninterference only
+  between the domains of its domain scheduler, with no Grant between
+  domains and timing channels excluded ([Compared with
+  seL4](#compared-with-sel4)); microL4 has no domains. A storage or timing
+  channel between threads through state the ABI exposes (the scheduler's
+  choices, whether a queue or notification is busy, error codes, a
+  restarted call, [R8](#accepted-risks)'s selectors) is not a finding,
+  unless it discloses memory contents (M) or a capability (A).
+- **Physical access, hardware that does not work as specified, the
+  build, and a developer's mistake.** Hardware faults that software can
+  induce, such as Rowhammer's bit flips, are out of scope, as seL4's
+  proofs assume hardware that works as its model says, within its
+  operating conditions. The toolchain, xtask and the disassembly check
+  guard the build against mistakes, not against an attacker
+  ([R14](#accepted-risks)).
+- **More than one core.** The kernel runs on one core (design, Kernel
+  execution model), as seL4's verified configurations do: no SMP race,
+  TLB shootdown or cross-core interrupt exists to attack, and every stale
+  translation is this core's. The multi-core stretch goal would reopen
+  briefs 2, 4 and 5.
 - **Debug kernels' promises.** The selftest kernel is a test vehicle: any
   thread may print, dump the scheduler and halt it (ADR 0021). A finding
   must hold on the release kernel's code, or on code both kernels share;
@@ -120,7 +141,7 @@ the code's structure alone. "R for ..." marks the part of a row only review cove
 | A5 | Derivation depth never exceeds 4095 or wraps, and every path that installs a derived copy reports a refused insert; the two control-capability issues, which `.expect` success, cannot be refused | design: Derivation tracking, Threads and TCBs | H (tests at depth 4095 per path) | 1 |
 | A6 | A plain copy has no children; all capabilities to one object are adjacent, so `is_final` is exact; the derivation list stays consistent after every step | design: Derivation tracking | H (proptest, the decoder's `random_messages_keep_every_slot_consistent`) | 1, 2 |
 | A7 | Null, Zombie, Reply, IRQControl, IOPortControl, PDPT, PageDirectory and PageTable capabilities are never derived; an untyped with children is never copied; a derived Frame starts unmapped | design: Slot operations; `l4core::cnode::derive` | H | 1, 3, 4 |
-| A8 | A reply capability other than a master exists only while the thread it names is `BlockedOnReply`, at most one per thread; each TCB's master stays in its `reply` slot from retype to finalisation, and only finalisation copies, moves, revokes or deletes it | design: IPC | H (`ipc::check`, the IPC model); S (`redteam-ipc`) | 2 |
+| A8 | A reply capability other than a master exists only while the thread it names is `BlockedOnReply`, at most one per thread; a thread `BlockedOnReceive` has an empty caller slot; each TCB's master stays in its `reply` slot from retype to finalisation, and only finalisation copies, moves, revokes or deletes it | design: IPC | H (`ipc::check`, the IPC model); S (`redteam-ipc`) | 2 |
 | A9 | `Send` and `Call` need Write, `Call` also Grant or GrantReply, receiving needs Read; a fault endpoint needs Write and Grant or GrantReply, checked at fault time | design: IPC, Faults | H; S (`fault`) | 1, 6 |
 | A10 | A capability moves by IPC only with Grant, into one empty slot the receiver named, unchanged, derived below the depth limit; only a capability to the endpoint carrying the message is unwrapped, the receiver learns only its badge, and a reply never unwraps | design: IPC; abi: Capability transfer | H (`core/src/ipc/transfer/tests.rs`, proptests); S (`captransfer`) | 1 |
 | A11 | The badge a receiver sees is that of the capability the sender invoked, or 0 for a reply; no sender chooses it | design: IPC | H; S (`badge`) | 1 |
@@ -148,7 +169,7 @@ the code's structure alone. "R for ..." marks the part of a row only review cove
 | M5 | Every frame mapping lies in `[USER_MIN, USER_TOP)`; no invocation writes a PML4 entry above 255 | design: Address spaces | H (`frame_map_errors_in_abi_order`, `table_maps_ignore_the_low_bits_and_reach_the_top`); S (`vspace`, `redteam-tlb`) | 4 |
 | M6 | A mapping's rights never exceed its capability's; every user-half leaf has U/S = 1 and G = 0 | design: Address spaces | H (`frame_rights_and_attributes_reach_the_entry`); S (`vspace`) | 4 |
 | M7 | No physical page is mapped both cacheable and uncacheable: a RAM frame maps only write-back, a device frame only uncached or write-combining, and the direct map is UC over device pages (a WC mapping over the UC alias is accepted, [R12](#accepted-risks)) | design: Address spaces, Privilege levels | H (`the_attributes_word`, the direct-map tests) | 4 |
-| M8 | Paging structures, TCBs, endpoints, notifications and CNodes come only from RAM untyped inside the direct map, below 64 GiB; device untyped yields only Frames and device untyped and is never cleared | design: Memory and retype, Kernel objects | H; C (kernels with `debug` check every slot and zeroed range against `ObjectMemory`) | 3 |
+| M8 | Paging structures, TCBs, endpoints, notifications and CNodes come only from RAM untyped inside the direct map, below 64 GiB; device untyped yields only Frames and device untyped and is never cleared | design: Memory and retype, Kernel objects | H; C (with debug assertions, which every xtask build has, both kernels check every slot and zeroed range against `ObjectMemory`: `debug_assert!`s in `kernel/src/arch/x86_64/objects.rs`, not the `debug` feature) | 3 |
 | M9 | The paging back-references keep L1 to L3 after every operation; every use checks the link both ways and panics on a mismatch rather than writing; a present entry points at a live object of the right kind; a paging structure is mapped at most once, only when empty, under a PML4, so mappings form trees; a frame capability maps at most one page | design: Address spaces | H (the `vspace` proptest with its model; seven link-breaking tests) | 4 |
 | M10 | Every change to a present user entry is flushed before the next user instruction; with PCID off the TLB holds user translations only for the PML4 in CR3; CR3 holds the kernel PML4 or a live PML4; a thread without a valid VSpace runs no user code | design: Address spaces, TLB maintenance | H (the TLB model, `the_tlb_model_catches_a_missing_flush`); S (`vspace`, `tlb`, `redteam-tlb`, which TCG cannot fail for a missing flush); V (`tlb` at the M5 check) | 4 |
 | M11 | Every relocation of a capability calls `moved` before the next preemption point, so back-references stay exact | design: Kernel objects | H (`moves_rotates_and_swaps_rewrite_back_references`, the `vspace` proptest) | 2, 4 |
@@ -156,7 +177,7 @@ the code's structure alone. "R for ..." marks the part of a row only review cove
 | M13 | No untyped covers the kernel image, the boot region, a kernel-reserved page, `[0, 1 MiB)`, `ACPI_NVS`, `FIRMWARE` or `BAD` memory, the LAPIC page and MSI window, an I/O APIC page or the HPET page; untyped are disjoint and aligned; no device untyped lies in a write-back direct-map page and no RAM untyped in a 2 MiB page that holds a kernel device page; no object lies at physical 0 | design: Boot, ACPI and the timer | H (proptest over generated machines, the recorded maps); S (`bootinfo`) | 3 |
 | M14 | A capability never outlives its object, and a reply capability never outlives its TCB; no kernel reference (queue, binding, mapping, IRQ node, FP owner, scheduler) survives the last capability to its target; the last capability is finalised exactly once, before its slot empties | design: Kernel objects, IPC, Threads and TCBs | H (proptest counting finalisations, the IPC model); S (`redteam-selfdelete`, `redteam-irq`, `redteam-ipc`) | 2 |
 | M15 | Destroying a CNode or TCB is preemptible, recurses at most two levels and keeps every invariant; no lookup reaches, and the kernel inserts nothing into, a slot of a container being destroyed; the Zombie code clears only CNode and TCB slots, never IRQ-node slots | design: Kernel objects | H (proptest over nested and cyclic containers); S (`redteam-irq`) | 2 |
-| M16 | Only `core/` writes slots, and every slot address it uses is a slot of a CNode or TCB whose memory has not been reset, or an IRQ-node slot | design: Kernel objects | H (fake memory panics on a stray access); C (`Objects::check_slot` in kernels with `debug`) | 2, 6 |
+| M16 | Only `core/` writes slots, and every slot address it uses is a slot of a CNode or TCB whose memory has not been reset, or an IRQ-node slot | design: Kernel objects | H (fake memory panics on a stray access); C (`Objects::check_slot`, a `debug_assert!`, so in both kernels as xtask builds them) | 2, 6 |
 | M17 | Revoke deletes exactly the slot's descendants, and deletion hands children to the nearest surviving ancestor; no capability survives a completed revoke of an ancestor, whatever IPC, preemption or deletion is in progress, except after a partial revoke ([R15](#accepted-risks)) | design: Derivation tracking, Slot operations | H (proptest against `model/`); S (`captransfer`, `badge`) | 2 |
 | M18 | The kernel reads an IPC buffer only through a non-device frame in the TCB's buffer slot, with Read, writes it only with Write, and touches only its 128 words; it never uses a SynIC page as a buffer and never reads or writes the SIM or SIEF page after boot | design: IPC, Threads and TCBs, Hyper-V interface | H (`buffer_words_need_a_frame_with_the_rights`, `set_ipc_buffer_errors_in_order`); no test offers the real SynIC frames on Hyper-V | 6, 8 |
 | M19 | A receiver gets the first delivered-length words of the sender's message and nothing else from any thread; its other message registers keep its own values | design: IPC | H (the IPC model compares every register and buffer word); S (`pingpong`) | 6 |
@@ -179,11 +200,11 @@ the code's structure alone. "R for ..." marks the part of a row only review cove
 | K9 | An unknown system-call number, or a debug one without `debug`, raises `UnknownSyscall`; a preempted call restarts with its caller's arguments and never repeats a completed step, but for the three cases the design names | design: Kernel entry and exit, Kernel execution model | H (`a_preempted_invocation_restarts_its_syscall_and_finishes`, the restart proptests); S (`root`, `release`) | 6 |
 | K10 | Every kernel operation a ring-3 task can lengthen has a preemption point, except the queue-cancel loops ([R2](#accepted-risks)); a paging operation touches at most 512 entries; every IPC call finishes in one kernel entry, bounded by the message (120 words, 3 capabilities) or by its queue; no argument makes the kernel block or panic | design: Kernel execution model, IPC | H (restarts at every preemption point); R for "no other loop" (STATUS: two M6 rows rest on the code's structure) | 6, 9 |
 | K11 | The kernel allocates no memory after boot | design: Kernel execution model | C (the kernel links no allocator) | 3 |
-| K12 | IPC and notification state stay consistent at every exit: a thread is in at most one queue, the one of the object it is blocked on; an endpoint is `Idle` exactly when its queue is empty; queues are FIFO; a blocked thread leaves only by completing or by a cancel; a fault record exists only while it is delivered; no signalled bit is lost | design: IPC, Notifications, Threads and TCBs | H (`ipc::check`, `check_notifications`, the IPC model's and notification proptests) | 2 |
+| K12 | IPC and notification state stay consistent at every exit: a thread is in at most one queue, the one of the object it is blocked on; an endpoint is `Idle` exactly when its queue is empty; queues are FIFO; a blocked thread leaves only by completing or by a cancel; a fault record exists only while it is delivered, and a suspended or deleted thread has none; a notification's state matches its queue and word, and a bound thread is never in an endpoint receive while its notification is `Active`; no signalled bit is lost | design: IPC, Notifications, Threads and TCBs | H (`ipc::check`, `check_notifications`, the IPC model's and notification proptests) | 2 |
 | K13 | At every exit after a TCB is finalised, no queue, reply capability, scheduler action, `current`, FP owner, debug list, notification queue or binding names it | design: Threads and TCBs | H (the TCB finalisation tests, the IPC model) | 2 |
 | K14 | At every exit the current thread is runnable or idle, each runnable thread is in exactly its priority's queue, the bitmap matches, a `SwitchTo` names a runnable unqueued thread; the idle thread is never queued, owns no FP state and holds no capability | design: Scheduling | H (proptest against the model); C (`sched::check_exit` at every exit under debug assertions, `kernel/src/arch/x86_64/thread.rs`) | 6, 9 |
 | K15 | Handling an interrupt takes constant time and reads no user memory; a signal never blocks or fails, so delivery never waits on user space; every fixed interrupt is EOI'd exactly once | design: Interrupts, Notifications | H (`every_fixed_interrupt_is_eoied_once`, the IRQ table's proptest); S (`ticks`, `irq`, `console`); R for the time bound | 7 |
-| K16 | Between two Acks an I/O APIC pin delivers at most three interrupts; no pin is unmasked with Remote IRR set; deleting the last handler masks its source, empties its IRQ node slot and frees its vector; a SINT is unmasked only while a handler exists; an MSI's vector is reserved exactly while its handler exists, and the kernel writes nothing to any PCI device; the PIC, LINT0 and LINT1 stay masked and the PIC and IMCR ports are never issued | design: Interrupts, I/O ports | H (`FakeIoApic`'s counts, `core/src/irq/tests/m9.rs`); S (`irq`, `irq_stale`, `irq_stale_0x11`, `redteam-irq`, `msi`); V (SINT 2 at the M9 check) | 7 |
+| K16 | Between two Acks an I/O APIC pin delivers at most three interrupts; a pin with no issued handler stays masked, and none is unmasked with Remote IRR set; deleting the last handler masks its source, empties its IRQ node slot and frees its vector; a SINT is unmasked only while a handler exists; an MSI's vector is reserved exactly while its handler exists, and the kernel writes nothing to any PCI device; the PIC, LINT0 and LINT1 stay masked and the PIC and IMCR ports are never issued | design: Interrupts, I/O ports | H (`FakeIoApic`'s counts, `core/src/irq/tests/m9.rs`); S (`irq`, `irq_stale`, `irq_stale_0x11`, `redteam-irq`, `msi`); V (SINT 2 at the M9 check) | 7, 8 |
 | K17 | The kernel calls the hypercall page only once the hypercall MSR reads back enabled at `.hvcall`, after a non-zero guest OS ID, and touches a synthetic MSR only with its privilege bit | design: Hyper-V interface | H (`core::hyperv`'s read-back decision); C (the disassembly check's `.hvcall` rule); V | 8 |
 
 ### T · Starve threads beyond the priority rules
@@ -200,7 +221,7 @@ the code's structure alone. "R for ..." marks the part of a row only review cove
 
 | ID | Guarantee | Stated in | Enforced by | Brief |
 | --- | --- | --- | --- | --- |
-| I1 | Each server holds only what its `slot` table lists: the M7 and M8 servers hold no TCB, VSpace, untyped, paging, frame or Grant capability, and the M9 ones no IRQHandler, frame, paging or untyped capability (`vmbus` receives on its endpoint with Grant, so its replies can carry `netvsc`'s Hypervisor capability); `uart` is the only holder of COM1's IOPort and the IRQ 4 handler besides root | design: User-level drivers and console, Framebuffer, terminal and TUI, Networking | H (`servers::fill` against the slot tables, the plan tests); S (`console` prints uart's slots); R | 1 |
+| I1 | Each server holds only what its `slot` table lists: none holds a TCB, VSpace, untyped, paging or frame capability, none but `uart` an IOPort or IRQHandler, and none but `vmbus` Grant, which it has on the receiving side of its endpoint, so its replies can carry `netvsc`'s Hypervisor capability or any other it holds (the slot tables; the design's M7, M8 and M9 rows each state part of this, and the M9 row names no TCB or VSpace); `uart` is the only holder of COM1's IOPort and the IRQ 4 handler besides root | design: User-level drivers and console, Framebuffer, terminal and TUI, Networking | H (`servers::fill` against the slot tables, the plan tests); S (`console` prints uart's slots); R | 1 |
 | I2 | No page is writable in two VSpaces, except the frame queues' frame, shared by one driver and `net`; only term's VSpace maps the framebuffer | design: the same three sections | H (`m6s_image`, the plan tests); S (`tui`'s mapped-frame probes); R for "in term's VSpace" | 4 |
 | I3 | Only `virtio-net` and `vmbus`, besides root, can make a device or the host write memory they were not given; `netvsc` can make the host read any page but write only its receive buffer; `net` can do neither, and never maps memory a device or the host writes | design: Networking ("DMA and trust") | H (the model device's `descriptor_rules`, `hvmock`'s `a_gpadl_naming_another_page_fails_the_test`); R for `net`'s mappings | 7, 8 |
 | I4 | No driver maps configuration space, the MSI-X table or the PBA; root maps them only during setup; a driver's device frames are the pages of the regions it uses, inside BARs root sized, mapped uncached | design: Networking ("PCI on QEMU") | H (`pci`'s plan tests); S (`pci`, `virtio_net` and `net`'s "unmapped" lines) | 7 |
@@ -250,7 +271,11 @@ or a server's function rather than a boundary, so no brief attacks them:
   kernel, the drivers and the scheduler; the M7 and M8 red-team passes
   (`docs/redteam/m7-console-escapes.md`, `m8-reply-cut-short.md`) attacked
   these, and their tests stay in the host run. M10 accepts that coverage
-  unless the lead adds a tenth brief.
+  unless the lead adds a tenth brief. Nor does any brief attack root's
+  handling of what servers send it (`watch`'s fault messages on F, which
+  any server can forge with its own badge, tui's report on D, the `Stats`
+  replies): root is trusted, but those words are a compromised server's,
+  and a crash or wrong verdict there rates as that server reaching root.
 - **Hyper-V only:** M21, K16's SINTs, K17, I6 and I7 run only on the
   owner's machine, and M18's refusal of the real SynIC frames has never
   run anywhere; host tests cover their logic, and brief 8 builds a VHDX
@@ -284,7 +309,7 @@ By design, with the capabilities and devices root gives it:
 | `term` | read `tui`'s output and keys, draw anything on the framebuffer, never answer `tui` | the screen and `tui`'s data |
 | `tui` | nothing beyond its own screen through `term` | nothing |
 | `virtio-net` | make the device read or write any physical page by DMA, and send any MSI vector with any delivery mode (NMI, INIT, vector 18, a vector that panics the kernel), whatever root wrote in the MSI-X table | the whole machine ([R3](#accepted-risks)) |
-| `vmbus` | name any guest page in a GPADL or `CONNECT` for the host to read and write; post or signal on any connection; never relay `netvsc`'s events | the whole machine ([R4](#accepted-risks)) |
+| `vmbus` | name any guest page in a GPADL or `CONNECT` for the host to read and write; post or signal on any connection; never relay `netvsc`'s events; put any capability it holds, the unrestricted Hypervisor capability included, in `netvsc`'s slot 7 through `Attach`'s reply, since it receives on VB with Grant | the whole machine ([R4](#accepted-risks)), and so `netvsc`'s authority: I7 holds only while `vmbus` does ([Compared with seL4](#compared-with-sel4)) |
 | `netvsc` | make the host read any guest page (a GPA packet names page numbers); write only its receive buffer; with `netvsc.mnf=1`, ring other channels' doorbells | the confidentiality of memory, not its integrity ([R19](#accepted-risks)) |
 | `net` | drop, alter or forge any frame; fill the frame queues | the network service only; the wire's input stops here |
 | root | everything | the root task |
@@ -318,7 +343,7 @@ without a new test.
 | --- | --- | --- | --- | --- |
 | R1 | Meltdown: on a CPU open to rogue data cache load, ring 3 reads all RAM through the supervisor-only direct map; there is no skim window | ADR 0004; design: Privilege levels; STATUS | cost of a skim window; the owner's host reports `cpu: meltdown: not vulnerable` (the M3 check) | record (brief 5) |
 | R2 | The IPC queue-cancel loops (`cancel_all_ipc`, `cancel_badged_sends`, `cancel_all_signals`) are not preemptible: up to 2^18 TCBs with interrupts off | design: IPC ("Deletion and cancellation"); STATUS | as in seL4; a plain restartable loop would livelock | re-test: brief 9 measures the worst case, as the design asks |
-| R3 | No IOMMU: a driver that programs DMA can read and write any page, one that programs MSI can send any vector with any delivery mode, and write access to configuration space is as strong; the kernel cannot revoke DMA | design: Address spaces ("No revocation of DMA"), Interrupts ("MSI (M9) and the trust model"), Networking ("DMA and trust"); ADR 0020; STATUS | neither platform offers an IOMMU to the guest; seL4 shares it without one | re-test: brief 7 checks that only `virtio-net` and root have DMA or MSI power on QEMU, and records the limitation as PLAN.md asks |
+| R3 | No IOMMU: a driver that programs DMA can read and write any page, one that programs MSI can send any vector with any delivery mode, and write access to configuration space is as strong; the kernel cannot revoke DMA. And, as seL4's assumptions also say, a driver's writes to its device's registers may stop the machine (a wedged device, a machine check, which is fatal) | design: Address spaces ("No revocation of DMA"), Interrupts ("MSI (M9) and the trust model"), Networking ("DMA and trust"); ADR 0020; STATUS | neither platform offers an IOMMU to the guest; seL4's verified configurations assume DMA off or trusted, and its x86 IOMMU support is unverified | re-test: brief 7 checks that only `virtio-net` and root have DMA or MSI power on QEMU, and records the limitation as PLAN.md asks |
 | R4 | `vmbus` can name any guest page in a VMBus message, and so could any restricted Hypervisor capability with `post`; the host then reads and writes it | ADR 0020; design: Hyper-V interface ("Attack surface"), Open questions; STATUS | checking GPADLs would put VMBus parsing in the kernel | re-test: brief 8 checks no capability with `post` leaves `vmbus` |
 | R5 | The host may write a GPADL's pages after their frames are deleted and the memory retyped | design: Hyper-V interface ("Attack surface") | the kernel tracks no GPADL; `vmbus` tears GPADLs down before frames go, as a DMA driver stops its device | record (brief 8): check the teardown order by review |
 | R6 | Slices are charged in whole ticks: a thread that always blocks or yields just before the tick is never charged and can take nearly all the time of its equal-priority peers | design: Scheduling ("Timer tick"), Open questions | as seL4's non-MCS scheduler; the fix is a one-shot timer | re-test: brief 9 demonstrates it and measures the share |
@@ -338,6 +363,41 @@ without a new test.
 | R20 | A hostile host's first netvsc-type offer wins the channel | STATUS | `vmbus` cannot tell offers apart | record (brief 8) |
 | R21 | `vmbus` retries a failed `PostMessage` 20 times, up to about 20 s, busy at priority 145 during setup | STATUS | setup only; a user timer is a later question | record (brief 9) |
 | R22 | Spectre v2: no IBRS or return-stack flushing | design: Kernel entry and exit ("Compared with seL4") | a non-goal | none |
+
+## Compared with seL4
+
+The M10 spec check read seL4's own statements, all from GitHub raw: the
+manual's LaTeX (`seL4/seL4`, `manual/parts/{intro,cspace,ipc,io,bootup,threads}.tex`),
+the l4v proofs' READMEs and `proof/access-control/Access.thy`
+(`policy_wellformed`), and the website's "What the Proofs Assume", "seL4
+Proofs" and FAQ (`seL4/website`, `Verification/*.html`, `About/FAQ.md`).
+What it did not read is marked "from memory".
+
+| seL4 | microL4 | Here |
+| --- | --- | --- |
+| Functional correctness: the C code, and on some architectures the binary, implements the abstract specification; x86-64 has the C proof only (FAQ) | no proof: every row above is a test or review claim | the briefs test what seL4 proves |
+| Integrity: no data is modified without a capability with Write to it (`proof/access-control`) | the A and M rows, each tested on its own; nothing shows that they compose | none |
+| Authority confinement, over a well-formed policy: no subject has Control of another; a Grant into a receiver, or a Call to a receiver that has Grant, makes the two mutually in Control (`Access.thy`, `policy_wellformed`) | root's fills are the policy. One pair meets the Grant rule: `netvsc` Calls `vmbus`, which receives with Grant, so `vmbus` can hand `netvsc` any capability it holds. No server holds a TCB capability (I1), the other way to Control | [What each server can do](#what-each-server-can-do-to-the-others) says so; I7 is `vmbus`'s promise, and R4 already trusts `vmbus` with the machine |
+| Confidentiality: intransitive noninterference between the domains of the domain scheduler, storage channels only (`proof/infoflow`; "What the Proofs Assume": no timing channels) | no domains and no such claim | [Out of scope](#out-of-scope): information flow |
+| Availability: the kernel allocates nothing after boot, so no thread takes the memory another was given ("seL4 Proofs", FAQ); CPU time follows priorities, without MCS | K11 and M12; T1 to T5, with R6 and R7 as in non-MCS seL4 | none |
+| A sound worst-case execution time analysis (manual, `intro.tex`; for Arm, from memory) | preemption points; the cancel loops' cost measured, not bounded (T4, R2) | brief 9 measures it |
+| Assumed, not proved: the entry and exit assembly, TLB and cache management, boot code, hardware working as specified, DMA off or trusted; the FAQ reports defects found in each of these unverified classes, even in verified configurations | the same code is where microL4's own checks are weakest, and the briefs aim at it: entry and exit (5), TLB maintenance (4), what boot leaves (3 and 4: A20, M4, M13); DMA is R3 | none |
+| Verified configurations are uniprocessor; SMP is unverified (FAQ) | one core | [Out of scope](#out-of-scope): more than one core |
+| An x86 IOMMU (VT-d, `IOSpace` objects), unverified (`io.tex`, FAQ) | none | R3 |
+| A Send without Write, or one that fails, returns nothing, so a send-only capability carries no back channel (`ipc.tex`) | the same (abi, "Errors, faults and silent drops") | none |
+| A Call without Grant or GrantReply still sends, then suspends the caller (`ipc.tex`) | refused with `InvalidCapability` before anything is sent | none: stricter |
+| IOPortControl issues any range that overlaps no issued one (`io.tex`) | also refuses the PIC and IMCR ports | none: stricter; R13 for the rest |
+| Optional Meltdown skim window and Spectre v2 mitigations (`CONFIG_KERNEL_SKIM_WINDOW`, `CONFIG_KERNEL_X86_IBRS_BASIC`: the design's comparison tables, from seL4's source) | none | R1, R22 |
+
+Of the accepted risks, seL4 shares R2, R6, R7, R8, R15 and R16 (each
+"as in seL4" above), R3 and the DMA form of R5 in its verified
+configurations, and R13, since its manual names no port IOPortControl
+keeps back; and,
+from memory, R9 (x86 seL4 leaves `rdtsc` to user code) and R11 (a debug
+build gives every thread its debug calls). It offers mitigations for R1
+and R22 that microL4 does not. R4, R5's GPADL form and R17 to R21 are
+about microL4's servers and Hyper-V, R10 its IST stacks, R12 its direct
+map and R14 its disassembly check: seL4 has none of these to compare.
 
 ## Severity and outcomes
 
@@ -455,7 +515,8 @@ re-exports PLAN.md.
 
 The done-when's million fuzzer invocations do not fit one boot
 ([brief 6](redteam/briefs/6-syscall-fuzzer.md) estimates 10,000 to
-20,000 a second under TCG, so 50 to 100 s, against the 60-second limit),
+20,000 a second under TCG, so 50 to 100 s, against the 60-second limit,
+and the lower end or less once its faults are counted),
 and ten scenario files of 100,000 each would add 30 to 60 s to every
 `cargo xtask test`, whose 63 scenarios take about 50 s today (two at a
 time, about 1.5 s each on CI, run 46247838269). So:
@@ -463,13 +524,16 @@ time, about 1.5 s each on CI, run 46247838269). So:
 - `tests/qemu/redteam-fuzz.scenario`, one seed and 20,000 invocations,
   runs in every `cargo xtask test`;
 - a new `cargo xtask fuzz [--seeds <a>-<b>] [--count <n>] [--kernel
-  release]` builds the scenarios in memory from one template (`cmdline:
+  release] [--release]` builds the scenarios in memory from one template (`cmdline:
   test=redteam-fuzz fuzz.seed=<s> fuzz.count=<n>`, its `expect:` lines,
   `forbid: KERNEL PANIC`, `forbid: TEST FAIL`, `exit: success`) and runs
   them through the same `scenario::run_all`, two at a time, each under the
   60-second limit, with logs in `target/xtask/scenarios/fuzz-<seed>/`. It
   skips the host tests. The defaults, seeds 1 to 10 at 100,000 each, are
-  the million.
+  the million; brief 6 adds a seed on the release kernel and one in
+  cargo's release profile, the one build no scenario boots today (every
+  xtask kernel, the release kernel included, is a dev-profile build with
+  debug assertions and overflow checks on).
 
 That command is the only xtask change M10 needs (brief 6 builds it).
 
@@ -487,5 +551,5 @@ That command is the only xtask change M10 needs (brief 6 builds it).
   otherwise its attacks on those files run again.
 - **M10 is done** when all nine reports are in, every finding is fixed or
   accepted, `cargo xtask fuzz` has run its million on the final tree with
-  no `KERNEL PANIC`, STATUS.md's accepted risks match [Accepted
+  no `KERNEL PANIC` or `TEST FAIL`, STATUS.md's accepted risks match [Accepted
   risks](#accepted-risks), and a fresh reviewer has signed off.
