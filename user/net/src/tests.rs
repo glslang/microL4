@@ -18,6 +18,7 @@ pub mod peer;
 pub mod preempt;
 mod props;
 mod redteam;
+mod redteam_wire;
 mod unit;
 pub mod wire;
 

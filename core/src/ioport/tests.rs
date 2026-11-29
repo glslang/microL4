@@ -22,12 +22,12 @@ use crate::syscall::Outcome;
 use crate::testing::{FakeDevices, PortRecord};
 
 /// Root slots: IOPortControl, a root; slots 21 to 31 are free.
-const S_CONTROL: u64 = 20;
-const S_P: u64 = 21;
-const S_P2: u64 = 22;
-const S_P3: u64 = 23;
+pub(super) const S_CONTROL: u64 = 20;
+pub(super) const S_P: u64 = 21;
+pub(super) const S_P2: u64 = 22;
+pub(super) const S_P3: u64 = 23;
 
-fn world() -> World {
+pub(super) fn world() -> World {
     let mut w = World::new();
     let control = Cap::new(CapType::IoPortControl, 0, 0, Rights::NONE, false, 0);
     cdt::insert_root(&mut w.k, rs(S_CONTROL), control);
@@ -41,18 +41,24 @@ fn kernel_reply(w: &World, t: usize) -> (u64, Vec<u64>) {
     (m.label(), words)
 }
 
-fn error(err: SyscallError) -> (u64, Vec<u64>) {
+pub(super) fn error(err: SyscallError) -> (u64, Vec<u64>) {
     let (words, n) = err.detail();
     (err.code(), words[..n].to_vec())
 }
 
-fn ok(words: &[u64]) -> (u64, Vec<u64>) {
+pub(super) fn ok(words: &[u64]) -> (u64, Vec<u64>) {
     (0, words.to_vec())
 }
 
 /// A calls invocation `label` on `cptr` with `mrs` and the extra
 /// capabilities `caps`; returns the reply.
-fn invoke(w: &mut World, cptr: u64, label: u64, mrs: &[u64], caps: &[u64]) -> (u64, Vec<u64>) {
+pub(super) fn invoke(
+    w: &mut World,
+    cptr: u64,
+    label: u64,
+    mrs: &[u64],
+    caps: &[u64],
+) -> (u64, Vec<u64>) {
     let mut regs = [0; 4];
     for (i, &m) in mrs.iter().enumerate() {
         match regs.get_mut(i) {
@@ -72,7 +78,7 @@ fn invoke(w: &mut World, cptr: u64, label: u64, mrs: &[u64], caps: &[u64]) -> (u
     kernel_reply(w, A)
 }
 
-fn issue(w: &mut World, first: u64, last: u64, slot: u64) -> (u64, Vec<u64>) {
+pub(super) fn issue(w: &mut World, first: u64, last: u64, slot: u64) -> (u64, Vec<u64>) {
     invoke(
         w,
         S_CONTROL,
@@ -82,7 +88,7 @@ fn issue(w: &mut World, first: u64, last: u64, slot: u64) -> (u64, Vec<u64>) {
     )
 }
 
-fn delete(w: &mut World, slot: u64) {
+pub(super) fn delete(w: &mut World, slot: u64) {
     assert_eq!(
         invoke(w, S_ROOT, cnode_label::CNODE_DELETE, &[slot, 64], &[]),
         ok(&[])
@@ -90,7 +96,7 @@ fn delete(w: &mut World, slot: u64) {
 }
 
 /// Whether the bitmap marks exactly the ports of the disjoint `ranges`.
-fn marks_exactly(w: &World, ranges: &[(u16, u16)]) -> bool {
+pub(super) fn marks_exactly(w: &World, ranges: &[(u16, u16)]) -> bool {
     let n: u32 = ranges.iter().map(|&(a, b)| u32::from(b - a) + 1).sum();
     w.k.dev.ports.count() == n
         && ranges

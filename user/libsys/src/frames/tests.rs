@@ -8,6 +8,7 @@ use core::sync::atomic::Ordering::Relaxed;
 use std::vec::Vec;
 
 mod model;
+mod redteam;
 
 const MAC: Mac = Mac([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
 

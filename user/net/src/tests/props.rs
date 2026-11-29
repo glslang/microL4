@@ -341,7 +341,7 @@ fn is_unicast_mac(m: &[u8]) -> bool {
 }
 
 /// Checks one frame the stack sent.
-fn check_sent(f: &[u8]) -> Result<(), TestCaseError> {
+pub(super) fn check_sent(f: &[u8]) -> Result<(), TestCaseError> {
     prop_assert!(f.len() >= 60, "a {}-byte frame, not padded", f.len());
     prop_assert_eq!(&f[6..12], &MAC[..], "a frame from another MAC");
     let body = &f[14..];
@@ -407,7 +407,7 @@ fn check_sent(f: &[u8]) -> Result<(), TestCaseError> {
 }
 
 /// The bounds that hold after every input.
-fn check_state(stack: &Stack, inputs: u64) -> Result<(), TestCaseError> {
+pub(super) fn check_state(stack: &Stack, inputs: u64) -> Result<(), TestCaseError> {
     let s = stack.stats();
     prop_assert_eq!(s.frames_in, inputs);
     let sum: u64 = Outcome::ALL.iter().map(|&o| s.outcome(o)).sum();

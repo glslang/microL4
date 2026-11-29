@@ -29,6 +29,7 @@ mod device;
 mod e2e;
 mod model;
 mod props;
+mod redteam;
 mod rings;
 mod setup;
 pub mod slirp;

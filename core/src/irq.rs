@@ -901,4 +901,6 @@ pub fn check<E: SlotMemory + Interrupts + ?Sized>(e: &E) -> Result<(), &'static 
 }
 
 #[cfg(test)]
+mod redteam;
+#[cfg(test)]
 mod tests;
