@@ -38,8 +38,10 @@
 //! scenario's `timeout:`, which it then needs, ends the boot: the only end a
 //! release kernel without a user-level exit has. A `send:` value takes the
 //! escapes `\r`, `\n`, `\t`, `\e` (ESC), `\\` and `\xHH`; as for every
-//! value, its ends are trimmed and ` #` starts a comment, so a space or `#`
-//! there is `\x20` or `\x23` (`docs/design.md`, "The harness").
+//! value, its ends are trimmed and ` # ` starts a comment, so a space or `#`
+//! there is `\x20` or `\x23`; ` #` right before text is refused, since it
+//! would cut what the guest prints (`#GP`) from an `expect:`
+//! (`docs/design.md`, "The harness").
 //!
 //! A `screendump:` follows an `expect:` or a `next:`. Once that step has
 //! matched, xtask takes the screen through QEMU's QMP monitor

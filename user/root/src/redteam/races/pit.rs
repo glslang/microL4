@@ -182,7 +182,8 @@ pub fn run(_bi: &BootInfo, objects: &mut ObjectAlloc<'_>) {
             return;
         }
         println!(
-            "redteam: races: round {r}: the PIT preempted the revoke only {during} times, too few to show it; another round"
+            "redteam: races: round {r}: the PIT preempted the revoke only {during} times, too few to show it{}",
+            if r < ROUNDS { "; another round" } else { "" }
         );
     }
     fail!("redteam: races: in {ROUNDS} rounds the PIT never preempted the revoke three times");

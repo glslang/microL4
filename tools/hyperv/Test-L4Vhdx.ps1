@@ -144,7 +144,14 @@ function Read-L4Scenario([string] $Path) {
         $key = $line.Substring(0, $colon).Trim()
         $value = $line.Substring($colon + 1)
         $comment = $value.IndexOf(' #')
-        if ($comment -ge 0) { $value = $value.Substring(0, $comment) }
+        if ($comment -ge 0) {
+            # As xtask's parser: ' #' right before text is what the guest
+            # prints (#GP), which the cut would drop; a comment is ' # '.
+            if ($comment + 2 -lt $value.Length -and -not [char]::IsWhiteSpace($value[$comment + 2])) {
+                throw "${Path}:${n}: ' #' right before text would start a comment: write the text without its '#', or ' # ' for a comment"
+            }
+            $value = $value.Substring(0, $comment)
+        }
         $value = $value.Trim()
         $last = if ($steps.Count -gt 0) { $steps[$steps.Count - 1].Kind } else { '' }
         if ($key -eq 'cmdline') {
