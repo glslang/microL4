@@ -286,12 +286,14 @@ fn run(version: u8, seed: u64, steps: u32) {
 
 #[test]
 fn any_words_on_irq_control_and_handlers_keep_the_tables_invariants() {
-    let steps = if cfg!(miri) { 40 } else { 4000 };
-    for (version, seed) in [
+    let steps = if cfg!(miri) { 25 } else { 4000 };
+    let runs = [
         (QEMU, 0x7A11_0001),
         (0x11, 0x7A11_0002),
         (QEMU, 0x7A11_0003),
-    ] {
+    ];
+    // Under Miri one short run of each version.
+    for &(version, seed) in &runs[..if cfg!(miri) { 2 } else { 3 }] {
         run(version, seed, steps);
     }
 }

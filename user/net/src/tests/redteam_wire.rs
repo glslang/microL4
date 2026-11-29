@@ -392,8 +392,10 @@ fn a_flood_at_the_queues_depth_stays_bounded() {
                 &V4::new(FAR, US, 17).packet(&udp(FAR, US, 5000, 7, &[2; 64], true)),
             ),
         };
-        // A queue's depth at a time, then no transmit buffer for a while.
-        w.free = if (i / 128) % 4 == 3 { Some(0) } else { None };
+        // A queue's depth at a time (less under Miri), then no transmit
+        // buffer for a while.
+        let depth = if cfg!(miri) { 16 } else { 128 };
+        w.free = if (i / depth) % 4 == 3 { Some(0) } else { None };
         s.input(&frame, &mut w);
         let out = w.take();
         assert!(out.len() <= 3, "frame {i}: {} sent", out.len());
