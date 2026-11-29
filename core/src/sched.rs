@@ -493,3 +493,7 @@ pub fn check_exit<E: Scheduling + ?Sized>(e: &E, limit: usize) -> Result<usize, 
 
 #[cfg(test)]
 mod tests;
+
+// M10's brief 9: the priority rules attacked.
+#[cfg(test)]
+mod redteam;
