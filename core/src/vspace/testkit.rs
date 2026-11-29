@@ -519,6 +519,20 @@ impl crate::ioport::IoPorts for Space {
 impl Kernel for Space {
     fn finalise(&mut self, cap: Cap, last: bool) -> Option<Cap> {
         self.events.push(Event::Finalise { cap, last });
+        // `paging::finalise` is not told the slot: it takes the one the
+        // back-reference names and checks that it holds exactly `cap`
+        // (STATUS.md, "`Kernel::finalise` gets no slot"). That is the slot
+        // being deleted unless another slot holds the same mapped
+        // capability, record and all, so every finalisation every test
+        // makes, the proptest's included, checks that none does (M10 brief
+        // 4, `vspace::redteam`).
+        if paging::link_of(&cap).is_some() {
+            let holders = all_slots()
+                .into_iter()
+                .filter(|s| self.mem.load(*s).cap == cap)
+                .count();
+            assert_eq!(holders, 1, "finalise: {cap:x?} is in {holders} slots");
+        }
         self.fill_tlb();
         // PML4 finalisation loads the kernel PML4 first if CR3 holds it.
         if cap.cap_type() == CapType::Pml4 && last && self.loaded == Some(cap.object()) {

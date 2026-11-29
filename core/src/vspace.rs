@@ -40,6 +40,8 @@ mod model_tests;
 #[cfg(test)]
 mod paging_tests;
 #[cfg(test)]
+mod redteam;
+#[cfg(test)]
 mod testkit;
 
 /// Bytes in a 4 KiB page.

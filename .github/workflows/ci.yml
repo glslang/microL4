@@ -127,10 +127,18 @@ jobs:
       # 11 SMAP-stopped retfq and iretq probes, int1, non-canonical #GP or
       # #SS), redteam-movss and redteam-entry (deferred single steps, the
       # last page, AVX and xgetbv, the selector table, the CPU's vendor).
+      # Brief 4: redteam-tlb (stale translations after every kind of unmap,
+      # 4 KiB and 2 MiB, on a real TLB), redteam-paging (stale
+      # paging-structure caches, global entries) and redteam-paging-servers
+      # (I2 by physical address with the SynIC, netvsc and frame-queue
+      # frames; after `:` the rest of its command line).
       - name: Build the M10 check images
         run: |
-          for test in redteam-exceptions redteam-movss redteam-entry; do
-            cargo xtask image --cmdline "test=$test"
+          for spec in redteam-exceptions redteam-movss redteam-entry redteam-tlb redteam-paging \
+              "redteam-paging-servers:net.ip=192.168.77.2/24 net.gw=192.168.77.1"; do
+            test=${spec%%:*}
+            extra=${spec#"$test"}
+            cargo xtask image --cmdline "test=$test${extra:+ ${extra#:}}"
             mkdir -p "target/xtask/m10-check/$test"
             mv target/xtask/image/disk.vhdx "target/xtask/m10-check/$test/disk.vhdx"
           done

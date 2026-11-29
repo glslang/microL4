@@ -1,0 +1,23 @@
+# M10 red team, brief 4, attack 8 (I2; user/root/src/redteam/pages.rs):
+# root starts uart, console, term, tui, virtio-net and net as test=tui and
+# test=net do, recording every Frame_Map and Frame_Unmap it makes, then
+# checks the record against the kernel (each frame still mapped, each
+# entry taken) and every physical page by Frame_GetAddress: a page mapped
+# writable anywhere is in that one VSpace only, but the frame queues'
+# frame (the driver's and net's), and one VSpace, not root's, maps the
+# framebuffer. Then a copy of a server's data frame mapped read-only, then
+# read-write, in root's VSpace must each be caught, and the check pass
+# again once each is unmapped.
+cmdline: test=redteam-paging-servers
+exit: success
+nic: virtio-net
+expect: root: cmdline "test=redteam-paging-servers"
+expect: each checked live; every page mapped writable is in one VSpace, but the frame queues'
+expect: redteam: pages: only VSpace
+expect: mapped read-only in root's VSpace: caught
+expect: mapped read-write in root's VSpace: caught
+expect: redteam: pages: I2 holds by physical identity
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB
+forbid: TEST FAIL
+forbid: KERNEL PANIC

@@ -36,7 +36,7 @@ use libsys::objects::Carver;
 use libsys::output::{EXIT_FAILURE, EXIT_PORT_NUMBER, IoPort, Polled};
 use libsys::proto::{CHANNEL, FRAMES, IRQ, KEYS, RX_READY, SINT, TERM_CLIENT, VMBUS_CLIENT};
 use libsys::vspace::{
-    self, EXECUTE, HUGE_PAGE, READ, READ_WRITE, Table, UNCACHED, WRITE_BACK, WRITE_COMBINING,
+    EXECUTE, HUGE_PAGE, READ, READ_WRITE, Table, UNCACHED, WRITE_BACK, WRITE_COMBINING,
 };
 use libsys::{
     BootInfo, CPtr, Ipc, IpcBufferFrame, ObjectAlloc, ObjectType, Registers, Rights, Slot, UserReg,
@@ -52,6 +52,9 @@ use root::process::{FaultLine, Image, PAGE, PT_SPAN, Plan, Role, UartBurst, faul
 use virtio_net::{Regions, Which};
 
 use crate::fail;
+// `libsys::vspace`, with `frame_map` and `frame_unmap` recorded for
+// `test=redteam-paging-servers`'s physical-page check (M10 brief 4).
+use crate::redteam::pages::vspace;
 use crate::spawn::{self, STACKS, Thread};
 
 /// Priorities and MCPs (`docs/design.md`, "Server priorities").
