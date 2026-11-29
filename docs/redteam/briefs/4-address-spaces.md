@@ -134,8 +134,8 @@ does. `redteam-tlb` has never run on Hyper-V.
    in the driver and, as a copy, in `net`, by design); then show a copy
    of a server's data frame mapped into a second VSpace is caught by the
    check. Cover every server's data, stack and IPC buffer frames, term's
-   framebuffer frames and the device frames. (The M9 review found this
-   gap: Codex on PR #11.)
+   framebuffer frames and the device frames. (Codex found this
+   gap on PR #11, at the start of M10.)
 
 ## Where to attack from
 
