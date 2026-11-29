@@ -1941,29 +1941,43 @@ fn syscall_target(w: &World, t: TcbRef, regs: &Regs) -> Option<Cap> {
 /// Steps in one world before a fresh one, as the ring-3 fuzzer's epochs.
 const EPOCH: u64 = 2000;
 
-/// Runs `steps` steps from `seed`; panics with the seed and step on the
-/// first broken check. Returns the outcome counts.
-fn run(seed: u64, steps: u64) -> BTreeMap<(CapType, u64, u64), u64> {
+/// Runs `steps` steps from `seed`, in fresh worlds of at most [`EPOCH`]
+/// steps, until that many have run; panics with the seed and step on the
+/// first broken check. Returns the outcome counts and how many worlds
+/// ended early, their threads all gone.
+fn run(seed: u64, steps: u64) -> (BTreeMap<(CapType, u64, u64), u64>, u64) {
     let mut r = Rng(seed);
     let mut outcomes = BTreeMap::new();
     let mut done = 0;
-    while done < steps {
-        let mut w = World::new(!seed.is_multiple_of(3) && !done.is_multiple_of(3 * EPOCH));
+    let mut died = 0;
+    for epoch in 0u64.. {
+        if done >= steps {
+            break;
+        }
+        let mut w = World::new(!seed.is_multiple_of(3) && !epoch.is_multiple_of(3));
+        let mut ran = 0;
         for i in 0..EPOCH.min(steps - done) {
             let step = done + i;
             if let Err(e) = w.step(&mut r).and_then(|()| w.check(step)) {
                 panic!("seed {seed}, step {step}: {e}");
             }
             if w.dead {
+                // The step that found no thread to resume did nothing.
+                died += 1;
                 break;
             }
+            ran = i + 1;
         }
-        done += EPOCH;
+        assert!(
+            ran > 0,
+            "seed {seed}: a fresh world at step {done} had no thread"
+        );
+        done += ran;
         for (k, v) in w.outcomes {
             *outcomes.entry(k).or_default() += v;
         }
     }
-    outcomes
+    (outcomes, died)
 }
 
 /// The default run: three seeds of 6,000 steps, a few seconds. With
@@ -1976,8 +1990,11 @@ fn random_system_calls_keep_every_invariant() {
         .and_then(|s| s.parse().ok());
     let (n, steps) = seeds.map_or((3, 6000), |n| (n, 100_000));
     let mut all = BTreeMap::new();
+    let mut died = 0;
     for seed in 1..=n {
-        for (k, v) in run(seed, steps) {
+        let (outcomes, d) = run(seed, steps);
+        died += d;
+        for (k, v) in outcomes {
             *all.entry(k).or_default() += v;
         }
     }
@@ -1995,7 +2012,9 @@ fn random_system_calls_keep_every_invariant() {
         .filter(|((_, _, c), _)| *c == 0)
         .map(|(_, v)| v)
         .sum();
-    std::println!("{n} seeds of {steps}: {total} kernel replies, {ok} NoError\n{table}");
+    std::println!(
+        "{n} seeds of {steps} steps ({died} worlds ended early, their threads gone): {total} kernel replies, {ok} NoError\n{table}"
+    );
     // Every object type of the starting set reached NoError, and a fifth
     // of the kernel's replies were NoError.
     assert!(ok * 5 >= total, "only {ok} of {total} replies were NoError");
