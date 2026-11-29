@@ -17,6 +17,8 @@
 //!   from the PIT, stealing an issued pin, vector churn, a revoked
 //!   notification under a bound handler, and a handler finalised inside a
 //!   CNode's deletion.
+//! - `test=redteam-races` ([`races`]), the M10 red team's revoke race
+//!   (brief 2): a revoke against a same-priority copier.
 //! - `test=redteam-fuzz` ([`fuzz`]), the M10 red team's system-call
 //!   fuzzer (brief 6), which ends through `libsys::exit`.
 //! - `test=redteam-retype` ([`retype`]), the M10 brief 3's: kernel memory
@@ -51,6 +53,7 @@ mod irq;
 pub(crate) mod pages;
 mod paging;
 mod probes;
+mod races;
 mod retype;
 mod vm;
 
@@ -178,6 +181,7 @@ pub fn run(bi: &'static BootInfo, name: &str) -> ! {
         "redteam-entry" => entry::run(bi),
         "redteam-paging" => paging::run(bi),
         "redteam-paging-servers" => pages::run(bi),
+        "redteam-races" => races::run(bi),
         other => fail!("unknown red-team test {other:?}"),
     }
 }

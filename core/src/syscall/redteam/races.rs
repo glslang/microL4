@@ -82,19 +82,6 @@ impl World {
         w
     }
 
-    /// A copy of this world.
-    fn fork(&self) -> World {
-        World {
-            k: Fuzz(self.k.0.clone()),
-            debug: self.debug,
-            fixed: self.fixed.clone(),
-            good: Vec::new(),
-            outcomes: BTreeMap::new(),
-            restart: None,
-            dead: false,
-        }
-    }
-
     /// Extra thread `i` in memory of its own, its TCB capability in root
     /// slot `slot`: the root CNode its CSpace, an IPC buffer in the third
     /// 4 KiB frame, priority 100, runnable.
@@ -605,6 +592,51 @@ const ACTS: [Act; 18] = [
     Act::DeletePml4,
 ];
 
+/// Attack 1: A received thread 0's message, whose three pointers name
+/// E1_BADGED twice and F_COPY, holding `then` when A received. Two
+/// capabilities to E1 are unwrapped to their badge and F's copy is copied
+/// into A's slot `at` as a descendant of what F_COPY holds; an empty slot
+/// or a capability to another endpoint ends the transfer there.
+fn check_transfer(w: &World, a: TcbRef, at: u64, then: [Cap; 2]) {
+    let info = MessageInfo::from_word(w.k.regs(a).rsi);
+    let e1 = w.cap(rs(E1)).object();
+    let got = w.cap(rs(at));
+    let [badged, frame] = then;
+    if badged.cap_type() == CapType::Endpoint && badged.object() == e1 {
+        assert_eq!(info.caps_unwrapped(), 0b11, "{info:?}");
+        assert_eq!(
+            [1, 2].map(|i| w.buffer_word(a, word::CAPS_OR_BADGES + i - 1)),
+            [badged.badge(); 2]
+        );
+        if frame.is_null() || frame.cap_type() == CapType::Zombie {
+            assert_eq!((info.extra_caps(), got), (2, Cap::NULL), "{info:?}");
+        } else {
+            assert_eq!(info.extra_caps(), 3, "{info:?}");
+            assert!(got.same_object(&frame) && got.rights() == frame.rights());
+            assert!(
+                !cdt::is_final(&w.k, rs(at)),
+                "the copy is not beside its source"
+            );
+            assert_eq!(cdt::parent(&w.k, rs(at)), cdt::parent(&w.k, rs(F_COPY)));
+        }
+    } else {
+        // An empty slot or another object: nothing moves.
+        assert_eq!(
+            (info.extra_caps(), info.caps_unwrapped()),
+            (0, 0),
+            "{info:?}"
+        );
+        assert!(got.is_null());
+    }
+}
+
+/// A's buffer word `i`, as the kernel wrote it.
+impl World {
+    fn buffer_word(&self, t: TcbRef, i: usize) -> u64 {
+        self.k.0.mem.read(self.buffer_addr(t, i).unwrap())
+    }
+}
+
 /// A free root slot for A, from [`A_SLOTS`].
 fn a_slot(w: &World) -> u64 {
     (A_SLOTS..255)
@@ -638,7 +670,15 @@ fn act(w: &mut World, a: TcbRef, r: TcbRef, what: Act) {
         Act::Nothing => return,
         Act::Receive => {
             let at = a_slot(w);
-            w.sys(a, &call(RECV, exact(E1), 0, &[], &[], into(at)), None)
+            // What thread 0's three pointers name now: the transfer must
+            // move exactly this, as it is now.
+            let then = [E1_BADGED, F_COPY].map(|s| w.cap(rs(s)));
+            let out = w.sys(a, &call(RECV, exact(E1), 0, &[], &[], into(at)), None);
+            let got = MessageInfo::from_word(w.k.regs(a).rsi);
+            if w.k.state(a).is_runnable() && got.label() == 0x77 {
+                check_transfer(w, a, at, then);
+            }
+            out
         }
         Act::CopyDescendant => {
             let at = a_slot(w);
@@ -1158,4 +1198,186 @@ fn zombies_left_behind_refuse_everything_but_moves_and_finish() {
         }
     }
     assert!(seen > 4, "only {seen} Zombies");
+}
+
+// ---------------------------------------------------------------------------
+// Attack 5: who can make another thread's revoke partial (R15)
+// ---------------------------------------------------------------------------
+
+/// P, a CNode from the small untyped: root slot 98 holds its original
+/// (6-bit guard), P[0] the arena untyped, P[1] a copy of P. R's CSpace
+/// root is P with a 62-bit guard, so R's `CPtr` `j` names P[j], and R
+/// revokes the arena as P[0] through P[1]. Only R's root and P[1] lie on
+/// R's lookup path; both are children of slot 98.
+const P_ORIG: u64 = 98;
+const P_COPY: u64 = 99;
+
+fn partial_world() -> (World, TcbRef, TcbRef) {
+    let (mut w, r, a) = races_world();
+    let ex = [S_SELF];
+    let cnode2 = [ObjectType::CNode as u64, 2, 0, 0, P_COPY, 1];
+    w.setup(S_UT_SMALL, label::UNTYPED_RETYPE, &cnode2, &ex);
+    w.setup(S_SELF, label::CNODE_MUTATE, &[P_ORIG, 8, P_COPY, 8, 6], &ex);
+    let all = Rights::ALL.0 as u64;
+    w.setup(
+        S_SELF,
+        label::CNODE_MOVE,
+        &[P_ORIG << 8, 16, S_ARENA, 8],
+        &ex,
+    );
+    w.setup(
+        S_SELF,
+        label::CNODE_COPY,
+        &[(P_ORIG << 8) | 1, 16, P_ORIG, 8, all],
+        &ex,
+    );
+    // A holds a plain copy of P too, in 99.
+    w.setup(S_SELF, label::CNODE_COPY, &[P_COPY, 8, P_ORIG, 8, all], &ex);
+    w.setup(
+        S_R,
+        tcb::label::SET_SPACE,
+        &[NO_HANDLER, 62],
+        &[P_ORIG, S_PML4_A + 4],
+    );
+    w.audit("the partial world");
+    (w, r, a)
+}
+
+/// The arena's slot in the partial world, P[0].
+fn p0(w: &World) -> SlotAddr {
+    SlotAddr::new(w.cap(rs(P_ORIG)).object()).unwrap()
+}
+
+/// R15: with plain copies of P, or no capability to it, A cannot cut R's
+/// revoke short, wherever R is preempted; with P's original, the parent
+/// of every capability on R's path, it can, and the revoke is left part
+/// way, safely, for A to finish through its own path.
+#[test]
+fn only_an_ancestor_of_the_revokers_path_cuts_its_revoke_short() {
+    let revoke = call(CALL, 1, label::CNODE_REVOKE, &[0, 8], &[], into(0));
+    let mut cut = 0;
+    for what in 0..5 {
+        for p in 0.. {
+            let (mut w, r, a) = partial_world();
+            let (o, _) = w.sys(r, &revoke, Some(p));
+            if o != Outcome::Preempted {
+                assert_eq!(o, Outcome::Done);
+                break;
+            }
+            let c = match what {
+                0 => cnode(label::CNODE_DELETE, &[P_COPY, 8], &[]),
+                1 => cnode(label::CNODE_REVOKE, &[P_COPY, 8], &[]),
+                2 => cnode(label::CNODE_DELETE, &[P_ORIG, 8], &[]),
+                // SetSpace on R: the restarted call is a fresh one.
+                3 => call(
+                    CALL,
+                    exact(S_R),
+                    tcb::label::SET_SPACE,
+                    &[NO_HANDLER, 0],
+                    &[exact(S_SELF), exact(S_PML4_A + 4)],
+                    into(0),
+                ),
+                _ => cnode(label::CNODE_REVOKE, &[P_ORIG, 8], &[]),
+            };
+            let arena = p0(&w);
+            assert_eq!(w.sys(a, &c, None).1, Some(0), "A's move {what}");
+            w.audit("A's move");
+            let mut out = (Outcome::Preempted, None);
+            while out.0 == Outcome::Preempted && w.k.state(r).is_runnable() {
+                out = w.again(r, None);
+                w.audit("R's restart");
+            }
+            match what {
+                0..=2 => {
+                    assert_eq!(out, (Outcome::Done, Some(0)), "move {what}, point {p}");
+                    assert!(!cdt::has_children(&w.k, arena), "move {what}, point {p}");
+                }
+                3 => {
+                    // R's root is now the unguarded root CNode, where its
+                    // CPtr 1 resolves to an empty slot: the restarted call
+                    // is a fresh one and fails (InvalidCapability). The
+                    // arena's revoke stays part done; A finishes it below.
+                    assert_eq!(out, (Outcome::Done, Some(2)));
+                }
+                _ => {
+                    // R's root went with the original's revoke: R's call
+                    // faults and finds no handler, leaving the work not
+                    // done, unless its last point fell after the last
+                    // deletion.
+                    assert!(matches!(out.0, Outcome::Stopped(_)), "{out:?}");
+                    if cdt::has_children(&w.k, arena) {
+                        cut += 1;
+                    }
+                }
+            }
+            // A finishes through its own path: P[0] from P's original.
+            if !w.cap(rs(P_ORIG)).is_null() {
+                let fin = call(
+                    CALL,
+                    exact(P_ORIG),
+                    label::CNODE_REVOKE,
+                    &[0, 8],
+                    &[],
+                    into(0),
+                );
+                assert_eq!(w.sys(a, &fin, None), (Outcome::Done, Some(0)));
+            } else {
+                // P went with 98 (move 2 left R's root and P[1]); R's
+                // revoke finished above.
+            }
+            assert!(!cdt::has_children(&w.k, arena));
+            w.audit("the end");
+        }
+    }
+    assert!(
+        cut > 10,
+        "the original cut R's revoke short only {cut} times"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Attack 8: finalisation inside finalisation (M14, M15, M16)
+// ---------------------------------------------------------------------------
+
+/// T6 deletes the last capability to its own TCB, which lies in K, its
+/// own CSpace root, while T6's slot 0 holds K's last capability but one
+/// (a copy of K in K itself): T6's Zombie clears T6's slots, its arena
+/// PML4 (loaded, as T6 runs) and its IPC buffer among them, and K is left
+/// holding only itself. Preempted anywhere, then the arena's revoke
+/// finishes everything.
+#[test]
+fn a_thread_deletes_its_own_last_tcb_capability_from_its_own_cspace() {
+    for p in (0..).map(Some).chain([None]) {
+        let (mut w, r, a) = races_world();
+        let t6 = TcbRef::new(ARENA_TCBS[0]).unwrap();
+        let ex = [S_SELF];
+        let all = Rights::ALL.0 as u64;
+        // T6 has received C2's call and is queued on E1; take it off.
+        w.setup(T6, tcb::label::SUSPEND, &[], &[]);
+        w.setup(T6, tcb::label::RESUME, &[], &[]);
+        // K[1] holds the saved reply: delete it; then K[1] gets T6's TCB
+        // capability, K[0] a copy of K, and root's K goes.
+        let (k0, kd) = in2(K, 0);
+        let (k1, _) = in2(K, 1);
+        w.setup(S_SELF, label::CNODE_DELETE, &[k1, kd], &[]);
+        w.setup(S_SELF, label::CNODE_DELETE, &[k0, kd], &[]);
+        w.setup(S_SELF, label::CNODE_MOVE, &[k1, kd, T6, 8], &ex);
+        w.setup(S_SELF, label::CNODE_COPY, &[k0, kd, K, 8, all], &ex);
+        w.setup(S_SELF, label::CNODE_DELETE, &[K, 8], &[]);
+        w.audit("T6's cycle");
+        // T6, through K[0] (CPtr 0), deletes K[1] (index 1, depth 8).
+        let del = call(CALL, 0, label::CNODE_DELETE, &[1, 8], &[], [0; 3]);
+        let (o, _) = w.sys(t6, &del, p);
+        w.audit("T6's self-deletion");
+        assert_eq!(w.k.state(t6), ThreadState::Inactive, "point {p:?}: {o:?}");
+        assert!(w.k.scheduler().current() != Some(t6));
+        let rv = cnode(label::CNODE_REVOKE, &[S_ARENA, 8], &[]);
+        assert_eq!(w.sys(r, &rv, None), (Outcome::Done, Some(0)));
+        w.audit("the arena's revoke");
+        arena_is_clear(&w, S_ARENA).unwrap();
+        let _ = a;
+        if o != Outcome::Preempted {
+            break;
+        }
+    }
 }
