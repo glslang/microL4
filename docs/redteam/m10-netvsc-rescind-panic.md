@@ -19,8 +19,9 @@ minted for it ... and `netvsc` stops hearing from the host") and `netvsc`
 ("Signalling": "a status other than success is a failure, and `run`
 panics").
 
-**Status:** accepted (proposed by brief 8; the lead decides). Found by
-brief 8 at `9b93f1f`.
+**Status:** accepted by the lead, as
+[R25](../threat-model.md#accepted-risks); the `netvsc`-only fix below
+is a follow-up, not done. Found by brief 8 at `9b93f1f`.
 
 ## What breaks
 
@@ -82,4 +83,5 @@ that a driver may stop, by design, on a host that refuses its setup.
 
 ## The fix
 
-None: accepted, if the lead agrees.
+None: accepted by the lead (R25). The threat model's "Out of scope"
+now says a driver may stop on a host that refuses it.

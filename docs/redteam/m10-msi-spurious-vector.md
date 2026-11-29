@@ -15,8 +15,9 @@ already stop the machine with an NMI or INIT.
 interrupt is EOI'd exactly once: `0x30`-`0xFE` always, `0x20`-`0x2F` only when
 its ISR bit is set, `0xFF` never".
 
-**Status:** accepted (R3), for the lead to confirm. Found by brief 7 at
-`e540702`.
+**Status:** accepted by the lead, by construction under R3, as
+[R23](../threat-model.md#accepted-risks); the hardening below is a
+follow-up, not done. Found by brief 7 at `e540702`.
 
 ## What breaks
 
