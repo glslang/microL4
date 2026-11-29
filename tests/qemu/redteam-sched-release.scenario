@@ -1,0 +1,17 @@
+# M10 red team, brief 9: the release kernel's exit must not grow with
+# the threads runnable below the caller (user/root/src/redteam/sched.rs,
+# `sched.release=1`). 8,192 TCBs, which any thread with 16 MiB of
+# untyped can make at priority 0, block as senders and are released
+# together, then spin below the root task; the shortest Yield must stay
+# within 20 times its time with none queued, plus 50 us. Before the fix
+# (docs/redteam/m10-exit-check-walk.md) every exit walked them all.
+kernel: release
+cmdline: test=redteam-sched sched.release=1 sched.tcbs=8192
+exit: success
+expect: loader: microL4 loader
+expect: root: cmdline "test=redteam-sched sched.release=1 sched.tcbs=8192"
+expect: redteam: sched: exit cost: the shortest Yield takes
+expect: redteam: sched: the release kernel's exit does not grow with the runnable threads
+expect: TEST PASS
+forbid: KERNEL PANIC
+forbid: TEST FAIL
