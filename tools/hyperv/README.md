@@ -384,8 +384,9 @@ before it; the first of these that is missing says where it stopped:
 ## At M10
 
 M10's red-team briefs 4, 5, 8 and 9 put the tests a real CPU must settle
-into one artifact, `microl4-vhdx-m10-check`, one VHDX per test on the
-selftest kernel, each in a folder named after it (the threat model's "Lead
+into one artifact, `microl4-vhdx-m10-check`, one VHDX per test, each in a
+folder named after it, all on the selftest kernel but
+`redteam-sched-release`, which boots the release kernel (the threat model's "Lead
 decisions at the start of M10"). These runs are not part of M10's
 done-when; what they settle stays open in `STATUS.md` until they are made.
 Download the artifact and boot each in turn:
