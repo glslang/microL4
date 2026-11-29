@@ -120,6 +120,26 @@ jobs:
           name: microl4-vhdx-m9-check
           path: target/xtask/m9-check
           if-no-files-found: error
+      # The M10 red team's Hyper-V runs (tools/hyperv/README.md, "At M10"):
+      # one VHDX per test on the selftest kernel, each in a folder named
+      # after it, for what QEMU 8.2 TCG cannot show. Briefs 4, 5, 8 and 9
+      # each add their tests to the list. Brief 5: redteam-exceptions (the
+      # 11 SMAP-stopped retfq and iretq probes, int1, non-canonical #GP or
+      # #SS), redteam-movss and redteam-entry (deferred single steps, the
+      # last page, AVX and xgetbv, the selector table, the CPU's vendor).
+      - name: Build the M10 check images
+        run: |
+          for test in redteam-exceptions redteam-movss redteam-entry; do
+            cargo xtask image --cmdline "test=$test"
+            mkdir -p "target/xtask/m10-check/$test"
+            mv target/xtask/image/disk.vhdx "target/xtask/m10-check/$test/disk.vhdx"
+          done
+      - name: Upload the M10 check VHDXs
+        uses: actions/upload-artifact@v4
+        with:
+          name: microl4-vhdx-m10-check
+          path: target/xtask/m10-check
+          if-no-files-found: error
 
   lint:
     name: rustfmt and clippy
