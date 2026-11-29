@@ -29,6 +29,8 @@ use libsys::{BootInfo, CPtr, Ipc, ObjectAlloc, ObjectType, Rights, println, recv
 use crate::fail;
 use crate::spawn::{self, STACKS, Thread};
 
+mod pit;
+
 /// Every racing thread's priority, below the root task's 255.
 const PRIORITY: u64 = 100;
 /// C's radix: 4,096 slots.
@@ -260,7 +262,8 @@ pub fn run(bi: &BootInfo) -> ! {
     race(bi, &mut objects, 1, false);
     race(bi, &mut objects, 1, true);
     race(bi, &mut objects, MAX_COPIERS, true);
-    println!("redteam: races: the revoke finished against same-priority copiers every time");
+    pit::run(bi, &mut objects);
+    println!("redteam: races: every race held");
     println!("TEST PASS");
     libsys::debug_halt(0)
 }

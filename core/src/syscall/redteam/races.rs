@@ -585,9 +585,15 @@ enum Act {
     CancelBadged,
     /// A deletes the arena PML4's root capability.
     DeletePml4,
+    /// A gives T6 another VSpace with `TCB_SetSpace` while T6 is blocked,
+    /// so the arena PML4's last capability, if T6's was, is finalised.
+    ReplaceT6Space,
+    /// A puts other capabilities in thread 0's emptied pointer slots:
+    /// E2's badged copy's copy in E1_BADGED, N2's copy in F_COPY.
+    Refill,
 }
 
-const ACTS: [Act; 18] = [
+const ACTS: [Act; 20] = [
     Act::Nothing,
     Act::Receive,
     Act::CopyDescendant,
@@ -606,6 +612,8 @@ const ACTS: [Act; 18] = [
     Act::SendSavedReply,
     Act::CancelBadged,
     Act::DeletePml4,
+    Act::ReplaceT6Space,
+    Act::Refill,
 ];
 
 /// Attack 1: A received thread 0's message, whose three pointers name
@@ -635,14 +643,24 @@ fn check_transfer(w: &World, a: TcbRef, at: u64, then: [Cap; 2]) {
             );
             assert_eq!(cdt::parent(&w.k, rs(at)), cdt::parent(&w.k, rs(F_COPY)));
         }
-    } else {
-        // An empty slot or another object: nothing moves.
+    } else if badged.is_null() || badged.cap_type() == CapType::Zombie {
+        // An empty slot, or one no copy can come from: nothing moves.
         assert_eq!(
             (info.extra_caps(), info.caps_unwrapped()),
             (0, 0),
             "{info:?}"
         );
         assert!(got.is_null());
+    } else {
+        // Another capability, moved there since thread 0 sent: copied as
+        // it is now, beside it; the second pointer, the same, ends it.
+        assert_eq!(
+            (info.extra_caps(), info.caps_unwrapped()),
+            (1, 0),
+            "{info:?}"
+        );
+        assert!(got.same_object(&badged) && got.rights() == badged.rights());
+        assert_eq!(cdt::parent(&w.k, rs(at)), cdt::parent(&w.k, rs(E1_BADGED)));
     }
 }
 
@@ -827,6 +845,32 @@ fn act(w: &mut World, a: TcbRef, r: TcbRef, what: Act) {
             w.sys(a, &c, None)
         }
         Act::DeletePml4 => w.sys(a, &cnode(label::CNODE_DELETE, &[PML4, 8], &[]), None),
+        Act::ReplaceT6Space => {
+            if w.cap(rs(T6)).cap_type() != CapType::Tcb || w.cap(rs(K)).is_null() {
+                return;
+            }
+            let s = call(
+                CALL,
+                exact(T6),
+                tcb::label::SET_SPACE,
+                &[NO_HANDLER, 0],
+                &[exact(K), exact(S_PML4_A + 4)],
+                into(0),
+            );
+            w.sys(a, &s, None)
+        }
+        Act::Refill => {
+            let all = Rights::ALL.0 as u64;
+            let mut out = (Outcome::Done, None);
+            for (to, from) in [(E1_BADGED, E2_BADGED), (F_COPY, N2)] {
+                if w.cap(rs(to)).is_null() && !w.cap(rs(from)).is_null() {
+                    let c = cnode(label::CNODE_COPY, &[to, 8, from, 8, all], &[exact(S_SELF)]);
+                    out = w.sys(a, &c, None);
+                    w.audit("a refill");
+                }
+            }
+            out
+        }
     };
     w.audit(&format!("after {what:?}"));
     // A finishes what it left preempted.
@@ -866,6 +910,10 @@ fn revoke_with(points: &[u64], plan: &dyn Fn(usize) -> Act) -> usize {
             panic!("points {points:?}: {e}");
         }
     }
+    // C2's reply capability went with T6, its holder: C2 waits on, as
+    // `docs/abi.md` says of a lost reply, and nothing names T6.
+    let c2 = TcbRef::new(EXTRA_TCBS + (2 << TCB_BITS)).unwrap();
+    assert_eq!(w.k.state(c2), ThreadState::BlockedOnReply, "C2");
     // Every thread restarted by a cancellation runs again and finds its
     // capabilities gone: a Send does nothing, a Recv faults to EP0, a
     // fault looks its handler up again and finds none.
@@ -894,6 +942,133 @@ fn revoke_with(points: &[u64], plan: &dyn Fn(usize) -> Act) -> usize {
         );
     }
     n
+}
+
+/// Attacks 2, 5 and 8 through a CNode's Zombie: the races world with K
+/// holding the last capability to E1 (thread 0's send and thread 2's fault
+/// queued on it, K[3]) and to E2 (threads 3 and 4 receiving, K[0]), a badged
+/// copy of N1 (K[2]) and GSI 5's handler (K[1]), whose IRQ node slot holds
+/// N1's last capability but K[2]; thread 5, bound to N1, waits on it.
+/// T6 and the saved reply capability go first, so K's root capability is
+/// its last. R deletes K, preempted at `points` with A acting by `plan`;
+/// K's Zombie clears K[3] (E1 finalised), K[2], K[1] (the handler, whose
+/// finalisation deletes the IRQ node's capability, N1's last, so N1 is
+/// finalised inside it) and K[0] (E2). Then every thread restarts and
+/// finds nothing, and the arena's revoke finishes the rest.
+fn zombie_with(points: &[u64], plan: &dyn Fn(usize) -> Act) {
+    let (mut w, r, a) = races_world();
+    let f = w.fixed.clone();
+    let ex = [S_SELF];
+    let (k1, kd) = in2(K, 1);
+    w.setup(S_SELF, label::CNODE_DELETE, &[T6, 8], &[]);
+    w.setup(S_SELF, label::CNODE_DELETE, &[k1, kd], &[]);
+    w.setup(S_SELF, label::CNODE_MOVE, &[k1, kd, S_HANDLER, 8], &ex);
+    for s in [E1_COPY, E1_BADGED, E1, E2_BADGED, E2, N1_COPY, N1] {
+        w.setup(S_SELF, label::CNODE_DELETE, &[s, 8], &[]);
+    }
+    for j in [0, 3] {
+        assert!(
+            cdt::is_final(&w.k, rs(K).with_index(&w, j)),
+            "K[{j}] is last"
+        );
+    }
+    assert!(cdt::is_final(&w.k, rs(K)));
+    w.audit("the Zombie world");
+    let del = cnode(label::CNODE_DELETE, &[K, 8], &[]);
+    let mut out = w.sys(r, &del, points.first().copied());
+    let mut n = 0;
+    while out.0 == Outcome::Preempted {
+        w.audit(&format!("preempted delete, point {n}"));
+        act(&mut w, a, r, plan(n));
+        n += 1;
+        out = w.again(r, points.get(n).copied());
+    }
+    assert_eq!(out.0, Outcome::Done);
+    // A rewritten call deleted U instead: K's Zombie stays, and a Delete
+    // of K finishes it.
+    if !w.cap(rs(K)).is_null() {
+        assert_eq!(w.cap(rs(K)).cap_type(), CapType::Zombie);
+        assert_eq!(w.sys(r, &del, None), (Outcome::Done, Some(0)));
+    }
+    assert!(w.cap(rs(K)).is_null());
+    w.audit("K deleted");
+    // N1 died inside the handler's finalisation: unbound, its IRQ node
+    // slot empty.
+    assert_eq!(w.k.bound_notification(f[5]), None);
+    let node = w.k.irq_node();
+    for i in 0..irq::IRQS as u64 {
+        assert!(w.cap(node.offset(i)).is_null(), "IRQ node slot {i}");
+    }
+    for _ in 0..3 {
+        for &t in &f {
+            if w.k.state(t) == ThreadState::Restart {
+                if t == f[2] {
+                    let o = w.exception(t);
+                    assert!(matches!(o, Outcome::Stopped(_)), "{o:?}");
+                } else {
+                    w.again(t, None);
+                }
+                w.audit("a restarted thread's call");
+            }
+        }
+    }
+    for &t in &f {
+        let s = w.k.state(t);
+        assert!(
+            !matches!(s, ThreadState::Restart),
+            "{t:x?} still restarting"
+        );
+        if let ThreadState::BlockedOnSend { ep, .. } | ThreadState::BlockedOnReceive { ep, .. } = s
+        {
+            assert_eq!(ep.get(), w.cap(rs(S_EP)).object(), "{t:x?} on {ep:x?}");
+        }
+    }
+    let rv = cnode(label::CNODE_REVOKE, &[S_ARENA, 8], &[]);
+    if w.cap(rs(S_ARENA)).cap_type() == CapType::Untyped {
+        assert_eq!(w.sys(r, &rv, None), (Outcome::Done, Some(0)));
+        arena_is_clear(&w, S_ARENA).unwrap();
+    }
+}
+
+impl SlotAddr {
+    /// Slot `j` of the CNode whose capability is in `self`.
+    fn with_index(self, w: &World, j: u64) -> SlotAddr {
+        SlotAddr::new(w.cap(self).object()).unwrap().offset(j)
+    }
+}
+
+/// The moves A makes while K's deletion is preempted.
+const ZOMBIE_ACTS: [Act; 7] = [
+    Act::Nothing,
+    Act::Interrupt,
+    Act::RewriteArgs,
+    Act::Receive,
+    Act::SuspendCaller,
+    Act::DeleteBoundWaiter,
+    Act::RetypeArena,
+];
+
+/// K's deletion passes fewer than 12 points: each move at each point, at
+/// every point, and the moves in turn at every point.
+#[test]
+#[cfg_attr(miri, ignore = "its first case runs in the Miri form below")]
+fn an_endpoint_and_a_notification_die_inside_a_cnodes_zombie() {
+    for &what in &ZOMBIE_ACTS {
+        for p in 0..12 {
+            zombie_with(&[p], &move |_| what);
+        }
+        zombie_with(&[0; 64], &move |_| what);
+    }
+    for start in 0..ZOMBIE_ACTS.len() {
+        zombie_with(&[0; 64], &move |n: usize| {
+            ZOMBIE_ACTS[(start + n) % ZOMBIE_ACTS.len()]
+        });
+    }
+}
+
+#[test]
+fn a_cnodes_zombie_under_miri() {
+    zombie_with(&[0; 64], &|n: usize| [Act::Interrupt, Act::Receive][n % 2]);
 }
 
 /// Attacks 1, 2, 4 and 5: the arena revoked with every kind of waiter on

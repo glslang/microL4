@@ -13,7 +13,8 @@ expect: redteam: races: 0 copier(s) started after V: V's revoke of 4000 copies f
 expect: redteam: races: 1 copier(s) started after V: V's revoke of 4000 copies finished in
 expect: redteam: races: 1 copier(s) started before V: V's revoke of 4000 copies finished in
 expect: redteam: races: 3 copier(s) started before V: V's revoke of 4000 copies finished in
-expect: redteam: races: the revoke finished against same-priority copiers every time
+expect: redteam: races: U revoked under every kind of waiter, the PIT preempting it
+expect: redteam: races: every race held
 expect: TEST PASS
 expect: DEBUG HALT 0 from TCB
 forbid: KERNEL PANIC
