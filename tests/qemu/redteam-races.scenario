@@ -1,0 +1,20 @@
+# M10 red team, brief 2: a revoke raced by a same-priority copier
+# (user/root/src/redteam/races.rs). V revokes B, an endpoint badged 1,
+# whose 4,000 copies fill CNode C; P, at V's priority, copies its newest
+# copy of B into C again and again while the timer slices between them.
+# The revoke must finish both ways round (V first, P first), and nothing
+# of B's may be left in C. The kernel's other revoke and delete races are
+# host tests (core/src/syscall/redteam/races.rs).
+cmdline: test=redteam-races
+exit: success
+expect: microL4 kernel
+expect: root: cmdline "test=redteam-races"
+expect: redteam: races: 0 copier(s) started after V: V's revoke of 4000 copies finished in
+expect: redteam: races: 1 copier(s) started after V: V's revoke of 4000 copies finished in
+expect: redteam: races: 1 copier(s) started before V: V's revoke of 4000 copies finished in
+expect: redteam: races: 3 copier(s) started before V: V's revoke of 4000 copies finished in
+expect: redteam: races: the revoke finished against same-priority copiers every time
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB
+forbid: KERNEL PANIC
+forbid: TEST FAIL
