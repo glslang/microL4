@@ -1,0 +1,24 @@
+# M10 red team, brief 3: untyped and retype attacked from ring 3
+# (user/root/src/redteam/retype.rs). From BootInfo alone no untyped
+# covers kernel memory, the kernel device pages or the boot region, and
+# the Carver finds none there; device untyped three deep refuse every
+# kernel object, and their frames map write-back never and keep their
+# data across retypes; a 64 MiB reset preempted by a PIT-woken thread
+# that moves, copies, retypes, revokes or deletes the untyped, or
+# rewrites the call's arguments, gives each round its result and hands
+# out only zeroed memory; and objects reused at their own and each
+# other's addresses start clean.
+cmdline: test=redteam-retype
+exit: success
+expect: microL4 kernel
+expect: root: cmdline "test=redteam-retype"
+expect: redteam: retype: the Carver found no untyped for
+expect: redteam: retype: device untyped three deep refused all 32 kernel objects
+expect: redteam: retype: RevokeP: the 64 MiB reset stopped
+expect: redteam: retype: a preempted reset gave every round its result and zeroed memory: 9 rounds
+expect: redteam: retype: an endpoint, a notification, a CNode, a TCB, a frame and a mapped VSpace
+expect: redteam: retype: every untyped attack held
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB
+forbid: KERNEL PANIC
+forbid: TEST FAIL
