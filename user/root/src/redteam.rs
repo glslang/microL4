@@ -19,6 +19,9 @@
 //!   CNode's deletion.
 //! - `test=redteam-races` ([`races`]), the M10 red team's revoke race
 //!   (brief 2): a revoke against a same-priority copier.
+//! - `test=redteam-devices` ([`devices`]), the M10 red team's brief 7:
+//!   floods from the PIT at its highest rate, edge and level, with and
+//!   without Acks, and revoking IRQControl in a storm.
 //! - `test=redteam-fuzz` ([`fuzz`]), the M10 red team's system-call
 //!   fuzzer (brief 6), which ends through `libsys::exit`.
 //! - `test=redteam-retype` ([`retype`]), the M10 brief 3's: kernel memory
@@ -46,6 +49,7 @@
 //! Every other test ends with `TEST PASS` and `DebugHalt(0)`, or `TEST FAIL`.
 
 pub(crate) mod caps;
+mod devices;
 mod entry;
 mod fuzz;
 mod ipc;
@@ -55,6 +59,7 @@ mod paging;
 mod probes;
 mod races;
 mod retype;
+mod vector;
 mod vm;
 
 use libsys::bootinfo::{CAP_INIT_CNODE, CAP_INIT_TCB, CAP_INIT_VSPACE};
@@ -174,6 +179,8 @@ pub fn run(bi: &'static BootInfo, name: &str) -> ! {
         "redteam-selfdelete" => vm::self_delete(bi),
         "redteam-ipc" => ipc::run(bi),
         "redteam-irq" => irq::run(bi),
+        "redteam-devices" => devices::run(bi),
+        n if n.starts_with("redteam-vector-") => vector::run(bi, n),
         "redteam-fuzz" => fuzz::run(bi),
         "redteam-retype" => retype::run(bi),
         "redteam-caps" => caps::run(bi),

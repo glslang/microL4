@@ -1,0 +1,28 @@
+# M10 red team, brief 7, attack 4 (kernel/src/arch/x86_64/redteam_vectors.rs):
+# MSIs on vectors nobody issued, sent by the HPET's last comparator with FSB
+# delivery as a driver that can program MSI could (R3), each taken in the
+# idle loop. The PIC's, a free device vector, the IPI range, the timer's and
+# the APIC error vector are handled and EOI'd, and a tick follows each. An
+# MSI on the spurious vector 0xff sets its ISR bit, which the kernel never
+# clears, so PPR holds back every vector: recorded as accepted (R3,
+# docs/redteam/m10-msi-spurious-vector.md), and the test writes the EOI
+# itself to go on.
+cmdline: test=redteam-vectors
+qemu_args: -global hpet.msi=on
+exit: success
+expect: microL4 kernel
+expect: redteam-vectors: ok   the masked PIC's line 2 (0x22, fixed)
+expect: redteam-vectors: ok   a timer tick arrived after the masked PIC's line 2
+expect: redteam-vectors: ok   the masked PIC's line 15 (0x2f, fixed)
+expect: redteam-vectors: ok   a device vector with no handler (0xef): counted stale
+expect: redteam-vectors: ok   the first IPI vector (0xf0, fixed)
+expect: redteam-vectors: ok   the last IPI vector (0xfc, fixed)
+expect: redteam-vectors: ok   the timer's vector (0xfd, fixed)
+expect: redteam-vectors: ok   the APIC error vector (0xfe, fixed)
+expect: redteam-vectors: ok   the spurious vector (0xff): no EOI, so its ISR bit stays set
+expect: redteam-vectors: ok   a timer tick arrived after the spurious vector
+expect: redteam-vectors: ok   a lowest-priority message on the PIC's line 2 (0x22, lowest priority)
+expect: redteam-vectors: ok   an ExtINT message
+expect: TEST PASS
+forbid: TEST FAIL
+forbid: KERNEL PANIC

@@ -130,6 +130,14 @@ pub fn in_service(vector: u8) -> bool {
     read(offset) & bit != 0
 }
 
+/// The processor priority register, PPR (offset `0xA0`): its class, bits
+/// 7:4, holds back every interrupt of that class and below. For
+/// `test=redteam-vectors`.
+#[cfg(feature = "selftest")]
+pub fn processor_priority() -> u32 {
+    read(0x0A0)
+}
+
 /// Whether `vector`'s IRR bit is set.
 #[cfg(feature = "selftest")]
 pub fn requested(vector: u8) -> bool {
