@@ -1,0 +1,11 @@
+# M10 red team, brief 7, attack 4 (kernel/src/arch/x86_64/redteam_vectors.rs):
+# an MSI on vector 8, which QEMU 8.2 delivers to the idle loop, reaches
+# #DF's IST stub, which expects an error code the interrupt never pushed,
+# and the kernel panics. Accepted (R24, under R3): this asserts the
+# accepted panic (docs/redteam/m10-msi-exception-vectors.md).
+cmdline: test=redteam-vector-08
+qemu_args: -global hpet.msi=on
+exit: failure
+expect: microL4 kernel
+expect: redteam-vectors: a fixed message, data 0x8, to 0xfee00000 by FSB
+expect: fatal trap: #DF double fault (vector 8) in ring 2

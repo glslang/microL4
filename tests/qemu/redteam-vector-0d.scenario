@@ -1,0 +1,14 @@
+# M10 red team, brief 7, attack 4 (kernel/src/arch/x86_64/redteam_vectors.rs):
+# QEMU 8.2's local APIC delivers an MSI on vector 13, which the SDM says
+# it refuses, and #GP's stub expects an error code the interrupt never
+# pushed, so the kernel reads the idle loop's frame one word short and
+# panics. Accepted (R24, under R3: only a driver with DMA or MSI power
+# sends one): this asserts the accepted panic, and must change if the
+# kernel ever reads such a frame right
+# (docs/redteam/m10-msi-exception-vectors.md).
+cmdline: test=redteam-vector-0d
+qemu_args: -global hpet.msi=on
+exit: failure
+expect: microL4 kernel
+expect: redteam-vectors: a fixed message, data 0xd, to 0xfee00000 by FSB
+expect: fatal trap from ring 3: #GP general protection (vector 13) in ring 2

@@ -55,8 +55,11 @@ idle loop; `-user` and `-user-cf` after `v` send it while a thread spins in
 ring 3. `tests/qemu/redteam-vector-frame.scenario` keeps the one case
 that does not panic, `test=redteam-vector-0d-user-cf`, and asserts the
 accepted behaviour (the thread's `#GP` with `ip` 0x23 and `rsp` 0x1b, the
-kernel alive); the others end in the panic they record, so no scenario
-keeps them. With a scenario of `cmdline: test=redteam-vector-0d`,
+kernel alive); `tests/qemu/redteam-vector-0d.scenario` and
+`redteam-vector-08.scenario` (`exit: failure`) assert the idle loop's
+accepted panics on vectors 13 and 8, as the fresh reviewer asked, and must
+change if the kernel ever reads those frames right; the other cases end in
+the panics below. With `cmdline: test=redteam-vector-0d` and
 `qemu_args: -global hpet.msi=on`, QEMU 8.2.2 printed:
 
 ```
