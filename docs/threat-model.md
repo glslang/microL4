@@ -149,7 +149,7 @@ the code's structure alone. "R for ..." marks the part of a row only review cove
 | A4 | Every CNode capability has radix at least 1 and `guard_size + radix <= 64`; a lookup returns only a slot of a live CNode reachable from its root, resolves exactly `depth` bits for a slot argument, ends within 64 levels and never overflows or panics | design: Capability addressing; abi: Capability lookup | H (proptest against `model/`); S (`redteam-caps`' lookups, through two guarded levels) | 1, 6 |
 | A5 | Derivation depth never exceeds 4095 or wraps, and every path that installs a derived copy reports a refused insert; the two control-capability issues, which `.expect` success, cannot be refused | design: Derivation tracking, Threads and TCBs | H (tests at depth 4095 per path, `core/src/cnode/redteam.rs`); S (`redteam-caps`: a live chain of 4,092 copies, every install path at 4095, one revoke of it) | 1 |
 | A6 | A plain copy has no children; all capabilities to one object are adjacent, so `is_final` is exact; the derivation list stays consistent after every step | design: Derivation tracking | H (proptest, the decoder's `random_messages_keep_every_slot_consistent`, `plain_copies_have_no_children_whatever_is_derived_from_them`); S (`redteam-caps`' finalisation) | 1, 2 |
-| A7 | Null, Zombie, Reply, IRQControl, IOPortControl, PDPT, PageDirectory and PageTable capabilities are never derived; an untyped with children is never copied; a derived Frame starts unmapped | design: Slot operations; `l4core::cnode::derive` | H (`core/src/cnode/redteam.rs`; for untyped, `copies_of_an_untyped_never_overlap`); S (`redteam-caps`: IPC transfer of IRQControl, IOPortControl, each paging table and an untyped with a child, each refused, and a mapped frame arriving unmapped; Reply, Null and Zombie by the host test alone); H, S for the paging capabilities (M10 brief 4: `vspace::redteam`'s `copies_of_a_mapped_frame_map_once_each_anywhere`, `redteam-paging` part 3: Copy and Mint of each table type refused, mapped or not) | 1, 3, 4 |
+| A7 | Null, Zombie, Reply, IRQControl, IOPortControl, PDPT, PageDirectory and PageTable capabilities are never derived; an untyped with children is never copied; a derived Frame starts unmapped | design: Slot operations; `l4core::cnode::derive` | H (`core/src/cnode/redteam.rs`; for untyped, `copies_of_an_untyped_never_overlap`); S (`redteam-caps`: IPC transfer of IRQControl, IOPortControl, each paging table and an untyped with a child, each refused, and a mapped frame arriving unmapped; and a moved Zombie, whose transfer moves nothing; Reply and Null by the host test alone); H, S for the paging capabilities (M10 brief 4: `vspace::redteam`'s `copies_of_a_mapped_frame_map_once_each_anywhere`, `redteam-paging` part 3: Copy and Mint of each table type refused, mapped or not) | 1, 3, 4 |
 | A8 | A reply capability other than a master exists only while the thread it names is `BlockedOnReply`, at most one per thread; a thread `BlockedOnReceive` has an empty caller slot; each TCB's master stays in its `reply` slot from retype to finalisation, and only finalisation copies, moves, revokes or deletes it | design: IPC | H (`ipc::check`, the IPC model; `syscall::redteam::races`, M10 brief 2: saved and held reply capabilities whose CNode, holder or caller goes during a preempted revoke); S (`redteam-ipc`) | 2 |
 | A9 | `Send` and `Call` need Write, `Call` also Grant or GrantReply, receiving needs Read; a fault endpoint needs Write and Grant or GrantReply, checked at fault time | design: IPC, Faults | H; S (`fault`, `redteam-caps`' rights) | 1, 6 |
 | A10 | A capability moves by IPC only with Grant, into one empty slot the receiver named, unchanged, derived below the depth limit; only a capability to the endpoint carrying the message is unwrapped, the receiver learns only its badge, and a reply never unwraps | design: IPC; abi: Capability transfer | H (`core/src/ipc/transfer/tests.rs`, proptests); S (`captransfer`) | 1 |
@@ -618,7 +618,8 @@ That command is the only xtask change M10 needs (brief 6 builds it).
 
 All nine briefs ran, each against the commit its report names, and each
 report is in `docs/redteam/m10-brief-<n>.md`. They found four things:
-one medium finding, fixed (brief 9), and three accepted, two by
+one high finding, fixed (brief 9; the red team rated it medium at 8,192
+threads), and three accepted, two by
 construction under R3 (brief 7) and one low (brief 8). Briefs 1 to 6
 found nothing; brief 2's same-priority race and brief 9's R6 shares are
 measurements, recorded as R26 and in R6. Every other guarantee the
@@ -644,7 +645,9 @@ Brief 9's fix touched `core/src/sched.rs` and
 scope, so the briefs before it count against the final tree once their
 proofs of concept pass there ([Done, for a brief and for
 M10](#done-for-a-brief-and-for-m10)). `cargo xtask fuzz`'s million ran
-on brief 6's commit; M10's done-when wants it again on the final tree.
+on brief 6's commit and again on the final tree's kernel, on both kernels
+and both profiles, after every change to the fuzzer's own CSpace model
+(Codex's findings, to 37b9ce5); none panicked.
 
 ### The lead's decisions
 
