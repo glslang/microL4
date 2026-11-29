@@ -19,6 +19,7 @@ disagrees with them, this note has a bug.
 - [Accepted risks](#accepted-risks)
 - [Compared with seL4](#compared-with-sel4)
 - [Severity and outcomes](#severity-and-outcomes)
+- [Lead decisions at the start of M10](#lead-decisions-at-the-start-of-m10)
 - [How a finding is proven and kept](#how-a-finding-is-proven-and-kept)
 
 ## The attacker
@@ -468,6 +469,31 @@ earlier six follow (`m5-movss-db.md`, `m8-reply-cut-short.md`):
 
 A brief with no finding still writes its report (below), with a "What
 held" section as `m5-movss-db.md` has.
+
+## Lead decisions at the start of M10
+
+- **The owner's Hyper-V runs are not part of M10's done-when.** PLAN.md's
+  done-when names the briefs, the findings and the fuzzer, all of which
+  run on QEMU and the host. Briefs 4, 5, 8 and 9 build their Hyper-V
+  images and `tools/hyperv/README.md` rows into one CI artifact,
+  `microl4-vhdx-m10-check`; what those runs settle stays open in
+  STATUS.md until the owner runs them, and a finding they show is handled
+  then.
+- **No tenth brief.** I10 to I12 (console's and term's guarantees to
+  their clients) are server guarantees, not the kernel's, which M10 is
+  about ("every way an unprivileged task can break the kernel's
+  guarantees"); the M7 and M8 red-team passes attacked them and their
+  tests stay. Root's parsing of what servers send it is the TCB's,
+  so it goes to brief 7 (attack 10).
+- **Each brief fixes its own findings** in its worktree: the smallest
+  fix, the proof of concept turned into a regression test, and the
+  write-up. A fresh reviewer and a fresh re-check review every fix at the
+  end of M10, as for M7 to M9.
+- **The fuzzer's preemption-injection knob** in the selftest kernel is
+  optional: brief 6 builds it only if the rest is done.
+- **Red-team scenarios stay `tests/qemu/redteam-*.scenario`**
+  ([below](#scenarios-stay-in-testsqemu)); the lead records the path for
+  the owner's next export of PLAN.md.
 
 ## How a finding is proven and kept
 
