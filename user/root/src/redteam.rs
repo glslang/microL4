@@ -19,6 +19,10 @@
 //!   CNode's deletion.
 //! - `test=redteam-fuzz` ([`fuzz`]), the M10 red team's system-call
 //!   fuzzer (brief 6), which ends through `libsys::exit`.
+//! - `test=redteam-retype` ([`retype`]), the M10 brief 3's: kernel memory
+//!   from BootInfo alone, device untyped three deep, a 64 MiB reset
+//!   preempted while another thread acts on its untyped or its arguments,
+//!   and stale state in reused memory.
 //!
 //! Every other test ends with `TEST PASS` and `DebugHalt(0)`, or `TEST FAIL`.
 
@@ -26,6 +30,7 @@ mod fuzz;
 mod ipc;
 mod irq;
 mod probes;
+mod retype;
 mod vm;
 
 use libsys::bootinfo::{CAP_INIT_CNODE, CAP_INIT_TCB, CAP_INIT_VSPACE};
@@ -146,6 +151,7 @@ pub fn run(bi: &'static BootInfo, name: &str) -> ! {
         "redteam-ipc" => ipc::run(bi),
         "redteam-irq" => irq::run(bi),
         "redteam-fuzz" => fuzz::run(bi),
+        "redteam-retype" => retype::run(bi),
         other => fail!("unknown red-team test {other:?}"),
     }
 }

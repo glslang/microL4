@@ -22,6 +22,9 @@
 //! or in the rights mask makes the random tests fail within a few hundred
 //! calls. `REDTEAM_SEEDS` runs more sequences than the default 40.
 
+// M10's brief 3: retype and the copies of an untyped.
+mod retype;
+
 use std::collections::BTreeSet;
 use std::format;
 use std::string::String;
