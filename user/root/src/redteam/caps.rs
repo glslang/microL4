@@ -817,8 +817,36 @@ fn lookups(a: &mut Alloc<'_, '_>) {
             Err(want),
         );
     }
+    // G's guard Mutated between two lookups: the old name fails, the new
+    // one reaches the same slot. Root slot `g2` takes G's capability.
+    let g2 = a.slot();
+    ok(
+        "G's guard Mutated to 0b110",
+        cnode_mutate(ipc, root(g2), root(g), 3 | 0b110 << 6),
+    );
+    expect_n(
+        "a lookup through G's old guard, after the Mutate, of index",
+        "",
+        G_GUARD << 2 | 2,
+        cnode_move(
+            ipc,
+            Slot::new(g2, G_GUARD << 2 | 2, 5),
+            Slot::new(g2, G_GUARD << 2 | 2, 5),
+        ),
+        Err(SyscallError::FailedLookup {
+            source: false,
+            failure: LookupFailure::GuardMismatch {
+                bits_left: 5,
+                guard: 0b110,
+                guard_size: 3,
+            },
+        }),
+    );
+    if !occupied(ipc, Slot::new(g2, 0b110 << 2 | 2, 5)) {
+        fail!("redteam: caps: G's slot 2 is not found through the Mutated guard");
+    }
     println!(
-        "redteam: caps: lookups: depth 0, 65 and u64::MAX refused; guards, depth and leftover bits checked through two levels"
+        "redteam: caps: lookups: depth 0, 65 and u64::MAX refused; guards, depth and leftover bits checked through two levels; a guard Mutated between two lookups"
     );
 }
 
@@ -874,6 +902,21 @@ fn tcb_slots(bi: &BootInfo, a: &mut Alloc<'_, '_>, fe: CPtr, fe_badged: CPtr) {
             ILLEGAL,
         );
     }
+    // A 2 MiB frame is a buffer like any other: the kernel uses the
+    // address modulo 2 MiB (host tests: `core/src/tcb/tests.rs`).
+    let big = a.obj(ObjectType::Frame2M, 0, "a 2 MiB frame");
+    ok(
+        "a 2 MiB frame as IPC buffer",
+        tcb_set_ipc_buffer(
+            ipc,
+            tcb,
+            Some(IpcBufferFrame {
+                addr: 0x7FFF_FC00,
+                frame: big,
+            }),
+        ),
+    );
+    ok("no IPC buffer", tcb_set_ipc_buffer(ipc, tcb, None));
     // A CSpace whose guard fails every lookup, the fault endpoint's too:
     // the thread's first Send faults, its fault cannot be delivered, and it
     // stops, Inactive, after one attempt.
