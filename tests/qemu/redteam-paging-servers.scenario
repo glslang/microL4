@@ -7,7 +7,9 @@
 # frame (the driver's and net's), and one VSpace, not root's, maps the
 # framebuffer. Then a copy of a server's data frame mapped read-only, then
 # read-write, in root's VSpace must each be caught, and the check pass
-# again once each is unmapped.
+# again once each is unmapped; and so must a copy of the frame queues'
+# frame mapped at their window in root's VSpace, a third there, whose
+# sharing the exception does not cover.
 cmdline: test=redteam-paging-servers
 exit: success
 nic: virtio-net
@@ -16,6 +18,8 @@ expect: each checked live; every page mapped writable is in one VSpace, but the 
 expect: redteam: pages: only VSpace
 expect: mapped read-only in root's VSpace: caught
 expect: mapped read-write in root's VSpace: caught
+expect: frame queues mapped read-only at their window in root's VSpace: caught
+expect: frame queues mapped read-write at their window in root's VSpace: caught
 expect: redteam: pages: I2 holds by physical identity
 expect: TEST PASS
 expect: DEBUG HALT 0 from TCB

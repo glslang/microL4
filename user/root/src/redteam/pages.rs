@@ -166,6 +166,9 @@ struct Found {
     /// Mappings of the framebuffer outside its one VSpace.
     framebuffer: usize,
     framebuffer_vspace: Option<CPtr>,
+    /// The most VSpaces that map one physical page at the frame queues'
+    /// window: 2, the driver's and net's, whose sharing alone is allowed.
+    queue_vspaces: usize,
 }
 
 /// Root's boot mappings, from BootInfo, into the ledger, once.
@@ -276,15 +279,29 @@ fn check(ipc: Ipc, bi: &BootInfo, probe: CPtr) -> Found {
         let base = w & !1;
         base..base + if w & 1 != 0 { HUGE } else { PAGE }
     };
-    let queues = |e: &Entry| {
-        (libsys::frames::WINDOW..libsys::frames::WINDOW + libsys::frames::SIZE as u64)
-            .contains(&e.vaddr)
-    };
+    let queues = queues_window;
     let fb = bi.framebuffer.base..bi.framebuffer.base + bi.framebuffer.size;
     let mut found = Found {
         mappings: n,
         ..Found::default()
     };
+    // The exception below is the window's, so it may cover two VSpaces
+    // at most: of the mappings at the window that share a physical page,
+    // a third VSpace's, read-only or not, is reported whatever it maps.
+    for i in (0..n).filter(|&i| queues(&entry(i))) {
+        let mut vspaces = [0u64; 3];
+        let mut k = 0;
+        for j in (0..n).filter(|&j| queues(&entry(j))) {
+            let (sa, sb, v) = (span(i), span(j), entry(j).vspace);
+            if sa.start < sb.end && sb.start < sa.end && !vspaces[..k.min(3)].contains(&v) {
+                if k < 3 {
+                    vspaces[k] = v;
+                }
+                k += 1;
+            }
+        }
+        found.queue_vspaces = found.queue_vspaces.max(k);
+    }
     for i in 0..n {
         let (a, sa) = (entry(i), span(i));
         if !fb.is_empty() && sa.start < fb.end && fb.start < sa.end {
@@ -312,6 +329,12 @@ fn check(ipc: Ipc, bi: &BootInfo, probe: CPtr) -> Found {
     found
 }
 
+/// Whether `e` maps into the frame queues' window.
+fn queues_window(e: &Entry) -> bool {
+    (libsys::frames::WINDOW..libsys::frames::WINDOW + libsys::frames::SIZE as u64)
+        .contains(&e.vaddr)
+}
+
 /// Runs [`check`] and requires it clean.
 fn clean(ipc: Ipc, bi: &BootInfo, probe: CPtr, when: &str) -> Found {
     let found = check(ipc, bi, probe);
@@ -334,6 +357,21 @@ fn clean(ipc: Ipc, bi: &BootInfo, probe: CPtr, when: &str) -> Found {
             "redteam: pages: {when}: {} mappings of the framebuffer outside VSpace {:?}",
             found.framebuffer,
             found.framebuffer_vspace
+        );
+    }
+    if found.queue_vspaces > 2 {
+        for e in (0..found.mappings).map(entry).filter(queues_window) {
+            println!(
+                "redteam: pages: at the frame queues' window: slot {} at {:#x} in VSpace {} ({})",
+                e.frame,
+                e.vaddr,
+                e.vspace,
+                if e.write { "RW" } else { "R" }
+            );
+        }
+        fail!(
+            "redteam: pages: {when}: {} VSpaces map one page at the frame queues' window, not the driver's and net's alone",
+            found.queue_vspaces
         );
     }
     found
@@ -439,6 +477,57 @@ pub fn run(bi: &'static BootInfo) -> ! {
         }
         frame_unmap(copy).unwrap_or_else(|e| fail!("redteam: pages: unmapping the copy: {e}"));
         clean(ipc, bi, probe, "the copy unmapped");
+    }
+    // And the frame queues' exception: a copy of the queues' frame mapped
+    // at their window in a third VSpace, root's, read-only, then
+    // read-write.
+    // The queues' frame is the one two VSpaces map at the window (term
+    // maps the framebuffer at the same address in its own).
+    let len = LEN.load(Ordering::Relaxed);
+    let at = |e: &Entry| frame_get_address(e.frame).ok();
+    let Some(q) = (0..len).map(entry).find(|e| {
+        e.vspace != CAP_INIT_VSPACE
+            && e.vaddr == libsys::frames::WINDOW
+            && (0..len).map(entry).any(|o| {
+                o.vspace != e.vspace && o.vaddr == libsys::frames::WINDOW && at(&o) == at(e)
+            })
+    }) else {
+        fail!("redteam: pages: no frame queues in the ledger")
+    };
+    let qcopy = objects
+        .slots
+        .alloc(1)
+        .unwrap_or_else(|| fail!("redteam: pages: no free slot"));
+    cnode_copy(
+        ipc,
+        Slot::root_cnode(qcopy),
+        Slot::root_cnode(q.frame),
+        Rights::ALL,
+    )
+    .unwrap_or_else(|e| fail!("redteam: pages: copying slot {}: {e}", q.frame));
+    for (rights, what) in [(READ, "read-only"), (READ_WRITE, "read-write")] {
+        frame_map(
+            ipc,
+            qcopy,
+            libsys::frames::WINDOW,
+            rights,
+            WRITE_BACK,
+            CAP_INIT_VSPACE,
+        )
+        .unwrap_or_else(|e| fail!("redteam: pages: mapping the queues' copy: {e}"));
+        let found = check(ipc, bi, probe);
+        if found.queue_vspaces != 3 {
+            fail!(
+                "redteam: pages: a copy of the frame queues mapped {what} at their window in root's VSpace went unseen: {} VSpaces there",
+                found.queue_vspaces
+            );
+        }
+        println!(
+            "redteam: pages: a copy of the frame queues mapped {what} at their window in root's VSpace: caught (3 VSpaces there)"
+        );
+        frame_unmap(qcopy)
+            .unwrap_or_else(|e| fail!("redteam: pages: unmapping the queues' copy: {e}"));
+        clean(ipc, bi, probe, "the queues' copy unmapped");
     }
     println!("redteam: pages: I2 holds by physical identity");
     println!("TEST PASS");
