@@ -328,3 +328,6 @@ fn receive<E: IpcEnv + ?Sized>(e: &mut E, t: TcbRef, blocking: bool) -> Outcome 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod redteam;

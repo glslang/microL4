@@ -1418,9 +1418,9 @@ fn fill(ipc: Ipc, cnode: CPtr, server: &str, entries: &[Fill<'_>]) {
 }
 
 /// A server's VSpace and IPC buffer frame.
-struct Space {
-    pml4: CPtr,
-    buffer: CPtr,
+pub(crate) struct Space {
+    pub(crate) pml4: CPtr,
+    pub(crate) buffer: CPtr,
 }
 
 /// Builds a VSpace from the root task's image (`docs/design.md`, "Where
@@ -1429,7 +1429,7 @@ struct Space {
 /// frames, each filled with the root task's page through `scratch` in the
 /// root task's VSpace; the stack and the IPC buffer fresh zeroed frames;
 /// the thread stacks and guards nothing.
-fn vspace(ipc: Ipc, objects: &mut ObjectAlloc, plan: &Plan, scratch: u64) -> Space {
+pub(crate) fn vspace(ipc: Ipc, objects: &mut ObjectAlloc, plan: &Plan, scratch: u64) -> Space {
     let pml4 = retype(ipc, objects, ObjectType::Pml4, 0, 1);
     for (span, ty, level) in [
         (1u64 << 39, ObjectType::Pdpt, Table::Pdpt),

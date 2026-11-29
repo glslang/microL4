@@ -17,9 +17,12 @@
 //!   from the PIT, stealing an issued pin, vector churn, a revoked
 //!   notification under a bound handler, and a handler finalised inside a
 //!   CNode's deletion.
+//! - `test=redteam-fuzz` ([`fuzz`]), the M10 red team's system-call
+//!   fuzzer (brief 6), which ends through `libsys::exit`.
 //!
-//! Every test ends with `TEST PASS` and `DebugHalt(0)`, or `TEST FAIL`.
+//! Every other test ends with `TEST PASS` and `DebugHalt(0)`, or `TEST FAIL`.
 
+mod fuzz;
 mod ipc;
 mod irq;
 mod probes;
@@ -134,7 +137,7 @@ impl Expect {
 }
 
 /// Runs the named red-team test.
-pub fn run(bi: &BootInfo, name: &str) -> ! {
+pub fn run(bi: &'static BootInfo, name: &str) -> ! {
     match name {
         "redteam-exceptions" => exceptions(bi),
         "redteam-movss" => mov_ss(bi),
@@ -142,6 +145,7 @@ pub fn run(bi: &BootInfo, name: &str) -> ! {
         "redteam-selfdelete" => vm::self_delete(bi),
         "redteam-ipc" => ipc::run(bi),
         "redteam-irq" => irq::run(bi),
+        "redteam-fuzz" => fuzz::run(bi),
         other => fail!("unknown red-team test {other:?}"),
     }
 }
