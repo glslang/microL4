@@ -75,9 +75,13 @@ cannot reach kernel memory, nothing can.
    preemption point after each), and at its preemption points let a
    higher-priority thread, woken by the PIT as `test=redteam-irq` runs it,
    move the untyped, copy it (it has no children), retype from the copy,
-   revoke it, or retype a different type into it. The restarted call
-   resolves its pointer again and must never hand out memory that is not
-   zero or that a live object holds.
+   revoke it, or retype a different type into it; or rewrite the
+   retype's own arguments before the restart (the type, `size_bits`,
+   `num_objects`, the destination CNode and `node_offset`, in its
+   registers by `TCB_WriteRegisters` or in its IPC buffer from a second
+   thread in its VSpace), so the call that restarts is not the one that
+   was cut short. The restarted call resolves its pointer again and must
+   never hand out memory that is not zero or that a live object holds.
 5. **Device memory** (M8): every kernel object type from a device
    untyped (`InvalidArgument`), a child untyped from it (device, at every
    depth), Frames from it mapped write-back (refused) and write-combining

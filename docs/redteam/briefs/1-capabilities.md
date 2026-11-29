@@ -109,11 +109,13 @@ differential check of decoded invocation sequences against `model/`
    every install path at 4095: Copy, Mint, retype from an untyped at 4095,
    `TCB_Configure`, `SetSpace` and `SetIPCBuffer`, `IRQHandler_SetNotification`,
    IPC transfer, and `CNode_SaveCaller`.
-5. **What `derive` refuses, through every path** (A7): Copy, Mint and IPC
+5. **What `derive` refuses, through every path** (A1, A7): Copy, Mint and IPC
    transfer of a Reply, a Zombie, IRQControl, IOPortControl, a PDPT, a
    PageDirectory, a PageTable and an untyped with children; a mapped Frame
    must arrive unmapped. `l4core::cnode::derive` is the one function; find
-   a path that does not go through it.
+   a path that does not go through it. A1's review part is the same
+   question asked of creation: list every caller of `insert_root` and
+   `insert_derived` (`l4core::cdt`) and show each is one of A1's sources.
 6. **Badges in the built system** (A11, R16, I1): for every server, list
    the endpoint and notification capabilities it holds with Write and no
    badge; from any of them it can mint a badge of its choosing. The fault
@@ -142,7 +144,17 @@ differential check of decoded invocation sequences against `model/`
    slot, and reports which succeed. Compare with the slot table and the
    rights the fill entries give. `vmbus` and `netvsc` are filled only on
    Hyper-V (`start_hyperv`): review that code, and give the owner a VHDX
-   if you add a probe there.
+   if you add a probe there. By seL4's policy rule (threat model,
+   "Compared with seL4"), `vmbus`'s Grant on VB lets it hand `netvsc`
+   anything it holds: confirm no other server receives with Grant on an
+   endpoint another server Calls.
+10. **Copies and originals** (A6): use a plain copy as the source of Copy
+    and Mint (its copies are its siblings, so revoking it deletes
+    nothing), and a Mint with badge 0 (a copy) then a revoke of it;
+    interleave copies of two objects in one CNode by Move and Rotate, then
+    delete them one by one: only the last capability to each object may
+    finalise it, observed by a thread blocked on an endpoint that restarts
+    only then.
 
 ## Where to attack from
 
