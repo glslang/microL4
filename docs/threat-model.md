@@ -1,7 +1,9 @@
 # microL4 threat model
 
 Status: M10 (2026-11-29), written at commit `d62b3db` and spec-checked
-against seL4 and the design at `29f8622`. M10 starts here
+against seL4 and the design at `29f8622`; brought up to date with the
+nine briefs' results at `19ef177` ([Results of M10](#results-of-m10)).
+M10 starts here
 (PLAN.md, "M10 · Red team"). This note names the attacker, lists every
 guarantee the design claims against it with what enforces it today and
 which brief attacks it, draws the trust boundaries, gathers the accepted
@@ -21,6 +23,7 @@ disagrees with them, this note has a bug.
 - [Severity and outcomes](#severity-and-outcomes)
 - [Lead decisions at the start of M10](#lead-decisions-at-the-start-of-m10)
 - [How a finding is proven and kept](#how-a-finding-is-proven-and-kept)
+- [Results of M10](#results-of-m10)
 
 ## The attacker
 
@@ -69,9 +72,14 @@ starts cover the attackers above:
   guest's own handling of what the host sends through the interfaces the
   drivers parse: VMBus messages and rings for `vmbus` and `netvsc`, used
   rings for `virtio-net`, frames for `net`. There the drivers must not
-  crash, loop for ever, or act outside their own pages; the host can
-  always deny service, so such findings rate low or medium, never as
-  authority.
+  crash, loop for ever, or act outside their own pages, but a driver may
+  stop, on purpose and with a line that says why, on a host or device
+  that refuses it: `vmbus` when the host takes none of its VMBus versions
+  or fails 20 posts in a row, `netvsc` when the host refuses a setup step
+  or a `SignalEvent`, `virtio-net` when the device refuses its features
+  (design, Networking). That is the host denying service, which it can
+  always do, so such findings rate low or medium, never as authority
+  (M10 brief 8; [R25](#accepted-risks) is a stop without a refusal).
 - **The firmware and the loader.** OVMF and Hyper-V's UEFI are trusted
   for the memory map, the ACPI tables, the GOP description and the CPU
   state at handover; the loader is this repository's code, run before any
@@ -191,9 +199,9 @@ the code's structure alone. "R for ..." marks the part of a row only review cove
 | ID | Guarantee | Stated in | Enforced by | Brief |
 | --- | --- | --- | --- | --- |
 | K1 | No user action makes the kernel take an exception in ring 0 | design: Faults | S (`redteam-exceptions`' 80 probes; `redteam-fuzz` and `cargo xtask fuzz`'s million, M10 brief 6; `redteam-entry`, M10 brief 5); H (`syscall::redteam`'s million host steps); R | 5, 6 |
-| K2 | `sysretq` never runs with RCX at or above 2^47; `sysretq`, `iretq` and the FS and GS base `wrmsr`s at an exit cannot fault in ring 0; every register value installed for ring 3 passes `sanitise`, and an RSP at or above 2^47 reads back as 0 | design: Kernel entry and exit, Threads and TCBs; abi: System-call entry and exit | H (`exit_frame`'s tests and proptest, `sanitise_holds_for_any_word`); S (`ring3`, `redteam-exceptions`; `redteam-entry`: `syscall` in the last mappable page, returning to `USER_TOP`, for seven kinds of call with TF clear and set, and every register writer and fault reply at the lower half's boundaries) | 5 |
-| K3 | User code always runs with IF = 1, IOPL = 0, NT = 0 and RFLAGS `(rflags & 0x0024_0DD5) \| 0x0202` after a system call; kernel code runs with IF = 0 outside `idle_loop` and DF = AC = TF = NT = 0; `sysenter`, compatibility-mode `syscall` and far transfers cannot enter ring 0 | design: Kernel execution model, Kernel entry and exit; abi: System-call entry and exit | H; S (`ring3`, `redteam-exceptions`; `redteam-entry`: AC, DF, NT and TF toggled under the timer and single steps); C (the release kernel's disassembly check: `sti` only in the idle loop, no `popf`) | 5 |
-| K4 | `int n` from ring 3 reaches no handler but #BP's; vectors 9, 15, 17 and 20 to 31 reach no fault handler or the interrupt path, and panic from either ring without misreading a frame | design: Kernel entry and exit, Interrupts | S (`redteam-exceptions`, `trap_cannot_occur`; `redteam-entry`: `int n` for all 256 vectors) | 5, 7 |
+| K2 | `sysretq` never runs with RCX at or above 2^47; `sysretq`, `iretq` and the FS and GS base `wrmsr`s at an exit cannot fault in ring 0; every register value installed for ring 3 passes `sanitise`, and an RSP at or above 2^47 reads back as 0 after an exit (`TCB_ReadRegisters` of a thread blocked in a fault, and its fault message, give the raw RSP the CPU saved: the abi's "reads return the stored values", M10 brief 5) | design: Kernel entry and exit, Threads and TCBs; abi: System-call entry and exit | H (`exit_frame`'s tests and proptest, `sanitise_holds_for_any_word`); S (`ring3`, `redteam-exceptions`; `redteam-entry`: `syscall` in the last mappable page, returning to `USER_TOP`, for seven kinds of call with TF clear and set, and every register writer and fault reply at the lower half's boundaries) | 5 |
+| K3 | User code runs with IF = 1, IOPL = 0 and NT = 0 after every exit (a thread may set NT, AC, DF and TF itself with `popfq`), and with RFLAGS `(rflags & 0x0024_0DD5) \| 0x0202` after a system call; kernel code runs with IF = 0 outside `idle_loop`, and with DF = AC = TF = NT = 0 from `syscall` on and from each stub's `clac; cld` on (a gate clears neither DF nor AC, so a stub's one or two pushes before them run with the thread's, onto the kernel stack, M10 brief 5); `sysenter`, compatibility-mode `syscall` and far transfers cannot enter ring 0 | design: Kernel execution model, Kernel entry and exit; abi: System-call entry and exit | H; S (`ring3`, `redteam-exceptions`; `redteam-entry`: AC, DF, NT and TF toggled under the timer and single steps); C (the release kernel's disassembly check: `sti` only in the idle loop, no `popf`) | 5 |
+| K4 | `int n` from ring 3 reaches no handler but #BP's; vectors 9, 15, 17 and 20 to 31 reach no fault handler or the interrupt path, and panic from either ring without misreading a frame; an MSI on 8 or 10 to 14, which QEMU 8.2 delivers, is misread ([R24](#accepted-risks)) | design: Kernel entry and exit, Interrupts | S (`redteam-exceptions`, `trap_cannot_occur`; `redteam-entry`: `int n` for all 256 vectors; `redteam-vector-frame`, R24's case that does not panic); single runs of `test=redteam-vector-<v>[-user[-cf]]`, no scenario since each panics (M10 brief 7: 17 from both rings, 21 and 29 from the idle loop, frame read right; 8, 13 and 14 misread, [`m10-msi-exception-vectors.md`](redteam/m10-msi-exception-vectors.md)) | 5, 7 |
 | K5 | NMI, #DF, #MC and #DB run on their IST stacks, never on the interrupted RSP, and never read GS; GS points at `PerCpu` whenever another ring-0 path reads it; a ring-0 #DB returns only at `syscall_entry` or the #BP stub's first instruction | design: Kernel entry and exit, Faults | H (`single_step_into_breakpoint_stub_needs_db_ring_0_and_vector_3s_stub`); S (`ring3`, `redteam-movss`; `redteam-entry`: `mov ss` with TF before a `#PF`, `int 0x30`, `sysenter` and a `syscall` in the last page, and the GS base on a fake per-CPU area under ticks, exceptions and 24,686 single steps); V (`redteam-movss` at the M5 check); R | 5 |
 | K6 | An overflow of the kernel stack or an IST stack ends in a #DF report, never in silent corruption; the kernel stack holds no state across entries | design: Kernel entry and exit | S (`df_stack`, `stack_overflow`, `nmi_stack`, `ring3`) | 5 |
 | K7 | XRSTOR64 in the kernel never faults; the kernel executes no FP or SIMD instruction but XSAVE64, XRSTOR64, XSETBV and XGETBV | design: FP and SIMD | H (`xrstor_accepts_the_template`); C (the target, `compile_error!` on SSE); S (`redteam-entry`: AVX and `vzeroupper` `#UD` with XCR0 3, `xgetbv` from ring 3); R for the assembly | 5 |
@@ -204,7 +212,7 @@ the code's structure alone. "R for ..." marks the part of a row only review cove
 | K12 | IPC and notification state stay consistent at every exit: a thread is in at most one queue, the one of the object it is blocked on; an endpoint is `Idle` exactly when its queue is empty; queues are FIFO; a blocked thread leaves only by completing or by a cancel; a fault record exists only while it is delivered, and a suspended or deleted thread has none; a notification's state matches its queue and word, and a bound thread is never in an endpoint receive while its notification is `Active`; no signalled bit is lost | design: IPC, Notifications, Threads and TCBs | H (`ipc::check`, `check_notifications`, the IPC model's and notification proptests; `syscall::redteam::races`, M10 brief 2: every kind of waiter on objects a preempted revoke or Zombie finalises); S (`redteam-races`, the PIT preempting a revoke) | 2 |
 | K13 | At every exit after a TCB is finalised, no queue, reply capability, scheduler action, `current`, FP owner, debug list, notification queue or binding names it | design: Threads and TCBs | H (the TCB finalisation tests, the IPC model; `syscall::redteam::races`, M10 brief 2: `dead_names_nothing` after every call, and over brief 6's random calls) | 2 |
 | K14 | At every exit the current thread is runnable or idle, each runnable thread is in exactly its priority's queue, the bitmap matches, a `SwitchTo` names a runnable unqueued thread; the idle thread is never queued, owns no FP state and holds no capability | design: Scheduling | H (proptest against the model; `sched::redteam`'s setter proptest, every exit); C (under debug assertions, `kernel/src/arch/x86_64/thread.rs`: `sched::check_exit_current` at every exit, constant time, and the whole `sched::check_exit` in debug kernels only, `docs/redteam/m10-exit-check-walk.md`) | 6, 9 |
-| K15 | Handling an interrupt takes constant time and reads no user memory; a signal never blocks or fails, so delivery never waits on user space; every fixed interrupt is EOI'd exactly once | design: Interrupts, Notifications | H (`every_fixed_interrupt_is_eoied_once`, the IRQ table's proptest); S (`ticks`, `irq`, `console`; `redteam-vectors`: an MSI on each class of vector nobody issued, `0xFF` excepted, [`m10-msi-spurious-vector.md`](redteam/m10-msi-spurious-vector.md)); R for the time bound | 7 |
+| K15 | Handling an interrupt takes constant time and reads no user memory; a signal never blocks or fails, so delivery never waits on user space; every fixed interrupt is EOI'd exactly once, but an MSI on `0xFF` ([R23](#accepted-risks)) | design: Interrupts, Notifications | H (`every_fixed_interrupt_is_eoied_once`, the IRQ table's proptest); S (`ticks`, `irq`, `console`; `redteam-vectors`: an MSI on each class of vector nobody issued, `0xFF` excepted, [`m10-msi-spurious-vector.md`](redteam/m10-msi-spurious-vector.md)); R for the time bound | 7 |
 | K16 | Between two Acks an I/O APIC pin delivers at most three interrupts; a pin with no issued handler stays masked, and none is unmasked with Remote IRR set; deleting the last handler masks its source, empties its IRQ node slot and frees its vector; a SINT is unmasked only while a handler exists; an MSI's vector is reserved exactly while its handler exists, and the kernel writes nothing to any PCI device; the PIC, LINT0 and LINT1 stay masked and the PIC and IMCR ports are never issued | design: Interrupts, I/O ports | H (`FakeIoApic`'s counts, `core/src/irq/tests/m9.rs`); S (`irq`, `irq_stale`, `irq_stale_0x11`, `redteam-irq`, `msi`; `redteam-devices`: the PIT at its highest rate, edge and level, with and without Acks); V (SINT 2 at the M9 check) | 7, 8 |
 | K17 | The kernel calls the hypercall page only once the hypercall MSR reads back enabled at `.hvcall`, after a non-zero guest OS ID, and touches a synthetic MSR only with its privilege bit | design: Hyper-V interface | H (`core::hyperv`'s read-back decision); C (the disassembly check's `.hvcall` rule); V | 8 |
 
@@ -213,7 +221,7 @@ the code's structure alone. "R for ..." marks the part of a row only review cove
 | ID | Guarantee | Stated in | Enforced by | Brief |
 | --- | --- | --- | --- | --- |
 | T1 | A lower-priority thread never runs while a higher-priority thread is runnable | design: Scheduling | H (proptest against the model; `sched::redteam`'s setter proptest checks it at every exit) | 9 |
-| T2 | A thread at the highest runnable priority waits at most one slice per other thread at that priority, plus one tick; slices are charged in whole ticks ([R6](#accepted-risks)) | design: Scheduling | H (`equal_priorities_take_turns_one_tick_each`; `sched::redteam::fairness`: a Call pair, a Yield loop and a ping-pong beside a spinner); S (`threads`; `redteam-sched`'s shares, which also show R6 at its strongest, `docs/redteam/m10-brief-9.md`); V (`threads` at the M5 check) | 9 |
+| T2 | A thread at the highest runnable priority waits at most one slice per other thread at that priority, plus one tick; slices are charged in whole ticks ([R6](#accepted-risks)). The bound does not hold for a thread whose equal-priority peer calls a higher-priority server before each tick: the server's reply runs the peer ahead of it by the tie rule, so the peer can take nearly all their time (R6) | design: Scheduling | H (`equal_priorities_take_turns_one_tick_each`; `sched::redteam::fairness`: a Call pair, a Yield loop and a ping-pong beside a spinner, and R6's exception, `r6_a_thread_woken_by_a_higher_server_s_reply_takes_all`); S (`threads`; `redteam-sched`'s shares, which also show R6 at its strongest, `docs/redteam/m10-brief-9.md`); V (`threads` at the M5 check) | 9 |
 | T3 | IPC never changes a thread's priority or timeslice | design: IPC; ADR 0018 | H (every IPC host test checks no priority changed) | 9 |
 | T4 | The longest stretch the kernel runs with interrupts off is bounded by its preemption points, except the queue-cancel loops, which the TCBs in existence bound (2^18 in 512 MiB) | design: Kernel execution model, IPC ("Deletion and cancellation") | S (`redteam-sched-release`: the exit's cost with 8,192 threads runnable, the cancel loops measured, a reset and a revoke finishing under a fast PIT; `redteam-sched`: paging deletions and 120-word IPC); H (`invoke::redteam::livelock`); R for "no other loop" | 9 |
 | T5 | Every server's priority is at least each of its clients' (immediate priority ceiling) and its MCP equals its priority: `uart` above `console` above its clients; `console` above `term` above `tui`; `console` above `vmbus` above `netvsc`, each driver above `net` | design: User-level drivers and console, Framebuffer, terminal and TUI, Networking | H (`the_priorities_and_clients`, `the_priorities_line`); S (the `servers:` lines of `console`, `tui`, `net`); V (`m9-net`) | 9 |
@@ -260,28 +268,35 @@ or a server's function rather than a boundary, so no brief attacks them:
 
 - **79 guarantees:** 23 of authority, 22 of memory, 17 of the kernel's
   integrity, 5 of time and 12 of the servers.
-- **3 rest on review alone:** A22 (debug calls read no user memory), M21
-  (what the hypervisor touches for a user) and T4 (the longest stretch with
-  interrupts off). **15 more have a part only review covers:** A1, A19,
-  A23, M1, K1, K5, K7, K8, K10, K15, I1, I2, I3, I7 and I11, each
-  naming it in its "R for" text or ending with R. K1, "no user action
-  makes the kernel take an exception in ring 0", has no systematic test
-  until brief 6's fuzzer.
+- **1 rests on review alone:** A22 (debug calls read no user memory),
+  which brief 6 confirmed by review. At the start of M10 there were three;
+  brief 8 gave M21's input block host tests and brief 9 gave T4 its
+  scenarios, and the review left in each is now an "R for" part. **17 more
+  have a part only review covers:** A1, A19, A23, M1, M21, K1, K5, K7,
+  K8, K10, K15, T4, I1, I2, I3, I7 and I11, each naming it in its "R for"
+  text or ending with R. Brief 5 moved K3's "no `sti` outside the idle
+  loop" from review to the release kernel's disassembly check; K1 has its
+  systematic test in brief 6's fuzzers. K14's run-time check on the
+  release kernel is only its constant-time part, `sched::check_exit_current`:
+  the whole walk runs in the selftest kernel, the host proptests and the
+  fuzzers ([`m10-exit-check-walk.md`](redteam/m10-exit-check-walk.md)).
 - **The gaps:** no brief attacks I10 to I12, the guarantees `console` and
   `term` give their clients. PLAN.md's nine briefs are all about the
   kernel, the drivers and the scheduler; the M7 and M8 red-team passes
   (`docs/redteam/m7-console-escapes.md`, `m8-reply-cut-short.md`) attacked
-  these, and their tests stay in the host run. M10 accepts that coverage
-  unless the lead adds a tenth brief. Nor does any brief attack root's
-  handling of what servers send it (`watch`'s fault messages on F, which
-  any server can forge with its own badge, tui's report on D, the `Stats`
-  replies): root is trusted, but those words are a compromised server's,
-  and a crash or wrong verdict there rates as that server reaching root.
+  these, and their tests stay in the host run. M10 accepted that coverage
+  ([Lead decisions](#lead-decisions-at-the-start-of-m10)). Root's handling
+  of what servers send it (`watch`'s fault messages on F, which any server
+  can forge with its own badge, tui's report on D, the `Stats` replies)
+  went to brief 7, attack 10: root is trusted, but those words are a
+  compromised server's, and a crash or wrong verdict there rates as that
+  server reaching root. Its host tests (`user/root/src/check/redteam.rs`)
+  found none.
 - **Hyper-V only:** M21, K16's SINTs, K17, I6 and I7 run only on the
   owner's machine, and M18's refusal of the real SynIC frames has never
-  run anywhere; host tests cover their logic, and brief 8 builds a VHDX
-  for each ring-3 test it adds
-  ([brief 8](redteam/briefs/8-hyperv.md)).
+  run anywhere; host tests cover their logic, and brief 8's
+  `redteam-hyperv`, in `microl4-vhdx-m10-check`, waits for the owner's
+  run ([Results of M10](#open-until-the-owners-hyper-v-runs)).
 
 ## Trust boundaries and the TCB
 
@@ -336,18 +351,22 @@ drivers only copy whole frames.
 
 Every risk already accepted, from `STATUS.md`'s list, the design's
 "accepted" rows and open questions, the ADRs, and the earlier red-team
-write-ups. M10 re-tests a risk when its reason could have changed or a
-measurement is owed; "record" means the brief restates it in its report
-without a new test.
+write-ups, and from R23 the risks M10's findings and measurements added,
+each accepted by the lead ([Results of M10](#results-of-m10)). M10
+re-tests a risk when its reason could have changed or a measurement is
+owed; "record" means the brief restates it in its report without a new
+test. The M10 column says what each brief was asked to do, corrected
+where the run showed the ask wrong (R15, R16); what each found is in
+[Accepted risks re-tested](#accepted-risks-re-tested).
 
 | ID | Risk | Recorded in | Why accepted | M10 |
 | --- | --- | --- | --- | --- |
 | R1 | Meltdown: on a CPU open to rogue data cache load, ring 3 reads all RAM through the supervisor-only direct map; there is no skim window | ADR 0004; design: Privilege levels; STATUS | cost of a skim window; the owner's host reports `cpu: meltdown: not vulnerable` (the M3 check) | record (brief 5) |
 | R2 | The IPC queue-cancel loops (`cancel_all_ipc`, `cancel_badged_sends`, `cancel_all_signals`) are not preemptible: up to 2^18 TCBs with interrupts off | design: IPC ("Deletion and cancellation"); STATUS | as in seL4; a plain restartable loop would livelock | re-test: brief 9 measures the worst case, as the design asks |
-| R3 | No IOMMU: a driver that programs DMA can read and write any page, one that programs MSI can send any vector with any delivery mode, and write access to configuration space is as strong; the kernel cannot revoke DMA. And, as seL4's assumptions also say, a driver's writes to its device's registers may stop the machine (a wedged device, a machine check, which is fatal) | design: Address spaces ("No revocation of DMA"), Interrupts ("MSI (M9) and the trust model"), Networking ("DMA and trust"); ADR 0020; STATUS | neither platform offers an IOMMU to the guest; seL4's verified configurations assume DMA off or trusted, and its x86 IOMMU support is unverified | re-test: brief 7 checks that only `virtio-net` and root have DMA or MSI power on QEMU, and records the limitation as PLAN.md asks |
+| R3 | No IOMMU: a driver that programs DMA can read and write any page, one that programs MSI can send any vector with any delivery mode, and write access to configuration space is as strong; the kernel cannot revoke DMA. And, as seL4's assumptions also say, a driver's writes to its device's registers may stop the machine (a wedged device, a machine check, which is fatal) | design: Address spaces ("No revocation of DMA"), Interrupts ("MSI (M9) and the trust model"), Networking ("DMA and trust"); ADR 0020; STATUS | neither platform offers an IOMMU to the guest; seL4's verified configurations assume DMA off or trusted, and its x86 IOMMU support is unverified | re-test: brief 7 checks that only `virtio-net` and root have DMA or MSI power on QEMU, and records the limitation as PLAN.md asks; its two MSI findings are R23 and R24 |
 | R4 | `vmbus` can name any guest page in a VMBus message, and so could any restricted Hypervisor capability with `post`; the host then reads and writes it | ADR 0020; design: Hyper-V interface ("Attack surface"), Open questions; STATUS | checking GPADLs would put VMBus parsing in the kernel | re-test: brief 8 checks no capability with `post` leaves `vmbus` |
 | R5 | The host may write a GPADL's pages after their frames are deleted and the memory retyped | design: Hyper-V interface ("Attack surface") | the kernel tracks no GPADL; `vmbus` tears GPADLs down before frames go, as a DMA driver stops its device | record (brief 8): check the teardown order by review |
-| R6 | Slices are charged in whole ticks: a thread that always blocks or yields just before the tick is never charged and can take nearly all the time of its equal-priority peers | design: Scheduling ("Timer tick"), Open questions | as seL4's non-MCS scheduler; the fix is a one-shot timer | re-test: brief 9 demonstrates it and measures the share |
+| R6 | Slices are charged in whole ticks: a thread that always yields or blocks just before the tick is never charged. Under QEMU TCG one that yields 2 ms before each tick took 77 to 79% of the time against an equal-priority spinner's 18%; one that calls a server one priority up 2 ms before each tick, the server working across it, took 56 to 58% and left its peer 0.9 to 1.5%, waiting up to the whole second, since the server's reply runs the caller ahead of its peer by the tie rule (M10 brief 9). So with a higher thread's help a thread can take nearly all its peers' time, and T2's bound does not hold for them | design: Scheduling ("Timer tick", "Scheduler action and decision"), Open questions; [`m10-brief-9.md`](redteam/m10-brief-9.md) | as seL4's non-MCS scheduler, whose direct switch the tie rule follows (design, "Scheduler action and decision"); the fix is a one-shot timer | re-test: brief 9 demonstrates it and measures the share (`redteam-sched`'s R6 line; host `r6_a_thread_that_yields_before_each_tick_takes_nearly_all`, `r6_a_thread_woken_by_a_higher_server_s_reply_takes_all`) |
 | R7 | No priority inheritance: a server below a client's priority can be starved by middle-priority threads | design: IPC ("Priorities"), Open questions; ADR 0018 | as seL4; root gives every server a priority at least its clients' (T5) | re-test: brief 9 checks root's configuration |
 | R8 | DS, ES, FS and GS selector values survive a thread switch, a covert channel | abi: System-call entry and exit; design: Open questions | as seL4; bases are 0 in every user-loadable descriptor | re-test: brief 5 confirms only selector values cross |
 | R9 | `rdtsc` and `rdtscp` work in ring 3, a timing side channel | ADR 0025 | every busy loop is one already | none |
@@ -356,14 +375,18 @@ without a new test.
 | R12 | A device frame mapped write-combining keeps an uncached alias in the direct map, a mixed-type alias the SDM forbids | design: Address spaces ("Mapping") | both types are uncacheable and the kernel never touches the alias | none |
 | R13 | Ports that reset or reach the whole machine are issuable: `0x64`, `0x92`, `0xCF9`, the ACPI PM1 control port, `0xCF8`-`0xCFF`, QEMU's `fw_cfg` `0x510`-`0x51B`; ICH chipsets' PIC aliases are not reserved (neither target decodes them) | design: I/O ports ("Ports the kernel uses"); STATUS | root gives them to no server; reserving them would need a list per chipset | re-test: brief 7 checks every server's slot table |
 | R14 | Kernel code that forges a capability in a real slot could reach COM1 and pass the disassembly check | `docs/redteam/m7-disasm-computed-port.md`; STATUS | a developer's mistake that breaks every guarantee at once | none |
-| R15 | A partial revoke, whose work destroys a CNode on the lookup path that named its slot, ends where preemption falls, leaving descendants alive; a deleted boot untyped's region stays dead | design: Derivation tracking ("Slot operations"); STATUS | as in seL4; what it leaves is safe and can be finished | re-test: brief 2 checks that no thread can make another's revoke partial without holding a CNode on its path |
-| R16 | Queued senders keep the badge they sent with until `CNode_CancelBadgedSends`; a holder of an unbadged endpoint capability can mint any badge | design: Derivation tracking ("Badges, revoke and `CNode_CancelBadgedSends`") | as in seL4; servers mint each badge once and give out only badged copies | re-test: brief 1 checks no server holds an unbadged capability it could mint from; brief 2 tests the revoke-then-cancel recipe |
+| R15 | A partial revoke, whose work destroys a CNode on the lookup path that named its slot, ends where preemption falls, leaving descendants alive; a deleted boot untyped's region stays dead | design: Derivation tracking ("Slot operations"); STATUS | as in seL4; what it leaves is safe and can be finished | re-test: brief 2 checks that no thread can make another's revoke partial without power over its path. Holding a CNode on the path is not that power: a plain copy has no children, so deleting or revoking it cannot cut the revoke short, and deleting the CNode's original hands its children to its untyped. A revoke of an ancestor of every capability to such a CNode (its original or its untyped) can, and so can the revoker's TCB (`TCB_SetSpace`); root gives neither to a server or client (`only_an_ancestor_of_the_revokers_path_cuts_its_revoke_short`) |
+| R16 | Queued senders keep the badge they sent with until `CNode_CancelBadgedSends`; a holder of an unbadged endpoint capability can mint any badge | design: Derivation tracking ("Badges, revoke and `CNode_CancelBadgedSends`") | as in seL4; servers mint each badge once and give out only badged copies | re-test: brief 1 checks that no server can send with a badge it mints. Servers do hold unbadged capabilities they can mint from, their receive endpoints; what holds is that none of them has Write (`redteam-caps-servers`; `vmbus` and `netvsc` by review). Brief 2 tests the revoke-then-cancel recipe and its wrong orders (`the_badge_recipe_and_its_wrong_orders`) |
 | R17 | A `console` client can print a plain line that reads like a status line (not in reverse video) | `docs/redteam/m7-console-escapes.md`; STATUS | console's status lines alone are in reverse video | none |
 | R18 | `term`: a DSR or DA reply can still land inside a key whose first part the client has read, or inside a UTF-8 character split across two `ReadRaw`s | `docs/redteam/m8-reply-cut-short.md`; design: Framebuffer, terminal and TUI; STATUS | `term` has no timer to hold a reply back; `tui` asks neither | none |
 | R19 | With `netvsc.mnf=1`, `netvsc` can ring other channels' doorbells through the monitor page | design: Networking ("DMA and trust") | an availability matter on the host side | record (brief 8) |
 | R20 | A hostile host's first netvsc-type offer wins the channel | STATUS | `vmbus` cannot tell offers apart | record (brief 8) |
 | R21 | `vmbus` retries a failed `PostMessage` 20 times, up to about 20 s, busy at priority 145 during setup | STATUS | setup only; a user timer is a later question | record (brief 9) |
 | R22 | Spectre v2: no IBRS or return-stack flushing | design: Kernel entry and exit ("Compared with seL4") | a non-goal | none |
+| R23 | An MSI on the spurious vector `0xFF` sets its ISR bit, which the kernel never EOIs (`l4core::apic::needs_eoi`), so PPR holds back every vector for good: no tick, no device interrupt (K15). A real spurious interrupt sets no ISR bit and must get no EOI (SDM, from memory) | [`m10-msi-spurious-vector.md`](redteam/m10-msi-spurious-vector.md); design: Interrupts ("Vector map", Invariants) | by construction under R3: only a driver that can make its device write the local APIC's message window reaches it (`virtio-net` on QEMU), and it could stop the machine with an NMI or INIT anyway. Follow-up, not done: EOI `0xFF` exactly when its ISR bit is set, as `0x20`-`0x2F` are | found by brief 7; `redteam-vectors` asserts the accepted behaviour, then writes the EOI itself to go on |
+| R24 | QEMU 8.2's local APIC delivers MSI vectors 0 to 15, which the SDM says it refuses (from memory). On 8 and 10 to 14, whose stubs push no error code because the CPU pushes one, the kernel reads an interrupt's frame one word short, runs `swapgs` from ring 0 and takes the ring-3 path: a panic, or a fault with shifted registers blamed on the running thread, which can only fault again (K4). Vectors 2, 5, 16 to 19, 21 and 29 read right | [`m10-msi-exception-vectors.md`](redteam/m10-msi-exception-vectors.md); design: Interrupts ("Vector map"), Kernel entry and exit (Invariants) | by construction under R3, as R23; no authority moves. Whether Hyper-V's virtual APIC refuses these vectors is unchecked: no device there sends an MSI but the host | found by brief 7; `redteam-vector-frame` asserts the case that does not panic; single runs of `test=redteam-vector-<v>[-user[-cf]]` show the rest |
+| R25 | A rescind of `netvsc`'s channel, which a hostile host can send at any time and Hyper-V sends on a hot-remove (from memory), makes `vmbus` revoke `netvsc`'s capability without telling it; `netvsc`'s next `SignalEvent` fails and `run` panics, which ends the run through `watch` (I6, low) | [`m10-netvsc-rescind-panic.md`](redteam/m10-netvsc-rescind-panic.md); design: Networking ("`vmbus`", "`netvsc`") | only the host reaches it, and the host can always deny service; the revoke works as designed and no authority moves (I7). Follow-up, not done: `netvsc` alone treats a failed `SignalEvent` as the channel gone, says so, and drops what `net` sends, counted | found by brief 8; `a_rescind_mid_traffic_ends_netvsc_at_its_next_signal` asserts the accepted behaviour |
+| R26 | Copiers at a revoker's priority race its revoke: each slice it deletes more than they add, so it finishes against one or three (QEMU TCG: 20 ms alone, 30 to 43 ms against one, 86 to 144 ms against three), but about seven, each with an IPC buffer and free slots, would add as much as it deletes and could hold it off for as long as they run (extrapolated, not run) | [`m10-brief-2.md`](redteam/m10-brief-2.md), attack 5 | only root can make threads at the revoker's priority that hold a descendant: no server holds a TCB or an untyped (I1), and servers run above their clients (T5); the revoker still gets its share (T2); seL4's revoke has the same property (brief 2, from memory) | measured by brief 2: `redteam-races`' same-priority race, with one and three copiers |
 
 ## Compared with seL4
 
@@ -394,11 +417,14 @@ Of the accepted risks, seL4 shares R2, R6, R7, R8, R15 and R16 (each
 "as in seL4" above), R3 and the DMA form of R5 in its verified
 configurations, and R13, since its manual names no port IOPortControl
 keeps back; and,
-from memory, R9 (x86 seL4 leaves `rdtsc` to user code) and R11 (a debug
-build gives every thread its debug calls). It offers mitigations for R1
-and R22 that microL4 does not. R4, R5's GPADL form and R17 to R21 are
-about microL4's servers and Hyper-V, R10 its IST stacks, R12 its direct
-map and R14 its disassembly check: seL4 has none of these to compare.
+from memory, R9 (x86 seL4 leaves `rdtsc` to user code), R11 (a debug
+build gives every thread its debug calls) and R26 (its revoke races
+copiers the same way). R23 and R24 are R3's, which seL4's verified
+configurations avoid by assuming DMA off or trusted. It offers
+mitigations for R1 and R22 that microL4 does not. R4, R5's GPADL form,
+R17 to R21 and R25 are about microL4's servers and Hyper-V, R10 its IST
+stacks, R12 its direct map and R14 its disassembly check: seL4 has none
+of these to compare.
 
 ## Severity and outcomes
 
@@ -542,7 +568,10 @@ re-exports PLAN.md.
 The done-when's million fuzzer invocations do not fit one boot
 ([brief 6](redteam/briefs/6-syscall-fuzzer.md) estimates 10,000 to
 20,000 a second under TCG, so 50 to 100 s, against the 60-second limit,
-and the lower end or less once its faults are counted),
+and the lower end or less once its faults are counted; the campaign
+measured 3,273 to 4,032 a second in the dev profile every scenario
+boots, and 22,893 in cargo's release profile,
+[`m10-brief-6.md`](redteam/m10-brief-6.md)),
 and ten scenario files of 100,000 each would add 30 to 60 s to every
 `cargo xtask test`, whose 63 scenarios take about 50 s today (two at a
 time, about 1.5 s each on CI, run 46247838269). So:
@@ -579,3 +608,104 @@ That command is the only xtask change M10 needs (brief 6 builds it).
   accepted, `cargo xtask fuzz` has run its million on the final tree with
   no `KERNEL PANIC` or `TEST FAIL`, STATUS.md's accepted risks match [Accepted
   risks](#accepted-risks), and a fresh reviewer has signed off.
+
+## Results of M10
+
+All nine briefs ran, each against the commit its report names, and each
+report is in `docs/redteam/m10-brief-<n>.md`. They found four things:
+one medium finding, fixed (brief 9), and three accepted, two by
+construction under R3 (brief 7) and one low (brief 8). Briefs 1 to 6
+found nothing; brief 2's same-priority race and brief 9's R6 shares are
+measurements, recorded as R26 and in R6. Every other guarantee the
+briefs attacked held, and the rows above name the tests that show it.
+This section was written at `19ef177`.
+
+### The briefs
+
+| Brief | Report | Ran against | Its tests | Findings | From review to a test |
+| --- | --- | --- | --- | --- | --- |
+| 1, capabilities | [`m10-brief-1.md`](redteam/m10-brief-1.md) | `f9cd8ab` | `core/src/cnode/redteam.rs`; `test=redteam-caps`, `test=redteam-caps-servers` | none | I1 for the six servers QEMU starts, each probed in ring 3 before it runs (`vmbus` and `netvsc` stay review); A1's list of creators, reviewed |
+| 2, revoke and delete | [`m10-brief-2.md`](redteam/m10-brief-2.md) | `a605c59` | `core/src/syscall/redteam/races.rs`; `test=redteam-races` | none; attack 5's race measured (R26) | none; K13 and M14 gained a check from the dead side (`dead_names_nothing`) |
+| 3, untyped and retype | [`m10-brief-3.md`](redteam/m10-brief-3.md) | `f9cd8ab` | `core/src/invoke/redteam/retype.rs`; `test=redteam-retype` | none | none; K11 holds by construction (no allocator symbol in either kernel) |
+| 4, address spaces | [`m10-brief-4.md`](redteam/m10-brief-4.md) | `c043e6c` | `core/src/vspace/redteam.rs` and the testkit's `finalise` hook; `test=redteam-paging`, `test=redteam-paging-servers` | none | I2 checked live, by physical address, over every mapping root makes for the servers (R stays for which VSpace is term's and the record's completeness) |
+| 5, entry and exit | [`m10-brief-5.md`](redteam/m10-brief-5.md) | `3fbe07d` | `test=redteam-entry`; the release kernel's disassembly check (`sti` only in the idle loop, no `popf` or `stac`) | none on QEMU | K3's "no `sti` outside the idle loop", now the disassembly check |
+| 6, the fuzzers | [`m10-brief-6.md`](redteam/m10-brief-6.md) | `f9cd8ab` | `core/src/syscall/redteam.rs`; `test=redteam-fuzz`, `cargo xtask fuzz` (a million on each side, a release-kernel seed and a release-profile seed) | none | K1's first systematic test (its R part stays); A22 stays review |
+| 7, interrupts, ports and DMA | [`m10-brief-7.md`](redteam/m10-brief-7.md) | `e540702` | `core/src/{ioport,irq}/redteam.rs`, `user/virtio-net/src/tests/redteam.rs`, `user/libsys/src/frames/tests/redteam.rs`, `user/net/src/tests/redteam_wire.rs`, `user/root/src/check/redteam.rs`, `xtask/src/disasm/redteam.rs`; `test=redteam-devices`, `test=redteam-vectors`, `redteam-vector-frame` | K15, MSI on `0xFF`, accepted by construction (R23, [`m10-msi-spurious-vector.md`](redteam/m10-msi-spurious-vector.md)); K4, MSI on vectors 0 to 15 on QEMU, accepted by construction (R24, [`m10-msi-exception-vectors.md`](redteam/m10-msi-exception-vectors.md)) | root's parsing of what servers send it, a gap, now host-tested |
+| 8, Hyper-V | [`m10-brief-8.md`](redteam/m10-brief-8.md) | `9b93f1f` | `core/src/hyperv/redteam.rs`, `user/vmbus/src/tests/redteam.rs`, `user/netvsc/src/tests/redteam.rs`; `test=redteam-hyperv` | I6, a rescind ends `netvsc`, low, accepted (R25, [`m10-netvsc-rescind-panic.md`](redteam/m10-netvsc-rescind-panic.md)) | M21's input block (the overlays stay review); A19's `vmcall` and `vmmcall`, on QEMU, with the Hyper-V run pending |
+| 9, the scheduler | [`m10-brief-9.md`](redteam/m10-brief-9.md) | `13aac47` | `core/src/sched/redteam.rs`, `core/src/invoke/redteam/livelock.rs`; `test=redteam-sched`, `redteam-sched-release` | T4 (K14's run-time check), every exit walked every runnable thread, medium, fixed in `01537bc` (`11afb92` on brief 9's branch; [`m10-exit-check-walk.md`](redteam/m10-exit-check-walk.md)) | T4: the exit's cost, the cancel loops, a reset, a revoke and IPC measured (R stays for "no other loop") |
+
+Brief 9's fix touched `core/src/sched.rs` and
+`kernel/src/arch/x86_64/thread.rs`, which no other report names in its
+scope, so the briefs before it count against the final tree once their
+proofs of concept pass there ([Done, for a brief and for
+M10](#done-for-a-brief-and-for-m10)). `cargo xtask fuzz`'s million ran
+on brief 6's commit; M10's done-when wants it again on the final tree.
+
+### The lead's decisions
+
+- **Brief 7's two MSI findings are accepted by construction** under R3,
+  which already says a driver that programs MSI can send any vector with
+  any delivery mode: R23 and R24. EOIing `0xFF` exactly when its ISR bit
+  is set, as `0x20`-`0x2F` are, is a follow-up, not done.
+- **Brief 8's rescind is accepted** (R25, low): only the host reaches
+  it, and the host can always deny service. The fix the write-up
+  proposes, in `netvsc` alone, is a follow-up, not done. [Out of
+  scope](#out-of-scope) now lets a driver stop on a host that refuses it.
+- **Brief 2's race is recorded, not a finding** (R26): no guarantee
+  claims more, and only root can make the copiers.
+- **Brief 9's R6 shares** keep R6 accepted, with the numbers in its row;
+  T2 says where its bound fails.
+- **Brief 9's finding is fixed** by `01537bc`: the whole `check_exit`
+  walk runs only with the `debug` feature, and every kernel built with
+  debug assertions runs `sched::check_exit_current` at every exit, in
+  constant time. `redteam-sched-release` is its regression test.
+- **No dying-marker loop yet** (R2): on TCG 8,192 waiters cost 25 to
+  48 ms; the owner's `redteam-sched-release` run, with every TCB the
+  largest untyped holds, decides, and a release of all of them taking
+  more than a slice there calls for the loop.
+- The fresh M10 reviewer checks each acceptance and the fix ([Fixed and
+  accepted](#fixed-and-accepted)).
+
+### Accepted risks re-tested
+
+| Risk | Brief | Result |
+| --- | --- | --- |
+| R1 | 5 | QEMU TCG prints `cpu: meltdown: unknown`; `redteam-entry`'s Hyper-V log records the owner's line |
+| R2 | 9 | on the release kernel under TCG, 8,192 waiters: a `CancelBadgedSends` that releases none 5 to 8 ms, releasing all 36 to 48 ms, deleting the endpoint's last capability 25 to 30 ms, the notification's 26 to 27 ms, an interrupt waiting the whole loop each time; stands |
+| R3 | 7 | root gives DMA, MSI and BAR regions only to `virtio-net` on QEMU (`servers::start_qemu`, `root::pci`) and unmaps configuration space before it starts; stands, with R23 and R24 found |
+| R4 | 8 | only `vmbus` holds `post` (`no_capability_with_post_ever_leaves_vmbus`); stands |
+| R5 | 8 | by review: `vmbus` tears GPADLs down only on a refused setup, in order, and nothing releases a shared page during the run; stands |
+| R6 | 9 | stronger than the old wording: reworded above |
+| R7 | 9 | by review: every server's priority is above each client's and its MCP equals it (`uart` 200, `console` 150, `vmbus` 145, `netvsc` and `virtio-net` 140, `net` 130, `term` 125, `tui` and clients 100); stands |
+| R8 | 5 | of the 12 selectors ring 3 may load, only the values cross a switch, never the bases (`redteam-entry`); stands |
+| R13 | 7 | by review of `servers.rs`, `network.rs` and `pci.rs`: root issues COM1 to `uart` and the exit port to `watch`, its own thread, and no port to any other server; stands |
+| R15 | 2 | the re-test's wording was too loose: corrected above |
+| R16 | 1, 2 | not exploitable as root builds the system: no server holds Write on an unbadged capability; the recipe and its wrong orders hold |
+| R19, R20 | 8 | recorded unchanged |
+| R21 | 9 | not measured |
+| R10, R22 | 5 | unchanged |
+
+### Open until the owner's Hyper-V runs
+
+CI's `microl4-vhdx-m10-check` holds one VHDX per test, with the lines to
+record in [`tools/hyperv/README.md`](../tools/hyperv/README.md#at-m10).
+The runs are not part of M10's done-when ([Lead
+decisions](#lead-decisions-at-the-start-of-m10)); until they are made,
+STATUS.md keeps each open, and a finding they show is handled then.
+
+| Image | Brief | Settles |
+| --- | --- | --- |
+| `redteam-exceptions` | 5 | the `retfq` and `iretq` probes QEMU stops at a SMAP `#PF` (12, of which probe 53 allows either outcome), `int1` from ring 3, non-canonical accesses |
+| `redteam-movss` | 5 | that the M5 fix still holds |
+| `redteam-entry` | 5 | deferred single steps before a `#PF`, `int 0x30` and `sysenter`; the last page on a CPU; the ring-0 `#DB` at `syscall_entry`; the CPU vendor; R1's line |
+| `redteam-tlb` | 4 | every flush on a real TLB, and `invlpg` of a 2 MiB page (M10, H5) |
+| `redteam-paging` | 4 | stale paging-structure caches and global user leaves, which TCG cannot fail (M2, M10) |
+| `redteam-paging-servers` | 4 | I2 with Hyper-V's servers and the SynIC frames |
+| `redteam-hyperv` | 8 | A19; M18 with the real SynIC frames; A3 on the real capability; M21's argument edges reaching the hypervisor |
+| `redteam-sched` | 9 | R6 and T2 on a real tick; the paging deletions' and long IPC's stretches |
+| `redteam-sched-release` | 9 | R2's worst case and the dying-marker question; the 4 KiB reset chunk; no livelock |
+
+No image settles whether Hyper-V's virtual APIC refuses MSI vectors 0
+to 15 or sets the ISR bit of an MSI on `0xFF` (R23, R24), since no device
+there sends an MSI but the host, nor a SINT flood (K16), which needs a
+host that floods.

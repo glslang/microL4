@@ -18,8 +18,8 @@ with an NMI anyway.
 inject vectors 0-15, which the LAPIC rejects as illegal (SDM, from
 memory)") and "MSI (M9) and the trust model".
 
-**Status:** accepted (R3), for the lead to confirm. Found by brief 7 at
-`e540702`.
+**Status:** accepted by the lead, by construction under R3, as
+[R24](../threat-model.md#accepted-risks). Found by brief 7 at `e540702`.
 
 ## What breaks
 
