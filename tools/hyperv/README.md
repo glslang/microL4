@@ -381,6 +381,53 @@ before it; the first of these that is missing says where it stopped:
    `packets skipped` and `dropped for no buffer`, and `net: stats:` the
    stack's drops by reason.
 
+## At M10
+
+M10's red-team briefs 4, 5, 8 and 9 put the tests a real CPU must settle
+into one artifact, `microl4-vhdx-m10-check`, one VHDX per test on the
+selftest kernel, each in a folder named after it (the threat model's "Lead
+decisions at the start of M10"). These runs are not part of M10's
+done-when; what they settle stays open in `STATUS.md` until they are made.
+Download the artifact and boot each in turn:
+
+```powershell
+gh run download --repo glslang/microL4 --name microl4-vhdx-m10-check --dir m10-check <run-id>
+
+$expect = [ordered]@{
+    # Brief 5 (docs/redteam/m10-brief-5.md).
+    'redteam-exceptions' = 'boot: entering the root task',
+        'redteam: exceptions: 80 probes', 'probe 10 (int1 (ICEBP, F1)): label 3,',
+        'probe 18 (non-canonical read): label', 'probe 19 (non-canonical push): label',
+        'probe 37 (far return to kernel code 0x08): label',
+        'redteam: exceptions: all 80 probes ended in their own fault', 'TEST PASS'
+    'redteam-movss' = 'boot: entering the root task', 'redteam: movss: 5 probes',
+        'redteam: movss: all 5 probes ended in their own fault', 'TEST PASS'
+    'redteam-entry' = 'boot: entering the root task', 'redteam: entry: CPU vendor',
+        'redteam: entry: last page: 21 cases, none faulted in ring 0',
+        'redteam: entry: int n: every vector 0 to 255', 'redteam: entry: 24 probes',
+        'redteam: entry: lar, lsl, verr and verw on 0x0 to 0x4f: 8 visible',
+        'redteam: entry: flags: phase 2:', 'redteam: entry: every entry and exit attack held',
+        'TEST PASS'
+}
+$failed = @()
+foreach ($test in $expect.Keys) {
+    .\Test-L4Vhdx.ps1 -VhdxPath ".\m10-check\$test\disk.vhdx" -TimeoutSeconds 120 `
+        -LogPath "m10-$test.log" -Expect (@('cpu: hypervisor Hyper-V') + $expect[$test])
+    if ($LASTEXITCODE -ne 0) { $failed += $test }
+}
+"failed: $failed"
+```
+
+Paste the logs, `m10-<test>.log`, into the PR. Every log must reach
+`TEST PASS` with no `KERNEL PANIC`, `fatal trap` or `WRONG`; a panic is a
+finding, handled then. Besides that, each settles:
+
+| Test | Brief | What to record from the log | What it settles |
+| --- | --- | --- | --- |
+| `redteam-exceptions` | 5 | probes 37 to 43, 48 to 50 and 52 (the 11 `retfq` and `iretq` probes QEMU 8.2 stops at a SMAP `#PF`, `label 5, 0x0/0x1`): `label 3, 0xd/<selector>`, the CPU's `#GP` on the selector, and probe 53's `iretq` to kernel text a fetch VMFault (`label 5, 0x1/0x15`); probe 10: `label 3, 0x1/0x0`, `int1` as `#DB` (QEMU gives `#UD`, `0x6`); probes 18, 19, 52 and 54 (non-canonical data, stack and RIP): `0xd` or `0xc` where QEMU gives a `#PF`; probe 68 (`#XM`) and 69, 71, 72 (MXCSR reserved bits): `0x13` and `0xd` where QEMU raises nothing | the 11 SMAP probes and `int1` left open by `STATUS.md`; whether a real CPU agrees with every `Expect` that allows two outcomes |
+| `redteam-movss` | 5 | the five probe lines; the same as at the M5 check (`docs/redteam/m5-movss-db.md`) | that the M5 fix still holds on the M10 tree |
+| `redteam-entry` | 5 | the `CPU vendor` line (AMD's `sysretq` keeps SS's hidden attributes; a 64-bit thread does not notice); `cpu: meltdown:` (R1); the last page's `mov ss; syscall` and `mov ss; int3` lines (`0x1` at `0x7fffffffeffe` on QEMU; on a CPU `0x1` at `0x7ffffffff000` or a VMFault there for the first, `0x3` at `0x7ffffffff000` for the second, after the ring-0 `#DB` the kernel returns from); probes 0 to 3 and 23 (`pop ss`, and `mov ss` with TF before a `#PF`, `int 0x30`, an `iretq` into `syscall` with RSP 2^47, and `sysenter`): any vector, but a `fatal trap` at a stub other than `trap_vector_03` means the CPU delivered the deferred `#DB` there; probe 3 gets past its `iretq` only on a CPU, and must end `0x1` or `0x3` with `rsp 0x0`; the `XCR0 reads` line and probes 11, 12 and 14 (AVX, `vzeroupper`, `xgetbv 1`); `flags: phase 2`'s single steps, each a ring-3 `#DB` on IST4 and every 128th a stepped `syscall` whose `#DB` the kernel takes and returns from at `syscall_entry` | the deferred single steps of brief 5 attack 3 before a fault, a device vector's `#GP` and `sysenter`, which QEMU never defers; K2 at the last page on a CPU; K5's ring-0 `#DB` at `syscall_entry` thousands of times; the CPU vendor for R8 |
+
 ## Optional: the M4 check
 
 The M4 self-test still runs on Hyper-V, though CI no longer uploads its
