@@ -874,9 +874,50 @@ pub fn update(m: &mut Model, inv: &Inv, res: &Result) {
             };
             m.set(inv.mrs[0], k);
         }
-        0x18 if on_c && inv.mrs[1] == 8 => m.set(inv.mrs[0], Kind::Reply),
+        0x17 if on_c
+            && [inv.mrs[1], inv.mrs[4], inv.mrs[7]] == [8; 3]
+            && inv.caps[..2] == [exact(slot::C); 2] =>
+        {
+            // The pivot's capability to the destination, the source's to
+            // the pivot; the source is empty unless it is the destination
+            // (a swap). Data changes badges and guards, not kinds.
+            let (dest, pivot, src) = (inv.mrs[0], inv.mrs[3], inv.mrs[6]);
+            let (kp, ks) = (m.get(pivot), m.get(src));
+            if dest & 0xFF != src & 0xFF {
+                m.set(src, Kind::Empty);
+            }
+            m.set(pivot, ks);
+            m.set(dest, kp);
+        }
         0x12 => {}
-        0x10..=0x18 => forget(m, inv),
+        0x10..=0x18 => {
+            forget(m, inv);
+            forget_named(m, inv, on_c);
+        }
+        _ => {}
+    }
+}
+
+/// After a CNode call the model could not follow, marks unknown every slot
+/// of C it names through C as a root, below `slot::FREE` too: the
+/// destination (the invoked CNode, when it is C), and a Move's or
+/// Mutate's source, or a Rotate's pivot and source (MR6), when their roots
+/// are C; a Copy's or Mint's source keeps its capability.
+fn forget_named(m: &mut Model, inv: &Inv, on_c: bool) {
+    let c = exact(slot::C);
+    if on_c {
+        m.set(inv.mrs[0], Kind::Unknown);
+    }
+    match inv.label() {
+        0x15 | 0x16 if inv.caps[0] == c => m.set(inv.mrs[2], Kind::Unknown),
+        0x17 => {
+            if inv.caps[0] == c {
+                m.set(inv.mrs[3], Kind::Unknown);
+            }
+            if inv.caps[1] == c {
+                m.set(inv.mrs[6], Kind::Unknown);
+            }
+        }
         _ => {}
     }
 }
@@ -1087,6 +1128,51 @@ mod tests {
         );
         before.slots[70] = Kind::Unknown;
         assert_eq!(m, before);
+    }
+
+    /// Codex's case on cf218c5: a Rotate on C moves the pivot's capability
+    /// to the destination and the source's to the pivot, and empties the
+    /// source, below `slot::FREE` too; one the model cannot follow leaves
+    /// every slot of C it names unknown, the source in MR6 included.
+    #[test]
+    fn the_model_follows_rotates() {
+        let mut m = Model::start(false);
+        let ok = Result {
+            number: 1,
+            rdi: 0,
+            rsi: 0,
+        };
+        let mut inv = Inv::NONE;
+        inv.number = 1;
+        inv.rdi = exact(slot::C);
+        inv.caps[0] = exact(slot::C);
+        inv.caps[1] = exact(slot::C);
+        inv.rsi = info(0x17, 2, 8);
+        // Source 12 (a CNode) through pivot 27 (a frame) into empty 37.
+        assert_eq!(
+            (m.get(slot::CNODE_A), m.get(slot::FRAME), m.get(slot::FREE)),
+            (Kind::CNode, Kind::Frame, Kind::Empty)
+        );
+        inv.mrs = [slot::FREE, 8, 0, slot::FRAME, 8, 0, slot::CNODE_A, 8];
+        update(&mut m, &inv, &ok);
+        assert_eq!(
+            (m.get(slot::CNODE_A), m.get(slot::FRAME), m.get(slot::FREE)),
+            (Kind::Empty, Kind::CNode, Kind::Frame)
+        );
+        // The destination the source: a swap of 37 and 27.
+        inv.mrs = [slot::FREE, 8, 0, slot::FRAME, 8, 0, slot::FREE, 8];
+        update(&mut m, &inv, &ok);
+        assert_eq!(
+            (m.get(slot::FRAME), m.get(slot::FREE)),
+            (Kind::Frame, Kind::CNode)
+        );
+        // A source depth the model does not follow: all three unknown.
+        inv.mrs = [40, 8, 0, slot::EP, 8, 0, slot::NTFN, 16];
+        update(&mut m, &inv, &ok);
+        assert_eq!(
+            (m.get(40), m.get(slot::EP), m.get(slot::NTFN)),
+            (Kind::Unknown, Kind::Unknown, Kind::Unknown)
+        );
     }
 
     #[test]
