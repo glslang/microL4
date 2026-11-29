@@ -36,7 +36,13 @@
 //!   the kernel's data; and anything in `.hvcall` but its `int3` filler,
 //!   4096 of them, so that the page is what the hypervisor overlays and
 //!   nothing else (`docs/design.md`, "Hypercalls (M9)", "The Hypervisor
-//!   capability (M9)").
+//!   capability (M9)");
+//! - from M10 (brief 5), an `sti` outside the idle loop, `idle_loop` to
+//!   `idle_loop_end` in `.text.idle`, the one place the kernel runs with
+//!   interrupts on; and any `popf`, which could load IF, AC, DF, TF or NT
+//!   into ring 0, or `stac`, which lifts SMAP (`docs/design.md`, "Kernel
+//!   execution model", "Privilege levels"; the kernel source check also
+//!   refuses `stac` in every build).
 //!
 //! The first three rules hold whatever the port: UART code needs `in` and
 //! `out`, which only io.rs has, so it must reach io.rs through one of the
@@ -130,6 +136,12 @@ pub const HYPERCALL_CALLER: &str = "kernel::arch::x86_64::hyperv::hypercall";
 /// The one other function that may name `.hvcall`'s address, demangled:
 /// `hyperv::hvcall_page`, which takes it for the hypercall MSR.
 pub const HVCALL_ADDRESS: &str = "kernel::arch::x86_64::hyperv::hvcall_page";
+/// The bounds of the idle loop, `trap.rs`'s labels in `.text.idle`: the
+/// only code that may hold an `sti`.
+const IDLE_SYMBOLS: [&str; 2] = ["idle_loop", "idle_loop_end"];
+/// Instructions the kernel never executes: `popf` in every width, which
+/// could load IF, AC, DF, TF or NT in ring 0, and `stac`.
+const NEVER: &[&str] = &["popf", "popfw", "popfd", "popfq", "stac"];
 
 /// What a scan of a listing found.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -148,6 +160,8 @@ pub struct Scan {
     pub hvcall_int3: usize,
     /// Direct calls into `.hvcall` from [`HYPERCALL_CALLER`].
     pub hvcall_calls: usize,
+    /// `sti`s inside the idle loop ([`IDLE_SYMBOLS`]).
+    pub idle_sti: usize,
     /// Each broken rule, one line each.
     pub findings: Vec<String>,
 }
@@ -195,13 +209,15 @@ pub fn check(kernel: &Path) -> Result<String> {
         || scan.executor_calls == 0
         || scan.hvcall_int3 as u64 != HVCALL_SIZE
         || scan.hvcall_calls == 0
+        || scan.idle_sti == 0
         || data.bytes == 0
     {
         return Err(format!(
             "the listing of {what} is not one this check can read: {} instructions, \
              {} functions in {IO_MODULE} with {} in and {} out, {} calls to them, \
              {} calls to the IOPort executor from invoke_port, {} int3 in .hvcall \
-             (not {HVCALL_SIZE}), {} calls to it from {HYPERCALL_CALLER}, {} bytes of data",
+             (not {HVCALL_SIZE}), {} calls to it from {HYPERCALL_CALLER}, {} sti in the \
+             idle loop, {} bytes of data",
             scan.instructions,
             scan.io_functions,
             scan.io_ins,
@@ -210,6 +226,7 @@ pub fn check(kernel: &Path) -> Result<String> {
             scan.executor_calls,
             scan.hvcall_int3,
             scan.hvcall_calls,
+            scan.idle_sti,
             data.bytes
         )
         .into());
@@ -220,7 +237,8 @@ pub fn check(kernel: &Path) -> Result<String> {
          pic::init and arch::exit; the executor called {} times, only from \
          invoke_port::<Objects>; .hvcall {} int3, called {} times, only from \
          hyperv::hypercall; their addresses in no other instruction and in none of \
-         {} bytes of data; no COM1 port in dx or passed to io.rs, no serial symbol",
+         {} bytes of data; no COM1 port in dx or passed to io.rs, no serial symbol; \
+         {} sti, all in the idle loop, and no popf or stac",
         scan.instructions,
         scan.io_functions,
         scan.io_ins,
@@ -229,7 +247,8 @@ pub fn check(kernel: &Path) -> Result<String> {
         scan.executor_calls,
         scan.hvcall_int3,
         scan.hvcall_calls,
-        data.bytes
+        data.bytes,
+        scan.idle_sti
     ))
 }
 
@@ -278,6 +297,7 @@ pub fn scan(symbols: &str, listing: &str) -> Scan {
     let in_hvcall = |addr: u64| hvcall.as_ref().is_some_and(|r| r.contains(&addr));
     let hypercall = named(symbols, &[HYPERCALL_CALLER]);
     let hvcall_address = named(symbols, &[HVCALL_ADDRESS]);
+    let idle = label_range(symbols, IDLE_SYMBOLS);
 
     let mut function = "";
     // The immediate the port argument last got on the straight-line code
@@ -344,6 +364,18 @@ pub fn scan(symbols: &str, listing: &str) -> Scan {
                     at()
                 ));
             }
+        }
+        if mnemonic == "sti" {
+            if idle.as_ref().is_some_and(|r| r.contains(&addr)) {
+                s.idle_sti += 1;
+            } else {
+                s.findings
+                    .push(format!("sti outside the idle loop: {}", at()));
+            }
+        }
+        if NEVER.contains(&mnemonic) {
+            s.findings
+                .push(format!("{mnemonic} in the kernel: {}", at()));
         }
         if in_hvcall(addr) {
             if mnemonic == "int3" {
@@ -418,6 +450,12 @@ pub fn scan(symbols: &str, listing: &str) -> Scan {
 /// and `__hvcall_end` in `symbols`; `None` without both or with an empty
 /// or reversed range.
 fn hvcall_page(symbols: &str) -> Option<Range<u64>> {
+    label_range(symbols, HVCALL_SYMBOLS)
+}
+
+/// The range from the first label of `names` in `symbols` to the second;
+/// `None` without both or with an empty or reversed range.
+fn label_range(symbols: &str, names: [&str; 2]) -> Option<Range<u64>> {
     let at = |name: &str| {
         symbols
             .lines()
@@ -425,7 +463,7 @@ fn hvcall_page(symbols: &str) -> Option<Range<u64>> {
             .find(|s| s.name == name)
             .map(|s| s.addr)
     };
-    let (start, end) = (at(HVCALL_SYMBOLS[0])?, at(HVCALL_SYMBOLS[1])?);
+    let (start, end) = (at(names[0])?, at(names[1])?);
     (start < end).then_some(start..end)
 }
 
@@ -747,9 +785,48 @@ ffffffff80009095:      \tret
                 executor_calls: 0,
                 hvcall_int3: 0,
                 hvcall_calls: 0,
+                idle_sti: 0,
                 findings: vec![],
             }
         );
+    }
+
+    /// M10 brief 5: `sti` only between `idle_loop` and `idle_loop_end`,
+    /// and never `popf` or `stac`.
+    #[test]
+    fn sti_only_in_the_idle_loop_and_never_popf_or_stac() {
+        let symbols = format!(
+            "{SYMBOLS}ffffffff80007000 g       .text.idle\t0000000000000000 idle_loop\n\
+             ffffffff80007010 g       .text.idle\t0000000000000000 idle_loop_end\n"
+        );
+        let idle = "\nffffffff80007000 <idle_loop>:\n\
+                    ffffffff80007000:      \tsti\n\
+                    ffffffff80007001:      \thlt\n\
+                    ffffffff80007002:      \tjmp\t0xffffffff80007000 <idle_loop>\n";
+        // `extra` at the end of `pic::init`, the idle loop after io.rs.
+        let listing = |extra: &str| {
+            let at = LISTING.find("\t\t...").unwrap();
+            format!("{}{extra}{}{idle}", &LISTING[..at], &LISTING[at..])
+        };
+        let clean = scan(&symbols, &listing(""));
+        assert_eq!((clean.idle_sti, clean.findings.len()), (1, 0), "{clean:?}");
+        for (line, finding) in [
+            (
+                "ffffffff80005210:      \tsti\n",
+                "sti outside the idle loop",
+            ),
+            ("ffffffff80005210:      \tpopfq\n", "popfq in the kernel"),
+            ("ffffffff80005210:      \tpopf\n", "popf in the kernel"),
+            ("ffffffff80005210:      \tstac\n", "stac in the kernel"),
+        ] {
+            let s = scan(&symbols, &listing(line));
+            assert_eq!(s.findings.len(), 1, "{line}: {:?}", s.findings);
+            assert!(s.findings[0].starts_with(finding), "{:?}", s.findings);
+        }
+        // Without the idle loop's labels every sti is outside it.
+        let s = scan(SYMBOLS, &listing(""));
+        assert_eq!(s.idle_sti, 0);
+        assert!(s.findings[0].starts_with("sti outside the idle loop"));
     }
 
     /// `LISTING` with a function `name` at `0xffffffff80006000`, 0x40
