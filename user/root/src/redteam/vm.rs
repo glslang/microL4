@@ -490,10 +490,17 @@ pub fn self_delete(bi: &BootInfo) -> ! {
         )
         .unwrap_or_else(|e| fail!("retyping the buffer frame from U: {e}"));
         let pml4 = own_vspace(ipc, bi, ut, &mut next);
-        // The buffer frame, mapped in the thread's space past the image:
-        // the last page under the page table that covers the image's end
-        // and the two pages after it, whatever the image's size.
-        let buffer_at = ((bi.user_image_end + 0x2FFF) | 0x1F_FFFF) & !0xFFF;
+        // The buffer frame, mapped in the thread's space past what
+        // `own_vspace` maps, which ends at the libsys stack's guard page:
+        // the last page under the page table it made for the page below
+        // the guard, free unless that page ends its 2 MiB.
+        let mapped_end = bi.user_image_end - 17 * 0x1000;
+        let buffer_at = ((mapped_end - 1) | 0x1F_FFFF) & !0xFFF;
+        if buffer_at < mapped_end {
+            fail!(
+                "redteam: selfdelete: the image's mapped pages end at {mapped_end:#x}, a page table's end: no free page under it"
+            );
+        }
         map_frame(ipc, buffer, buffer_at, RW, WB, pml4);
         let ep_copy = next;
         next += 1;
