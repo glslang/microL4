@@ -17,6 +17,11 @@
 //! restart, find nothing, and fault to the root task's endpoint with a
 //! `CapFault`; and U must have no children: a retype from it succeeds.
 //! The kernel's own checks run at every exit (`check_exit`, `check_slot`).
+//! A round the PIT preempts fewer than three times, as a loaded host can
+//! make it, shows all this but the preemption, so another round runs on
+//! fresh objects, up to [`ROUNDS`]; the PIT's ports and handler serve them
+//! all. Each waiter blocks before the next starts, so the queues' order is
+//! the root task's, not the timer's.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -27,7 +32,7 @@ use libsys::device::{
 };
 use libsys::invoke::{
     Slot, cnode_copy, cnode_delete, cnode_mint, cnode_revoke, tcb_bind_notification, tcb_resume,
-    tcb_set_priority, untyped_retype,
+    tcb_set_priority, tcb_suspend, untyped_retype,
 };
 use libsys::notification::wait;
 use libsys::{
@@ -121,6 +126,19 @@ extern "C" fn w0(e2: CPtr, idle: CPtr, _: u64, _: u64) -> ! {
     }
 }
 
+/// Rounds tried for one the PIT preempts at least three times: on a loaded
+/// host QEMU's PIT can land fewer interrupts inside the revoke (the fresh
+/// re-check saw 0 and 1), and such a round shows the rest of the test but
+/// not the preemption, so another round runs, on fresh objects.
+const ROUNDS: u64 = 4;
+
+/// The PIT's capabilities, issued once for every round.
+struct Pit {
+    n: CPtr,
+    port: CPtr,
+    handler: CPtr,
+}
+
 pub fn run(_bi: &BootInfo, objects: &mut ObjectAlloc<'_>) {
     let ipc = Ipc::root();
     let mut retype = |ty, bits, n, what| {
@@ -128,19 +146,73 @@ pub fn run(_bi: &BootInfo, objects: &mut ObjectAlloc<'_>) {
             .retype(ipc, ty, bits, n)
             .unwrap_or_else(|e| fail!("redteam: races: retyping {what}: {e}"))
     };
-    let u = retype(ObjectType::Untyped, 16, 1, "U");
     let fep = retype(ObjectType::Endpoint, 0, 1, "the fault endpoint");
     let idle = retype(ObjectType::Endpoint, 0, 1, "the idle endpoint");
     let pit_n = retype(ObjectType::Notification, 0, 1, "the PIT's notification");
+    let s = objects
+        .slots
+        .alloc(3)
+        .unwrap_or_else(|| fail!("redteam: races: no free slots"));
+    let pit = Pit {
+        n: pit_n,
+        port: s,
+        handler: s + 1,
+    };
+    let pit_badged = s + 2;
+    // The PIT on GSI 2, signalling the root task.
+    ok(
+        ioport_control_issue(ipc, CAP_IO_PORT_CONTROL, PIT_CH0, PIT_CMD, root(pit.port)),
+        "issuing the PIT's ports",
+    );
+    ok(
+        irq_control_get_isa(ipc, CAP_IRQ_CONTROL, 0, root(pit.handler)),
+        "issuing ISA IRQ 0",
+    );
+    ok(
+        cnode_mint(ipc, root(pit_badged), root(pit.n), Rights::WRITE, PIT_BADGE),
+        "minting the PIT's notification",
+    );
+    ok(
+        irq_handler_set_notification(ipc, pit.handler, pit_badged),
+        "binding the PIT",
+    );
+    for r in 1..=ROUNDS {
+        let during = round(ipc, objects, fep, idle, &pit);
+        if during >= 3 {
+            return;
+        }
+        println!(
+            "redteam: races: round {r}: the PIT preempted the revoke only {during} times, too few to show it; another round"
+        );
+    }
+    fail!("redteam: races: in {ROUNDS} rounds the PIT never preempted the revoke three times");
+}
+
+/// One round on fresh objects: every check but the preemption count, which
+/// it returns.
+fn round(ipc: Ipc, objects: &mut ObjectAlloc<'_>, fep: CPtr, idle: CPtr, pit: &Pit) -> u64 {
+    for o in &X_OUT {
+        o.store(0, Ordering::SeqCst);
+    }
+    for a in [&V_DONE, &W0_GOT] {
+        a.store(0, Ordering::SeqCst);
+    }
+    V_RESULT.store(u64::MAX, Ordering::SeqCst);
+    let mut retype = |ty, bits, n, what| {
+        objects
+            .retype(ipc, ty, bits, n)
+            .unwrap_or_else(|e| fail!("redteam: races: retyping {what}: {e}"))
+    };
+    let u = retype(ObjectType::Untyped, 16, 1, "U");
     let xs = retype(ObjectType::Tcb, 0, 5, "V and the X threads");
     let v = xs + 4;
     let s = objects
         .slots
-        .alloc(16)
+        .alloc(9)
         .unwrap_or_else(|| fail!("redteam: races: no free slots"));
     let (e1, e2, n, k, w0_tcb) = (s, s + 1, s + 2, s + 3, s + 4);
-    let (x2_fep, x3_fep, port, handler, pit_badged) = (s + 5, s + 6, s + 7, s + 8, s + 9);
-    let (probe, spare) = (s + 10, s + 11);
+    let (x2_fep, x3_fep) = (s + 5, s + 6);
+    let (probe, spare) = (s + 7, s + 8);
     // U's objects, into root slots.
     for (ty, bits, at) in [
         (ObjectType::Endpoint, 0, e1),
@@ -188,7 +260,13 @@ pub fn run(_bi: &BootInfo, objects: &mut ObjectAlloc<'_>) {
         ok(tcb_set_priority(ipc, t, CAP_INIT_TCB, prio), "a priority");
         ok(tcb_resume(t), "resuming a thread");
     };
+    // Each waiter blocks before the next starts, so the queues hold them
+    // in this order whatever the timer does: X0's Send ahead of X1's Call
+    // on E1, W0 ahead of X2 on E2 (with a one-tick slice a tick could run
+    // X1 first, and the root task's receive would take X1's Call, which
+    // it never answers: the fresh re-check's failure).
     start(w0_tcb, 0, 1, w0, [e2, idle, 0, 0], X_PRIORITY);
+    spawn::let_others_run(ipc);
     ok(tcb_bind_notification(ipc, xs + 3, n), "binding X3 to N");
     let objs = [e1, e1, e2, n];
     let feps = [0, 0, x2_fep, x3_fep];
@@ -201,38 +279,21 @@ pub fn run(_bi: &BootInfo, objects: &mut ObjectAlloc<'_>) {
             [i, objs[i as usize], idle, 0],
             X_PRIORITY,
         );
+        spawn::let_others_run(ipc);
     }
-    spawn::let_others_run(ipc);
     if X_OUT.iter().any(|o| o.load(Ordering::SeqCst) != 0) {
         fail!("redteam: races: a waiter did not block");
     }
-    // The PIT on GSI 2, signalling the root task.
-    ok(
-        ioport_control_issue(ipc, CAP_IO_PORT_CONTROL, PIT_CH0, PIT_CMD, root(port)),
-        "issuing the PIT's ports",
-    );
-    ok(
-        irq_control_get_isa(ipc, CAP_IRQ_CONTROL, 0, root(handler)),
-        "issuing ISA IRQ 0",
-    );
-    ok(
-        cnode_mint(ipc, root(pit_badged), root(pit_n), Rights::WRITE, PIT_BADGE),
-        "minting the PIT's notification",
-    );
-    ok(
-        irq_handler_set_notification(ipc, handler, pit_badged),
-        "binding the PIT",
-    );
     let [lo, hi] = DIVISOR.to_le_bytes();
     for (p, b) in [(PIT_CMD, 0x34), (PIT_CH0, lo), (PIT_CH0, hi)] {
-        ok(ioport_out8(port, p, b), "starting the PIT");
+        ok(ioport_out8(pit.port, p, b), "starting the PIT");
     }
     start(v, 0, 0, revoker, [u, idle, 0, 0], V_PRIORITY);
     // Act at each interrupt until V's revoke is done.
     let mut wakes = 0u64;
     let mut during = 0u64;
     while V_DONE.load(Ordering::SeqCst) == 0 {
-        let _ = wait(pit_n);
+        let _ = wait(pit.n);
         wakes += 1;
         if V_DONE.load(Ordering::SeqCst) == 0 {
             during += 1;
@@ -251,17 +312,14 @@ pub fn run(_bi: &BootInfo, objects: &mut ObjectAlloc<'_>) {
                 }
             }
         }
-        ok(irq_handler_ack(handler), "acking the PIT");
+        ok(irq_handler_ack(pit.handler), "acking the PIT");
     }
-    ok(ioport_out8(port, PIT_CMD, 0x30), "stopping the PIT");
+    ok(ioport_out8(pit.port, PIT_CMD, 0x30), "stopping the PIT");
     if V_RESULT.load(Ordering::SeqCst) != 0 {
         fail!(
             "redteam: races: V's revoke of U ended with {:#x}",
             V_RESULT.load(Ordering::SeqCst)
         );
-    }
-    if during < 3 {
-        fail!("redteam: races: the PIT preempted the revoke only {during} times");
     }
     // The threads left run: X1 finds E1 gone, X2 and X3 fault.
     spawn::let_others_run(ipc);
@@ -319,4 +377,10 @@ pub fn run(_bi: &BootInfo, objects: &mut ObjectAlloc<'_>) {
             "died waiting"
         }
     );
+    // The round's threads never run again, so the next round may reuse
+    // their stacks.
+    for t in xs..=v {
+        ok(tcb_suspend(t), "suspending a thread of the round");
+    }
+    during
 }
