@@ -20,8 +20,9 @@ minted for it ... and `netvsc` stops hearing from the host") and `netvsc`
 panics").
 
 **Status:** accepted by the lead, as
-[R25](../threat-model.md#accepted-risks); the `netvsc`-only fix below
-is a follow-up, not done. Found by brief 8 at `9b93f1f`.
+[R25](../threat-model.md#accepted-risks), then fixed after the milestone
+with the `netvsc`-only fix proposed below ("The fix"). Found by brief 8 at
+`9b93f1f`.
 
 ## What breaks
 
@@ -57,14 +58,15 @@ netvsc's own CSpace is touched.
 ## The test
 
 `user/netvsc/src/tests/redteam.rs`,
-`a_rescind_mid_traffic_ends_netvsc_at_its_next_signal` (`cargo test -p
-netvsc --lib a_rescind_mid_traffic`): netvsc up on the mock host, one
+`a_rescind_mid_traffic_ends_netvsc_at_its_next_signal` at M10, renamed
+with the fix (below) (`cargo test -p netvsc --lib a_rescind_mid_traffic`):
+netvsc up on the mock host, one
 frame sent, the channel rescinded, then the revoked capability modelled
 as a refused signal (the host rig cannot make the kernel's
 `InvalidCapability`; on the target that path panics one line earlier, in
 `run.rs`); `net`'s next frame ends in `Failure::Signal { connection: 14,
-status: HV_STATUS_INVALID_CONNECTION_ID }`. The test asserts the
-accepted behaviour, and passes.
+status: HV_STATUS_INVALID_CONNECTION_ID }`. The test asserted the
+accepted behaviour, and passed.
 
 **How sure:** certain for the code path (review of `run.rs` and
 `Bus::rescind`, and the test for the adapter's half); that Hyper-V sends
@@ -83,5 +85,30 @@ that a driver may stop, by design, on a host that refuses its setup.
 
 ## The fix
 
-None: accepted by the lead (R25). The threat model's "Out of scope"
-now says a driver may stop on a host that refuses it.
+At M10 none: accepted by the lead (R25), and the threat model's "Out of
+scope" says a driver may stop on a host that refuses it. After the
+milestone, the proposed fix, in `netvsc` alone:
+
+- `Signal::signal_event` returns the invocation's `Result`, so
+  `run.rs`'s `Host` no longer panics on an error; the adapter makes it
+  `Failure::Revoked { connection, error }`.
+- A failed `SignalEvent`, refused (`Failure::Signal`) or revoked
+  (`Failure::channel_gone`), means the channel is gone: the adapter notes
+  `netvsc: SignalEvent on connection <c>: <why>; the channel is gone:
+  stopping, and dropping what net sends` once, never touches the rings or
+  the host again, and drops what `TX_FILLED` holds, counted in
+  `NetvscStats`' new MR15, `gone` ("frames lost with the channel"), the
+  frame whose signal failed included. `Stats` still answers. A refused
+  setup step still stops `netvsc` with a panic, as the design says.
+- The test rig's `Sys::revoke` now records vmbus's revoke, after which its
+  `Cap` answers as the kernel does for an empty slot
+  (`InvalidCapability(0)`).
+
+`a_rescind_mid_traffic_stops_netvsc_quietly` (the test above, renamed)
+asserts it: after the rescind, `net`'s next frame is lost with the
+channel, the note comes once, `net` then sends three times as many frames
+as it has transmit buffers, each dropped and its buffer back, with no
+signal to the host, and `Stats` counts one sent and all the rest lost.
+`a_refused_signal_means_the_channel_is_gone` (was
+`a_failed_signal_is_a_failure`) does the same for a host that refuses the
+first `SignalEvent`. Both fail with the quiet stop disabled.

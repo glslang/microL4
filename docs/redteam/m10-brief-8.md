@@ -12,7 +12,8 @@ scenario of `cargo xtask test` ran on the final commit.
 re-tested, R5, R19 and R20 recorded.
 
 **Result:** no finding against the kernel. One low finding against
-`netvsc`, proposed as accepted:
+`netvsc`, proposed as accepted, and fixed after the milestone (R25; the
+write-up's "The fix"):
 [`m10-netvsc-rescind-panic.md`](m10-netvsc-rescind-panic.md) (I6): a
 rescind of netvsc's channel, which a hostile host can send at any time
 and Hyper-V sends when the adapter is removed, makes vmbus revoke
