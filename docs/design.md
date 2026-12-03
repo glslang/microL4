@@ -1230,7 +1230,11 @@ kernel device window that every address space maps, and the stub touches
 no register but RFLAGS. It asks only once `apic::init` has mapped the
 local APIC (`trap::LAPIC_READY`), so an exception earlier in boot is still
 reported. With `selftest` it counts the messages and keeps the RIP, CS and
-RFLAGS each interrupted, which `test=redteam-vector-<v>` checks.
+RFLAGS each interrupted, which `test=redteam-vector-<v>` checks. The test
+costs one read of the local APIC per exception on those vectors, which
+may exit to the hypervisor where the APIC is not virtualized (from
+memory; not measured); a fault from ring 3 then costs an IPC to its
+handler, which is far more.
 
 The Rust handlers read CR2 first for #PF, then copy the frame into the current
 TCB's `regs` ([Register frame and restart](#register-frame-and-restart)): for
