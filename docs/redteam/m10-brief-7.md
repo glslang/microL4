@@ -15,7 +15,8 @@ servers send it (attack 10, the TCB); R3 and R13 re-tested.
 
 **Result:** two findings, both accepted by construction (R3: only a driver
 that can make its device write the local APIC's message window reaches
-them), with write-ups and the lead to confirm:
+them), with write-ups and the lead to confirm. Both were hardened after
+the milestone (R23, R24; each write-up's "The fix"):
 
 - [`m10-msi-spurious-vector.md`](m10-msi-spurious-vector.md) (K15): an
   MSI on the spurious vector `0xFF` sets its ISR bit, which the kernel

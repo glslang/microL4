@@ -16,8 +16,8 @@ interrupt is EOI'd exactly once: `0x30`-`0xFE` always, `0x20`-`0x2F` only when
 its ISR bit is set, `0xFF` never".
 
 **Status:** accepted by the lead, by construction under R3, as
-[R23](../threat-model.md#accepted-risks); the hardening below is a
-follow-up, not done. Found by brief 7 at `e540702`.
+[R23](../threat-model.md#accepted-risks), then hardened after the
+milestone as proposed below ("The fix"). Found by brief 7 at `e540702`.
 
 ## What breaks
 
@@ -44,8 +44,8 @@ HPET's last comparator, with FSB delivery, plays the driver and sends one
 fixed MSI per vector class, each taken in the idle loop. For `0xFF` the
 resume hook finds the ISR bit still set after the interrupt path, PPR
 `0xf0`, and, after 30 ms with interrupts off, the timer's vector waiting in
-IRR. The test asserts that (the accepted behaviour), writes the EOI itself,
-and goes on; a timer tick then arrives.
+IRR. At M10 the test asserted that (the accepted behaviour), wrote the EOI
+itself, and went on; a timer tick then arrived.
 
 ```
 redteam-vectors: ok   the spurious vector (0xff): no EOI, so its ISR bit stays set, PPR 0xf0 holds back every vector, and a tick waits in IRR after 30 ms: accepted (R3)
@@ -53,7 +53,7 @@ redteam-vectors: ok   a timer tick arrived after the spurious vector
 ```
 
 Without the test's own EOI no interrupt would arrive again and the scenario
-would time out.
+would time out. Since the hardening the test asserts the opposite (below).
 
 **How sure:** certain on QEMU 8.2 TCG, run. That a message on `0xFF` sets
 ISR on hardware and on Hyper-V's virtual APIC is the SDM's rule for any
@@ -69,3 +69,19 @@ no ISR bit and still gets no EOI; an injected one is EOI'd once. Host test
 `every_fixed_interrupt_is_eoied_once` and the design's invariant change to
 match, and `redteam-vectors` then asserts the bit clear. It does not change
 R3: a driver with MSI power can still send NMI or INIT.
+
+## The fix
+
+As proposed, after the milestone: `l4core::apic::needs_eoi` returns
+`in_service` for `Kind::Spurious`, as for `Kind::Pic`, and
+`arch::irq::handle` reads the ISR bit for both (and prints a line when an
+MSI, not a spurious interrupt, set it). `every_fixed_interrupt_is_eoied_once`
+now has `0xFF` EOI'd with its ISR bit set and not without.
+`redteam-vectors` now fails if the bit is still set after the interrupt
+path, and no longer writes the EOI itself; on the unfixed kernel it fails
+with PPR `0xf0`:
+
+```
+redteam-vectors: ok   the spurious vector (0xff): its ISR bit was set, so the kernel EOI'd it, and nothing is held back
+redteam-vectors: ok   a timer tick arrived after the spurious vector
+```

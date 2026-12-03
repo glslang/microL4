@@ -19,7 +19,9 @@ inject vectors 0-15, which the LAPIC rejects as illegal (SDM, from
 memory)") and "MSI (M9) and the trust model".
 
 **Status:** accepted by the lead, by construction under R3, as
-[R24](../threat-model.md#accepted-risks). Found by brief 7 at `e540702`.
+[R24](../threat-model.md#accepted-risks), then hardened after the
+milestone with the first fix proposed below, without the panic ("The
+fix"). Found by brief 7 at `e540702`.
 
 ## What breaks
 
@@ -52,14 +54,14 @@ What follows, for each place the message can land:
 `test=redteam-vector-<v>` (`kernel/src/arch/x86_64/redteam_vectors.rs`)
 sends one fixed MSI on vector `v` with the HPET's FSB route, taken in the
 idle loop; `-user` and `-user-cf` after `v` send it while a thread spins in
-ring 3. `tests/qemu/redteam-vector-frame.scenario` keeps the one case
-that does not panic, `test=redteam-vector-0d-user-cf`, and asserts the
-accepted behaviour (the thread's `#GP` with `ip` 0x23 and `rsp` 0x1b, the
-kernel alive); `tests/qemu/redteam-vector-0d.scenario` and
-`redteam-vector-08.scenario` (`exit: failure`) assert the idle loop's
-accepted panics on vectors 13 and 8, as the fresh reviewer asked, and must
-change if the kernel ever reads those frames right; the other cases end in
-the panics below. With `cmdline: test=redteam-vector-0d` and
+ring 3. At M10 `tests/qemu/redteam-vector-frame.scenario` kept the one
+case that does not panic, `test=redteam-vector-0d-user-cf`, and asserted
+the accepted behaviour (the thread's `#GP` with `ip` 0x23 and `rsp` 0x1b,
+the kernel alive); `tests/qemu/redteam-vector-0d.scenario` and
+`redteam-vector-08.scenario` (`exit: failure`) asserted the idle loop's
+accepted panics on vectors 13 and 8, as the fresh reviewer asked; the
+other cases ended in the panics below. All three now assert the fix ("The
+fix"). With `cmdline: test=redteam-vector-0d` and
 `qemu_args: -global hpet.msi=on`, QEMU 8.2.2 printed:
 
 ```
@@ -90,7 +92,7 @@ from the code. Whether Hyper-V's virtual APIC refuses them, as the SDM
 says hardware does, only a Hyper-V run would settle; no device there can
 send one but the host.
 
-## Proposed fix
+## Proposed fix (at M10)
 
 None needed for R3's sake. If the kernel should read every frame right
 even then: an exception never sets an ISR bit, so the six error-code stubs
@@ -100,3 +102,36 @@ panics through `Kind::Exception` from ring 0, or faults the thread with the
 right registers); or, simpler, panic at once with "an MSI on exception
 vector v". The design's sentence on vectors 0 to 15 should say that QEMU
 delivers them.
+
+## The fix
+
+After the milestone, in `kernel/src/arch/x86_64/trap.rs`: each of the six
+error-code stubs first tests its vector's bit in the local APIC's ISR
+(`ISR` register 0, at its absolute address in the kernel device window,
+which every address space maps). An exception never sets it, and an MSI
+on the vector does, so if it is set the stub writes the EOI and returns
+with `iretq` before anything reads the frame; the interrupted code goes
+on. It touches no register but RFLAGS. It tests only once `apic::init`
+has mapped the local APIC (`LAPIC_READY`), so an exception earlier in
+boot is still reported. With `selftest` it counts the messages and keeps
+the RIP, CS and RFLAGS each interrupted.
+
+`redteam-vector-0d` and `redteam-vector-08` (the idle loop) and
+`redteam-vector-frame` (`-0d-user-cf`, a thread in ring 3 with CF set) now
+assert that: the stub took the message from the ring the test set up, CF
+as asked, the ISR bit clear after it, and, from ring 3, no fault reaching
+the root task in the 20 ticks after. With the stubs' test disabled each
+fails with the old misread, quoted above. After the fix QEMU 8.2.2
+printed, for `-0d` and `-0d-user-cf`:
+
+```
+redteam-vectors: ok   vector 0x0d came as an MSI from ring 0, CF 0 (rip 0xffffffff800247eb): its stub saw the ISR bit set, EOI'd it and returned, the frame unread; ISR clear, ESR 0x0
+redteam-vectors: ok   vector 0x0d came as an MSI from ring 3, CF 1 (rip 0x41e20d): its stub saw the ISR bit set, EOI'd it and returned, the frame unread; ISR clear, ESR 0x0
+redteam-vectors: ok   no fault reached the root task in the 20 ticks after
+```
+
+Single runs of vectors 10, 11, 12 and 14 from the idle loop, 8 and 14
+from ring 3 with CF set, and 13 with CF clear printed the same. An MSI on
+2, 5, 16 to 19, 21 or 29 still reads its frame right and panics, or faults
+the thread, as before: R3's. The design's sentence on vectors 0 to 15 now
+says that QEMU delivers them.

@@ -1220,6 +1220,18 @@ vector table as remembered; `trap_cannot_occur` raises 21 and checks the
 report) panic from either ring. Every stub, IST ones included, runs
 `clac` and `cld` before any Rust code.
 
+An MSI on 8 or 10 to 14 pushes no error code, and QEMU 8.2 delivers MSIs
+on those vectors ([Vector map](#vector-map)). So each of the six
+error-code stubs first tests its vector's bit in the local APIC's ISR,
+which an MSI sets and an exception never does; if it is set, the stub
+writes the EOI and returns with `iretq` before anything reads the frame
+(R24's hardening, M10 brief 7). The ISR's address is absolute, in the
+kernel device window that every address space maps, and the stub touches
+no register but RFLAGS. It asks only once `apic::init` has mapped the
+local APIC (`trap::LAPIC_READY`), so an exception earlier in boot is still
+reported. With `selftest` it counts the messages and keeps the RIP, CS and
+RFLAGS each interrupted, which `test=redteam-vector-<v>` checks.
+
 The Rust handlers read CR2 first for #PF, then copy the frame into the current
 TCB's `regs` ([Register frame and restart](#register-frame-and-restart)): for
 `syscall`, `next_ip` = `rcx`, `fault_ip` = `rcx` − 2, `error` = 0, `exit` =
@@ -1540,7 +1552,7 @@ a hook, the idle path ends in `thread::exit_to_scheduled`.
 | User code always runs with IF = 1, IOPL = 0, NT = 0 and the user selectors | `exit_frame`; host test `exit_rflags_keep_only_what_ring_3_may_set` and proptest; `test=ring3` returns from a `syscall` made with NT set without it | M5 |
 | Kernel code always runs with IF = 0 outside `idle_loop`, and with DF = AC = TF = NT = 0 from `syscall_entry` and from each stub's `clac` and `cld` on (a gate clears TF and NT, but a stub's one or two pushes before `clac` and `cld` run with the thread's AC and DF; M10 brief 5) | `IA32_FMASK`; `clac` and `cld` in every IDT stub, IST ones included; review; `test=ring3` reads RFLAGS at every entry from ring 3; `test=redteam-entry`'s flags loop; the release kernel's disassembly check (`sti` only in the idle loop, no `popf`) | M3, M5, M10 |
 | `int n` from ring 3 reaches no handler but #BP's, which treats it as the `int3` trap it is | every gate DPL 0 but vector 3's | M3 |
-| Vectors 9, 15, 17 and 20 to 31 never reach a fault handler or the interrupt path, and panic without misreading a frame. An injected MSI on 8 or 10 to 14, which QEMU 8.2 delivers, is misread, since those stubs push no error code ([Vector map](#vector-map); accepted under the threat model's R3, [`m10-msi-exception-vectors.md`](redteam/m10-msi-exception-vectors.md)) | no-error-code stubs for 17, 21, 29, 30; panic from either ring; M10 brief 7's single runs of `test=redteam-vector-<v>` (17 from both rings, 21 and 29 from the idle loop: a panic with the frame read right; no scenario keeps them, since each panics), and `redteam-vector-frame`, which keeps the misread case that does not panic | M3, M10 |
+| Vectors 9, 15, 17 and 20 to 31 never reach a fault handler or the interrupt path, and panic without misreading a frame. An injected MSI on 8 or 10 to 14, which QEMU 8.2 delivers, is EOI'd by its stub before the frame is read, and the interrupted code goes on ([Vector map](#vector-map); R24's hardening, [`m10-msi-exception-vectors.md`](redteam/m10-msi-exception-vectors.md)) | no-error-code stubs for 17, 21, 29, 30; panic from either ring; the error-code stubs' ISR test; M10 brief 7's single runs of `test=redteam-vector-<v>` (17 from both rings, 21 and 29 from the idle loop: a panic with the frame read right; no scenario keeps them, since each panics); `redteam-vector-0d` and `redteam-vector-08` (the idle loop) and `redteam-vector-frame` (a thread in ring 3 with CF set), which fail with the ISR test off | M3, M10 |
 | NMI, #DF, #MC and #DB never run on the interrupted RSP and never read GS | IST1 to IST4; a #DB from ring 3 is handled on the kernel stack, its frame left on IST4 (`trap_from_user`), which `test=ring3` checks; review, of each pair of IST handlers too (M10 brief 5, `redteam/m10-brief-5.md`, attack 5); `test=redteam-entry` puts a thread's GS base on a fake per-CPU area in its own memory, which SMAP would fault in ring 0 if a handler read GS with it, under ticks, exceptions and 24,686 single steps | M3, M5, M10 |
 | GS points at `PerCpu` whenever a ring-0 path outside the IST handlers and the two windows reads it | `swapgs` exactly once per ring-3 entry and exit, keyed on saved CS; `test=ring3` reads `IA32_GS_BASE` at every entry from ring 3; review (M10 brief 5); `test=redteam-entry`'s fake per-CPU area, untouched across ticks, exceptions and single steps | M5, M10 |
 | `sysenter`, compatibility-mode `syscall` and far transfers cannot enter ring 0 | `entry::init` writes `IA32_SYSENTER_CS` = 0, which the boot summary prints; no 32-bit code descriptor; the `IA32_CSTAR` stub, `compat_entry`, panics off the user's stack | M5 |
@@ -3686,7 +3698,7 @@ its handler ([ADR 0019](adr/0019-irqcontrol.md)).
 | `0xF0`-`0xFC` | reserved for IPIs (multi-core stretch goal) | unexpected: logged in debug builds, EOI |
 | `0xFD` | local APIC timer, 100 Hz | EOI, then the scheduler tick ([Timer tick](#timer-tick)) |
 | `0xFE` | local APIC error | read and clear ESR, log in debug builds, EOI |
-| `0xFF` | local APIC spurious vector | return, no EOI. Right for a real spurious interrupt, which sets no ISR bit (SDM, from memory); an MSI on `0xFF` sets one, which then stays set and holds back every vector (M10 brief 7; accepted under the threat model's R3, [`m10-msi-spurious-vector.md`](redteam/m10-msi-spurious-vector.md)) |
+| `0xFF` | local APIC spurious vector | return; EOI only if its ISR bit is set. A real spurious interrupt sets none and must get no EOI (SDM, from memory); an MSI on `0xFF` sets one, which would otherwise stay set and hold back every vector (M10 brief 7; R23's hardening, [`m10-msi-spurious-vector.md`](redteam/m10-msi-spurious-vector.md)) |
 
 `#DB` (1) runs on IST4; NMI (2), double fault (8) and machine check (18) run
 on their IST stacks ([NMI, double fault, machine check and
@@ -3705,11 +3717,13 @@ kernel panics. Their gates take the no-error-code entry, so the panic reads
 the frame correctly. The SDM says the LAPIC rejects an MSI on vectors 0-15
 as illegal (from memory), but QEMU 8.2's delivers them (M10 brief 7). On 2,
 5, 16 to 19, 21 and 29 the kernel reads the frame right. On 8 and 10 to
-14, whose stubs push no error code because the CPU pushes one, it reads an
-interrupt's frame one word short, runs `swapgs` from ring 0 and takes the
-ring-3 path, which panics or blames the running thread for a fault with
-shifted registers. Only a driver with MSI power reaches this, so it is
-accepted under the threat model's R3 ([MSI (M9) and the trust
+14, whose stubs push no error code because the CPU pushes one, it read an
+interrupt's frame one word short until R24's hardening: it ran `swapgs`
+from ring 0 and took the ring-3 path, which panicked or blamed the running
+thread for a fault with shifted registers. Now each of those stubs EOIs a
+message whose ISR bit is set and returns ([Kernel entry and
+exit](#kernel-entry-and-exit)). Only a driver with MSI power sends one
+(the threat model's R3; [MSI (M9) and the trust
 model](#msi-m9-and-the-trust-model),
 [`m10-msi-exception-vectors.md`](redteam/m10-msi-exception-vectors.md));
 whether Hyper-V's virtual APIC refuses them is unchecked. The kernel takes
@@ -3994,9 +4008,11 @@ driver only its own function's 4 KiB keeps it from other devices' registers,
 not from the machine. All three are accepted for drivers the root task
 trusts. M10 brief 7 recorded where root grants each power (to `virtio-net`
 alone, on QEMU) and what the kernel does with an MSI on each class of
-vector (`redteam/m10-brief-7.md`, attack 4). Two classes stop the machine
-in ways this note had missed, both accepted under the threat model's R3: an MSI on `0xFF` is
-never EOI'd, and on QEMU an MSI on 8 or 10 to 14 is misread ([Vector
+vector (`redteam/m10-brief-7.md`, attack 4). Two classes stopped the
+machine in ways this note had missed: an MSI on `0xFF` was never EOI'd,
+and on QEMU an MSI on 8 or 10 to 14 was misread. Both are R3's, and both
+are hardened since: `0xFF` is EOI'd when its ISR bit is set (R23), and the
+error-code stubs EOI an MSI on their vector (R24) ([Vector
 map](#vector-map)).
 
 ### Where the code lives
@@ -4066,7 +4082,7 @@ scenario runs `GetMSI` and a device's MSI, and the `pci`, `virtio_net` and
 | A SINT is unmasked only while an IRQHandler for it exists, with the vector of that handler's IRQ, AutoEOI and polling off; an MSI's vector is reserved exactly while its handler exists, and the kernel writes nothing to any PCI device | `GetSint` writes SINTn once, after every check has passed, the destination slot's included, and `after_delete` sets its mask bit; `GetMSI` programs nothing; `core::irq`'s host tests with a model SynIC that counts SINT writes (`core/src/irq/tests/m9.rs`: `get_sint_writes_its_sint_once_unmasked_without_auto_eoi_or_polling`, `get_sint_errors_in_order`, `deleting_a_sints_last_handler_masks_it_once_and_frees_its_vector`, `get_msi_reserves_the_lowest_free_vector_and_programs_nothing`, `deleting_an_msis_last_handler_frees_its_vector_and_a_late_message_is_stale`), the IRQ table's proptest extended to SINTs and MSIs, and `irq::check`'s M9 rules (`check_finds_broken_m9_entries`); the `msi` scenario. SINTs are not exercised on QEMU (TCG has no SynIC); the M9 Hyper-V check (2026-11-29) ran SINT 2 as IRQ 1 for every VMBus message and event of both network runs | M9 |
 | Between two Acks an I/O APIC pin delivers at most three interrupts: two, plus one the local APIC already holds when the mask lands | `irq::deliver`'s `pending` and `masked`; host tests `an_edge_pin_stays_open_for_the_first_edge_and_masks_on_the_second_before_ack`, `the_local_apic_may_hold_a_third_interrupt_when_the_mask_lands` and `a_level_pin_is_masked_on_delivery_and_refires_at_ack_while_asserted`; the IRQ table's proptest, which fails an edge pin's fourth interrupt or a level pin's second between two Acks (its random sequences reach two; the third only in the host test); `test=irq`, where a fourth edge with no Ack signals nothing; `test=redteam-irq`'s PIT storm, about 18.6 kHz of edges on GSI 2, whose polls may find at most three signals in 200 ms with no Ack and in 20 ms after each of ten Acks (runs have found 1, and 1 or 2 per Ack). The PIT at its highest rate is not driven | M7 |
 | No pin is unmasked with Remote IRR set | Two writes unmask a pin. Issue's `ProgramRte` comes only after `l4core::irq`'s `MaskRte`, then `CheckRemoteIrr` (`ioapic::perform` reads the entry and answers from its Remote IRR bit), `ClearRemoteIrr` if it is set and `CheckRemoteIrr` again, which refuses the issue with `RevokeFirst` if it is still set; from `MaskRte` on the I/O APIC sends nothing on the pin, so nothing sets Remote IRR between. Ack's `UnmaskRte` does not look at Remote IRR: it relies on the interrupt path, `arch::irq::handle`, which EOIs every device vector after `deliver` and before the kernel exits, with EOI-broadcast suppression off (`apic::SVR_VALUE`, host test `svr_error_and_timer_values`), so a level delivery's Remote IRR is clear before any Ack can run; a level pin deleted with a delivery pending keeps its vector, so that delivery's EOI clears it too. Tested: `FakeIoApic` counts every write that unmasks a level entry with Remote IRR set, which must stay 0 after every step of the host tests and the proptest, whose sequences strand Remote IRRs; host tests `issue_clears_a_stale_remote_irr_through_the_eoi_register_from_version_0x20`, `below_version_0x20_issue_clears_a_stale_remote_irr_by_toggling_the_trigger`, `a_remote_irr_that_stays_set_is_revoke_first_and_the_pin_stays_masked`, `a_level_pin_is_masked_on_delivery_and_refires_at_ack_while_asserted` and `a_level_interrupt_pending_at_deletion_is_dropped_and_its_eoi_clears_remote_irr`, the only test with a delivery pending at the deletion; `test=irq`, where an Ack with the level line high signals again (so the Ack found Remote IRR clear), and a level handler deleted after its delivery and EOI, the line still high, is issued again; `test=irq_stale`, which strands a level pin's Remote IRR (its entry's vector changed between delivery and EOI) and then issues the pin, with QEMU's I/O APIC at version `0x20` and, in the `irq_stale_0x11` scenario, at `0x11` (`-global ioapic.version=0x11` through `qemu_args:`; QEMU accepts only those two, from memory). The EOI register is written only on an I/O APIC whose version, read and kept by `ioapic.rs`'s `IoApic`, is `0x20` or later | M7 |
-| Every fixed interrupt is EOI'd exactly once: `0x30`-`0xFE` always, `0x20`-`0x2F` only when its ISR bit is set, `0xFF` never. `0xFF` is right for a real spurious interrupt, which sets no ISR bit; an MSI on `0xFF` sets one, which stays set and holds back every vector (M10 brief 7; accepted under the threat model's R3, and EOIing `0xFF` when its ISR bit is set is a follow-up, [`m10-msi-spurious-vector.md`](redteam/m10-msi-spurious-vector.md)) | `l4core::apic::needs_eoi` (host test `every_fixed_interrupt_is_eoied_once`), asked once per interrupt by `arch::irq::handle`, after `deliver` for a device vector, which writes no EOI itself; the `ticks` scenario and, from M7, `irq` and `console`, whose device interrupts keep arriving; `test=redteam-vectors` (M10 brief 7), an MSI on each class of vector nobody issued, which asserts the `0xFF` case | M3, M7, M10 |
+| Every fixed interrupt is EOI'd exactly once: `0x30`-`0xFE` always, `0x20`-`0x2F` and `0xFF` only when their ISR bit is set, and an MSI on 8 or 10 to 14 by its stub. A real spurious interrupt sets no ISR bit and gets no EOI; an MSI on `0xFF` sets one, which without the EOI would stay set and hold back every vector (M10 brief 7; R23's hardening, [`m10-msi-spurious-vector.md`](redteam/m10-msi-spurious-vector.md); the stubs are R24's, [Kernel entry and exit](#kernel-entry-and-exit)) | `l4core::apic::needs_eoi` (host test `every_fixed_interrupt_is_eoied_once`), asked once per interrupt by `arch::irq::handle`, after `deliver` for a device vector, which writes no EOI itself; the `ticks` scenario and, from M7, `irq` and `console`, whose device interrupts keep arriving; `test=redteam-vectors` (M10 brief 7), an MSI on each class of vector nobody issued, `0xFF` included, then a tick; `redteam-vector-0d`, `-08` and `-frame` for the stubs | M3, M7, M10 |
 | User code cannot enter an interrupt handler with `int n` | DPL 0 on every gate but `#BP`; `test=redteam-entry` runs `int n` from ring 3 for every n from 0 to 255: `#GP` for each but 3 (M10 brief 5) | M3, M10 |
 | No interrupt arrives before the IDT is loaded; pins stay masked until issued; the PIC, LINT0 and LINT1 stay masked | M3 init order, QEMU scenario | M3 |
 | A vector that cannot occur (9, 15, 17, 20 to 31) panics from either ring and never makes the kernel misread a frame | no-error-code gates and panic path; M10 brief 7's single runs of `test=redteam-vector-<v>` (17 from both rings, 21 and 29 from the idle loop; no scenario keeps them, since each panics). An MSI on 8 or 10 to 14 is misread ([Vector map](#vector-map)) | M3, M10 |
@@ -7596,7 +7612,9 @@ kept, or a 33rd offer, is counted and ignored. A CHRESCIND (2) of
 `netvsc`'s channel prints `vmbus: netvsc channel <id> rescinded`, revokes
 the capability `vmbus` minted for it and stops its setup if it is still
 running; nothing more is sent on that channel, and `netvsc` stops hearing
-from the host. Another channel's prints `vmbus: offer <id> rescinded`.
+from the host. `netvsc` is not told: its next `SignalEvent` fails, and it
+stops quietly ([`netvsc`](#netvsc), Signalling).
+Another channel's prints `vmbus: offer <id> rescinded`.
 
 **`netvsc`'s channel.** Once CHOFFER_DONE has come, the first netvsc offer
 kept with sub-channel index 0, in the order the offers came (`Offers::netvsc`).
@@ -7722,7 +7740,7 @@ completion.
 | --- | --- |
 | Writing (outbound) | only if the free space exceeds the packet and its 8 trailing bytes, so the ring never fills (equal indices mean empty); the bytes wrap at the end; then a fence and the write index, with release order; then, if the host's interrupt mask is 0, signal the host. That is more often than FreeBSD and Linux, which signal only when the ring was empty before the write, from memory, never less. `netvsc` sets the control page's pending-send-size feature bit (FreeBSD's `vmbus_txbr_setup`), and when a write does not fit it stores the bytes it needs as the pending send size, which the next write clears, so the host signals once it has made that room; then, after a full fence, it reads the room again, and if the host made it before it saw the request, which would then signal nothing, it writes at once (`ring::Outbound::ask_room`, as Linux's `hv_ringbuffer` and FreeBSD's `vmbus_txbr` do; the lead's fix after Codex's review). A read index that is not inside the data area or not a multiple of 8 breaks the ring |
 | Reading (inbound) | on every signal, while the read index differs from the write index (read with acquire order): the header's lengths must give 16 bytes or more, the header no longer than the packet, and the packet no longer than what the ring holds, else the ring is broken (counted; `netvsc` stops reading it and the check fails); a packet over 4 KiB is skipped and counted, its header still read, so a receive-buffer packet is still acknowledged; while 64 acknowledgements wait for room, `netvsc` reads no more; after the batch the read index with release order, the write index read again, and a signal to the host if its pending send size is not 0 and the free space now reaches it. The inbound interrupt mask stays 0 |
-| Signalling | `Hypervisor_SignalEvent(connection, 0)` on the restricted capability in slot 7; a status other than success is a failure, and `run` panics. With `netvsc.mnf=1`, FreeBSD's `vmbus_chan_signal` instead: set bit `relid` in the event-flags page's guest-to-host half (offset 2,048), then, if the offer has `HASMNF`, set bit `montrig mod 32` of monitor page 2's trigger group `montrig / 32` (`mt_pending`, at 8 + 8 × group), else `SignalEvent`. A trigger of 128 or more, past monitor page 2's, is refused at setup, as FreeBSD refuses it. The `MNF` window holds monitor page 2 first, then the event-flags page, the order root's one `Untyped_Retype` placed them in (`netvsc::layout::MNF_MONITOR`, `MNF_EVENT_FLAGS`). FreeBSD names the trigger, not the page; monitor page 2 is the guest-to-host one from memory of Linux |
+| Signalling | `Hypervisor_SignalEvent(connection, 0)` on the restricted capability in slot 7. A status other than success, or an invocation error, which only a capability `vmbus` revoked on a rescind gives, means the channel is gone: `netvsc` prints `netvsc: SignalEvent on connection <c>: <why>; the channel is gone: stopping, and dropping what net sends` once, never touches the rings or the host again, and drops what `TX_FILLED` holds, counted; `Stats` still answers (R25's hardening, M10 brief 8, [`m10-netvsc-rescind-panic.md`](redteam/m10-netvsc-rescind-panic.md)). With `netvsc.mnf=1`, FreeBSD's `vmbus_chan_signal` instead: set bit `relid` in the event-flags page's guest-to-host half (offset 2,048), then, if the offer has `HASMNF`, set bit `montrig mod 32` of monitor page 2's trigger group `montrig / 32` (`mt_pending`, at 8 + 8 × group), else `SignalEvent`. A trigger of 128 or more, past monitor page 2's, is refused at setup, as FreeBSD refuses it. The `MNF` window holds monitor page 2 first, then the event-flags page, the order root's one `Untyped_Retype` placed them in (`netvsc::layout::MNF_MONITOR`, `MNF_EVENT_FLAGS`). FreeBSD names the trigger, not the page; monitor page 2 is the guest-to-host one from memory of Linux |
 
 **NVSP and RNDIS setup** (`Adapter::start`), each request a 40-byte NVS
 message (`HN_NVS_REQSIZE_MIN` 32, plus 8 bytes of pad):
@@ -7810,7 +7828,8 @@ is a `Stats` (`libsys::proto::NetvscStats`: the NVSP and NDIS versions,
 receive-buffer packets, frames received and dropped, acknowledgements sent
 and waiting now, frames sent, sections in flight at most, send
 completions, status indications, packets that broke a ring, packets
-skipped, ignored messages, bad queue entries; 15 words).
+skipped, ignored messages, bad queue entries, frames lost with the
+channel; 16 words).
 
 **Tests** (`user/netvsc/src/tests/{setup,data,hostile}.rs`, 46, 0.2 s;
 under Miri all but the two largest run, in about 4.5 minutes; with the
@@ -8378,6 +8397,10 @@ no-IOMMU risk ([`m10-msi-spurious-vector.md`](redteam/m10-msi-spurious-vector.md
 [Vector map](#vector-map)). Brief 8 found that a rescind of `netvsc`'s
 channel ends `netvsc` at its next signal (low, host only), accepted
 ([`m10-netvsc-rescind-panic.md`](redteam/m10-netvsc-rescind-panic.md)).
+After the milestone all three accepted findings were hardened (R23, R24,
+R25): `0xFF` is EOI'd when its ISR bit is set, the error-code stubs EOI
+an MSI on their vector, and `netvsc` stops quietly when its channel is
+gone.
 Whole-tick charging is stronger than [Timer tick](#timer-tick) said. The
 threat model's [Results of M10](threat-model.md#results-of-m10) lists
 each brief's tests and findings, the accepted risks they added (R23 to
