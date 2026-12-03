@@ -4,7 +4,8 @@
 //!
 //! - `0xFD`, the local APIC timer: EOI, then the tick.
 //! - `0xFE`, the local APIC error: read and clear ESR, log, EOI.
-//! - `0xFF`, the spurious vector: nothing, no EOI.
+//! - `0xFF`, the spurious vector: EOI only if the ISR bit is set, which a
+//!   real spurious interrupt never sets and an MSI on `0xFF` does (R23).
 //! - `0x20`-`0x2F`, the masked PIC: log; EOI only if the ISR bit is set.
 //! - `0xF0`-`0xFC`, IPIs: log, EOI.
 //! - `0x30`-`0xEF`, devices (M7): `l4core::irq::deliver` masks the pin as
@@ -37,11 +38,15 @@ static TICK_HOOK: StaticCell<fn(u64)> = StaticCell::new();
 pub fn handle(vector: u8) {
     let kind = trap::kind(vector);
     let in_service = match kind {
-        Kind::Pic { .. } => apic::in_service(vector),
+        Kind::Pic { .. } | Kind::Spurious => apic::in_service(vector),
         _ => false,
     };
     match kind {
-        Kind::Timer | Kind::Spurious => {}
+        Kind::Timer => {}
+        Kind::Spurious if in_service => {
+            kprintln!("irq: vector 0xff in service, an MSI rather than a spurious interrupt: EOI");
+        }
+        Kind::Spurious => {}
         Kind::ApicError => {
             let esr = apic::read_esr();
             kprintln!("irq: local APIC error, ESR {:#x} ({esr})", esr.0);
