@@ -1,15 +1,17 @@
-# M10 red team, brief 7, attack 4 (kernel/src/arch/x86_64/redteam_vectors.rs):
-# QEMU 8.2's local APIC delivers an MSI on vector 13, which the SDM says
-# it refuses, and #GP's stub expects an error code the interrupt never
-# pushed, so the kernel reads the idle loop's frame one word short and
-# panics. Accepted (R24, under R3: only a driver with DMA or MSI power
-# sends one): this asserts the accepted panic, and must change if the
-# kernel ever reads such a frame right
+# M10 red team, brief 7, attack 4, and R24's hardening
+# (kernel/src/arch/x86_64/trap.rs, redteam_vectors.rs): QEMU 8.2's local
+# APIC delivers an MSI on vector 13, which the SDM says it refuses. The
+# stub pushes no error code, as the CPU pushes one for a fault there; before
+# the hardening the kernel read the idle loop's frame one word short and
+# panicked. Now the stub sees the vector's ISR bit, which no exception
+# sets, EOIs the message and returns before reading the frame
 # (docs/redteam/m10-msi-exception-vectors.md).
 cmdline: test=redteam-vector-0d
 qemu_args: -global hpet.msi=on
-exit: failure
+exit: success
 expect: microL4 kernel
 expect: redteam-vectors: a fixed message, data 0xd, to 0xfee00000 by FSB
-# (No '#' words below: " #" starts a comment, even in an expect.)
-expect: general protection (vector 13) in ring 2
+expect: redteam-vectors: ok   vector 0x0d came as an MSI from ring 0, CF 0
+expect: TEST PASS
+forbid: KERNEL PANIC
+forbid: TEST FAIL

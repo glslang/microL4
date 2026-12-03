@@ -1,12 +1,16 @@
-# M10 red team, brief 7, attack 4 (kernel/src/arch/x86_64/redteam_vectors.rs):
-# an MSI on vector 8, which QEMU 8.2 delivers to the idle loop, reaches
-# #DF's IST stub, which expects an error code the interrupt never pushed,
-# and the kernel panics. Accepted (R24, under R3): this asserts the
-# accepted panic (docs/redteam/m10-msi-exception-vectors.md).
+# M10 red team, brief 7, attack 4, and R24's hardening
+# (kernel/src/arch/x86_64/trap.rs, redteam_vectors.rs): an MSI on vector 8,
+# which QEMU 8.2 delivers to the idle loop, reaches the double fault's IST
+# stub, which expects an error code the interrupt never pushed; before the
+# hardening the kernel panicked with a report one word off. Now the stub
+# sees the vector's ISR bit, EOIs the message and returns
+# (docs/redteam/m10-msi-exception-vectors.md).
 cmdline: test=redteam-vector-08
 qemu_args: -global hpet.msi=on
-exit: failure
+exit: success
 expect: microL4 kernel
 expect: redteam-vectors: a fixed message, data 0x8, to 0xfee00000 by FSB
-# (No '#' words below: " #" starts a comment, even in an expect.)
-expect: double fault (vector 8) in ring 2
+expect: redteam-vectors: ok   vector 0x08 came as an MSI from ring 0, CF 0
+expect: TEST PASS
+forbid: KERNEL PANIC
+forbid: TEST FAIL

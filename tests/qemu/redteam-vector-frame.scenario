@@ -1,18 +1,21 @@
-# M10 red team, brief 7, attack 4 (kernel/src/arch/x86_64/redteam_vectors.rs,
-# user/root/src/redteam/vector.rs): QEMU 8.2's local APIC delivers an MSI
-# on vector 13, which the SDM says it refuses, and #GP's stub pushes no
-# error code, so the kernel reads the frame one word short. Sent while a
-# thread spins in ring 3 with CF set, it blames the thread with a #GP whose
-# ip is the user CS (0x23) and rsp the user SS (0x1b); the kernel survives.
-# Accepted (R3): docs/redteam/m10-msi-exception-vectors.md.
+# M10 red team, brief 7, attack 4, and R24's hardening
+# (kernel/src/arch/x86_64/trap.rs, redteam_vectors.rs,
+# user/root/src/redteam/vector.rs): an MSI on vector 13, which QEMU 8.2
+# delivers, sent while a thread spins in ring 3 with CF set. Before the
+# hardening the stub, which pushes no error code, read the frame one word
+# short and blamed the thread with a fault whose ip was the user CS (0x23)
+# and rsp the user SS (0x1b). Now the stub sees the vector's ISR bit, EOIs
+# the message and returns to the thread, and no fault reaches the root
+# task, its handler (docs/redteam/m10-msi-exception-vectors.md).
 cmdline: test=redteam-vector-0d-user-cf
 qemu_args: -global hpet.msi=on
 exit: success
 expect: microL4 kernel
 expect: redteam-vectors: a fixed message, data 0xd, to 0xfee00000 by FSB in two seconds
 expect: redteam: vector: thread
-expect: redteam: vector: the spinner got fault label 3: MR0 to MR4 0x23 0x1b
+expect: redteam-vectors: ok   vector 0x0d came as an MSI from ring 3, CF 1
+expect: redteam-vectors: ok   no fault reached the root task
 expect: TEST PASS
-expect: DEBUG HALT 0 from TCB
 forbid: KERNEL PANIC
 forbid: TEST FAIL
+forbid: the spinner got fault

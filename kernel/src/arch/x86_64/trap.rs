@@ -30,8 +30,10 @@
 
 use core::arch::{asm, global_asm};
 use core::ops::Range;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use l4core::trap::{self as t, KernelTrap, Report, TrapFrame};
+use l4core::window::{DeviceWindow, LAPIC_PAGE};
 
 use super::{cpu, entry, gdt, irq};
 
@@ -45,6 +47,35 @@ global_asm!(
     // `trap_stub v`: vector v's entry. The masks come from `l4core::trap`.
     ".macro trap_stub v",
     "    .if \\v < 32",
+    // An error-code vector's stub first asks whether an MSI, which pushes
+    // no error code, brought it: a driver with MSI power can send one on
+    // any vector, and QEMU delivers those below 16 (R24). Such a message
+    // sets the vector's ISR bit, which an exception never does, so the
+    // stub EOIs it and returns before anything reads the frame. It asks
+    // only once the local APIC is mapped (`LAPIC_READY`), so that an
+    // exception early in boot is still reported. It touches no register
+    // but RFLAGS, which `iretq` restores, and with `selftest` counts the
+    // messages and copies the RIP, CS and RFLAGS each interrupted, through
+    // the stack, for `test=redteam-vector-<v>`.
+    "        .if ({error_code} >> \\v) & 1",
+    "            cmp byte ptr [rip + {lapic_ready}], 0",
+    "            je 1f",
+    "            test dword ptr [{isr_low}], 1 << \\v",
+    "            jz 1f",
+    "            .if {selftest}",
+    "                lock inc qword ptr [rip + {stub_msis}]",
+    "                mov byte ptr [rip + {stub_msi_vector}], \\v",
+    "                push qword ptr [rsp]",
+    "                pop qword ptr [rip + {stub_msi_frame}]",
+    "                push qword ptr [rsp + 8]",
+    "                pop qword ptr [rip + {stub_msi_frame} + 8]",
+    "                push qword ptr [rsp + 16]",
+    "                pop qword ptr [rip + {stub_msi_frame} + 16]",
+    "            .endif",
+    "            mov dword ptr [{eoi}], 0",
+    "            iretq",
+    "1:",
+    "        .endif",
     "        .if (({error_code} >> \\v) & 1) == 0",
     "            push 0",
     "        .endif",
@@ -148,7 +179,8 @@ global_asm!(
     // which raises the spurious vector itself. A ring-0 interrupt is taken
     // only with RIP in [idle_loop, idle_loop_end). Neither loop continues
     // after an interrupt: the handler discards the frame and enters a loop
-    // afresh.
+    // afresh; only an MSI that an error-code stub EOIs returns to them
+    // (R24, above).
     ".pushsection .text.idle, \"ax\", @progbits",
     ".global idle_loop, idle_loop_end",
     "idle_loop:",
@@ -173,7 +205,56 @@ global_asm!(
     fatal = sym trap_fatal,
     spurious = const t::SPURIOUS,
     selftest = const cfg!(feature = "selftest") as u8,
+    lapic_ready = sym LAPIC_READY,
+    isr_low = const DeviceWindow::virt(LAPIC_PAGE) + l4core::apic::ISR as u64,
+    eoi = const DeviceWindow::virt(LAPIC_PAGE) + l4core::apic::EOI as u64,
+    stub_msis = sym STUB_MSIS,
+    stub_msi_vector = sym STUB_MSI_VECTOR,
+    stub_msi_frame = sym STUB_MSI_FRAME,
 );
+
+/// Set once [`super::apic::init`] has the local APIC mapped and in xAPIC
+/// mode: from then on the error-code stubs read its ISR (R24).
+static LAPIC_READY: AtomicBool = AtomicBool::new(false);
+/// MSIs the error-code stubs have EOI'd, and the vector of the last and
+/// the RIP, CS and RFLAGS it interrupted, for `test=redteam-vector-<v>`;
+/// never written without `selftest`.
+static STUB_MSIS: AtomicU64 = AtomicU64::new(0);
+static STUB_MSI_VECTOR: AtomicU8 = AtomicU8::new(0);
+static STUB_MSI_FRAME: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Lets the error-code stubs read the local APIC's ISR; called at the end
+/// of [`super::apic::init`].
+pub fn lapic_ready() {
+    LAPIC_READY.store(true, Ordering::Release);
+}
+
+/// What the error-code stubs saw of the MSIs they EOI'd (R24).
+#[cfg(feature = "selftest")]
+#[derive(Clone, Copy)]
+pub struct StubMsis {
+    /// How many.
+    pub count: u64,
+    /// The last one's vector, and the RIP, CS and RFLAGS it interrupted.
+    pub vector: u8,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+}
+
+/// The MSIs the error-code stubs have EOI'd, if any.
+#[cfg(feature = "selftest")]
+pub fn stub_msis() -> Option<StubMsis> {
+    let count = STUB_MSIS.load(Ordering::Relaxed);
+    let [rip, cs, rflags] = STUB_MSI_FRAME.each_ref().map(|w| w.load(Ordering::Relaxed));
+    (count > 0).then_some(StubMsis {
+        count,
+        vector: STUB_MSI_VECTOR.load(Ordering::Relaxed),
+        rip,
+        cs,
+        rflags,
+    })
+}
 
 // SAFETY: the `global_asm!` above defines each symbol: `TRAP_STUBS` as 256
 // quadwords in read-only data, the others as code labels whose addresses are

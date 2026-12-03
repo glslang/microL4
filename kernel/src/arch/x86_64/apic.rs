@@ -98,6 +98,9 @@ pub fn init() {
         esr.0,
         esr
     );
+    // The local APIC is mapped and in xAPIC mode: the error-code stubs may
+    // read its ISR from here on (R24).
+    super::trap::lapic_ready();
 }
 
 /// Writes EOI until no ISR bit is set, at most 256 times: the firmware may
