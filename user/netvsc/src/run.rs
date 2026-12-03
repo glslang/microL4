@@ -21,9 +21,8 @@ use crate::{Adapter, CHANNEL, FRAMES, Signal, Start, Status, attach_reply, reque
 struct Host;
 
 impl Signal for Host {
-    fn signal_event(&mut self, connection: u32) -> Status {
+    fn signal_event(&mut self, connection: u32) -> Result<Status, libsys::Error> {
         hyperv::signal_event(slot::HYPERVISOR, connection, 0)
-            .unwrap_or_else(|e| panic!("netvsc: Hypervisor_SignalEvent: {e}"))
     }
 }
 
@@ -90,6 +89,9 @@ pub fn run<M: Memory>(start: Start, channel: M, mnf: Option<M>, queues: Driver<M
     let mut host = Host;
     let mut a = Adapter::new(start, attach, channel, mnf, queues).unwrap_or_else(|f| panic!("{f}"));
     a.start(&mut host).unwrap_or_else(|f| panic!("{f}"));
+    while let Some(n) = a.note() {
+        say(&console, n);
+    }
     let mut r = recv(slot::ENDPOINT);
     loop {
         r = match Event::classify(r, CHANNEL | FRAMES) {

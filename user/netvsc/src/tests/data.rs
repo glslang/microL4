@@ -517,7 +517,7 @@ fn the_stats_text_after_traffic() {
     r.honest();
     assert_eq!(
         format!("{}", r.a.stats()),
-        "NVSP 5, NDIS 6.30, 8 receive-buffer packets, 3 frames received, 0 dropped for no buffer, 8 acknowledgements sent, 0 acknowledgements waiting, 3 frames sent, 3 sections in flight at most, 3 send completions, 1 status indications, 0 broken packets, 0 packets skipped, 0 ignored messages, 0 bad queue entries"
+        "NVSP 5, NDIS 6.30, 8 receive-buffer packets, 3 frames received, 0 dropped for no buffer, 8 acknowledgements sent, 0 acknowledgements waiting, 3 frames sent, 3 sections in flight at most, 3 send completions, 1 status indications, 0 broken packets, 0 packets skipped, 0 ignored messages, 0 bad queue entries, 0 frames lost with the channel"
     );
 }
 

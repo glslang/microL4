@@ -207,6 +207,7 @@ impl<'m> Racing<'m> {
             cap,
             signals: &mut self.signals,
             status: Status::SUCCESS,
+            revoked: self.sys.revoked,
         });
         self.took(r.map(|()| false));
     }
@@ -233,6 +234,7 @@ impl<'m> Racing<'m> {
                     cap,
                     signals: &mut self.signals,
                     status: Status::SUCCESS,
+                    revoked: self.sys.revoked,
                 },
             );
             self.took(r);
@@ -439,20 +441,19 @@ fn a_host_racing_netvsc_s_reads_never_makes_it_panic_or_write_outside_its_parts(
 }
 
 // ---------------------------------------------------------------------------
-// Accepted: a rescind ends netvsc at its next signal
-// (docs/redteam/m10-netvsc-rescind-panic.md)
+// Hardened: a rescind stops netvsc quietly (R25,
+// docs/redteam/m10-netvsc-rescind-panic.md)
 // ---------------------------------------------------------------------------
 
 /// The host rescinds netvsc's channel mid-traffic; vmbus revokes netvsc's
-/// capability (`vmbus::Bus`'s rescind), so on the target netvsc's next
-/// `SignalEvent` is an invocation error, which `run` makes a panic
-/// (`run.rs`, `Host::signal_event`), and a refused one, which a host may
-/// return at any time, is a `Failure`, which `run` makes a panic too. The
-/// rig models the revoked capability as a refused signal: netvsc's next
-/// frame, or acknowledgement, ends in `Failure::Signal`. Accepted, not
-/// fixed: only the host reaches it, and it can always deny service.
+/// capability (`vmbus::Bus`'s rescind, which the rig's `Sys::revoke`
+/// records), so netvsc's next `SignalEvent` finds its slot empty. Before
+/// R25's hardening `run` made that a panic, which ended the run; now
+/// netvsc says once that the channel is gone, signals no more, drops and
+/// counts what `net` sends, whose transmit buffers keep coming back, and
+/// still answers `Stats`.
 #[test]
-fn a_rescind_mid_traffic_ends_netvsc_at_its_next_signal() {
+fn a_rescind_mid_traffic_stops_netvsc_quietly() {
     let m = Machine::new();
     let q = queues();
     let mut r = up(&m, &q, Setup::default());
@@ -463,15 +464,37 @@ fn a_rescind_mid_traffic_ends_netvsc_at_its_next_signal() {
     assert_eq!(r.nic.take_sent(), vec![f.clone()]);
     r.host.rescind(NETVSC);
     r.run();
-    // The revoked capability: every signal from now on fails.
-    r.signal_status = Status::INVALID_CONNECTION_ID;
+    assert!(r.sys.revoked, "vmbus revoked netvsc's capability");
+    let lines = r.lines.len();
+    // The frame whose signal finds the slot empty is lost with the channel.
     r.send(&f);
     r.run();
+    let gone = Failure::Revoked {
+        connection: NETVSC,
+        error: EMPTY_SLOT,
+    };
     assert_eq!(
-        r.failure,
-        Some(Failure::Signal {
-            connection: NETVSC,
-            status: Status::INVALID_CONNECTION_ID
-        })
+        (r.failure, r.a.failed(), r.a.gone()),
+        (None, None, Some(gone))
     );
+    assert_eq!(
+        r.lines[lines..],
+        [String::from(
+            "netvsc: SignalEvent on connection 14: InvalidCapability(0); the channel is gone: stopping, and dropping what net sends"
+        )]
+    );
+    // More frames than net has transmit buffers: each is dropped and its
+    // buffer comes back, or `send` finds none.
+    let signals = r.signals;
+    let more = 3 * frames::BUFFERS as u64;
+    for i in 0..more {
+        r.send(&frame(PEER, 60, i));
+        r.run();
+    }
+    assert_eq!(r.signals, signals, "a signal after the channel was gone");
+    assert_eq!(r.nic.take_sent(), Vec::<Vec<u8>>::new());
+    let s = r.a.stats();
+    assert_eq!((s.sent, s.gone), (1, 1 + more));
+    assert_eq!(r.lines.len(), lines + 1, "the note came more than once");
+    assert_eq!(r.failure, None);
 }

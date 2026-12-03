@@ -123,10 +123,11 @@ struct Cap<'a, 'm> {
 }
 
 impl Signal for Cap<'_, '_> {
-    fn signal_event(&mut self, connection: u32) -> Status {
-        self.host
+    fn signal_event(&mut self, connection: u32) -> Result<Status, libsys::Error> {
+        Ok(self
+            .host
             .borrow_mut()
-            .signal_restricted(self.cap, connection, 0)
+            .signal_restricted(self.cap, connection, 0))
     }
 }
 

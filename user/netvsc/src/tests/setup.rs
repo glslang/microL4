@@ -61,6 +61,7 @@ fn refused(nic: nic::Config) -> (Failure, Vec<String>) {
             cap,
             signals: &mut r.signals,
             status: Status::SUCCESS,
+            revoked: false,
         },
     );
     assert_eq!(again, Err(f));
@@ -641,6 +642,7 @@ fn the_filter_waits_for_net_s_buffers() {
         cap: r.cap,
         signals: &mut r.signals,
         status: Status::SUCCESS,
+        revoked: false,
     })
     .unwrap();
     // Turns without net.
@@ -702,25 +704,34 @@ fn rndis_alignment_below_4_is_taken_as_4() {
     }
 }
 
+/// A host that refuses `SignalEvent`, here the first, after NVSP INIT,
+/// has the channel gone: netvsc says so once, writes no link block and
+/// signals no more, though the host answers (R25).
 #[test]
-fn a_failed_signal_is_a_failure() {
+fn a_refused_signal_means_the_channel_is_gone() {
     let m = Machine::new();
     let q = queues();
     let mut r = Rig::new(&m, &q, Setup::default());
     r.signal_status = Status::INVALID_CONNECTION_ID;
     r.start();
-    let f = r.failure.unwrap();
-    assert_eq!(
-        f,
-        Failure::Signal {
-            connection: NETVSC,
-            status: Status::INVALID_CONNECTION_ID
-        }
-    );
+    let f = Failure::Signal {
+        connection: NETVSC,
+        status: Status::INVALID_CONNECTION_ID,
+    };
+    assert_eq!((r.failure, r.a.failed(), r.a.gone()), (None, None, Some(f)));
     assert_eq!(
         format!("{f}"),
         "netvsc: SignalEvent on connection 14: HV_STATUS_INVALID_CONNECTION_ID (0x12)"
     );
+    assert_eq!(
+        r.lines,
+        vec![format!(
+            "{f}; the channel is gone: stopping, and dropping what net sends"
+        )]
+    );
+    assert!(!r.attached, "net got a link block");
+    assert_eq!(r.signals, 1);
+    assert_eq!(r.a.step(), Step::Init(0));
 }
 
 #[test]
@@ -849,12 +860,12 @@ fn the_stats_text_and_words() {
     let s = r.a.stats();
     assert_eq!(
         format!("netvsc: stats: {s}"),
-        "netvsc: stats: NVSP 5, NDIS 6.30, 4 receive-buffer packets, 0 frames received, 0 dropped for no buffer, 4 acknowledgements sent, 0 acknowledgements waiting, 0 frames sent, 0 sections in flight at most, 0 send completions, 0 status indications, 0 broken packets, 0 packets skipped, 0 ignored messages, 0 bad queue entries"
+        "netvsc: stats: NVSP 5, NDIS 6.30, 4 receive-buffer packets, 0 frames received, 0 dropped for no buffer, 4 acknowledgements sent, 0 acknowledgements waiting, 0 frames sent, 0 sections in flight at most, 0 send completions, 0 status indications, 0 broken packets, 0 packets skipped, 0 ignored messages, 0 bad queue entries, 0 frames lost with the channel"
     );
     assert_eq!(NetvscStats::from_words(s.to_words()), s);
     assert_eq!(
         format!("{}", NetvscStats::default()),
-        "NVSP none, NDIS none, 0 receive-buffer packets, 0 frames received, 0 dropped for no buffer, 0 acknowledgements sent, 0 acknowledgements waiting, 0 frames sent, 0 sections in flight at most, 0 send completions, 0 status indications, 0 broken packets, 0 packets skipped, 0 ignored messages, 0 bad queue entries"
+        "NVSP none, NDIS none, 0 receive-buffer packets, 0 frames received, 0 dropped for no buffer, 0 acknowledgements sent, 0 acknowledgements waiting, 0 frames sent, 0 sections in flight at most, 0 send completions, 0 status indications, 0 broken packets, 0 packets skipped, 0 ignored messages, 0 bad queue entries, 0 frames lost with the channel"
     );
 }
 
