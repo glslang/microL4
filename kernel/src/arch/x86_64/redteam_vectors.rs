@@ -19,21 +19,27 @@
 //!   `l4core::apic::needs_eoi`, `docs/redteam/m10-msi-spurious-vector.md`);
 //!   before it, PPR's class went to 15 and no interrupt was taken again.
 //! - `test=redteam-vector-<v>`, `v` two hex digits below `0x20`, or `nmi`
-//!   for an NMI-mode message: one message, for a record of what the kernel
-//!   does with an exception vector, which panics (no scenario: the
-//!   report, `docs/redteam/m10-brief-7.md`, quotes the runs). With
-//!   `-user` or `-user-cf` after `v`, the message comes while a thread of
-//!   the root task's spins in ring 3, CF clear or set
-//!   (`user/root/src/redteam/vector.rs`).
+//!   for an NMI-mode message: one message on an exception vector, which
+//!   QEMU 8.2 delivers below 16. On an error-code vector (8, 10 to 14) the
+//!   stub sees the vector's ISR bit, EOIs the message and returns (R24's
+//!   hardening, `kernel/src/arch/x86_64/trap.rs`,
+//!   `docs/redteam/m10-msi-exception-vectors.md`), and the test passes;
+//!   `redteam-vector-0d` and `redteam-vector-08` keep two. On any other the
+//!   kernel's handling ends the run, for the record. With `-user` or
+//!   `-user-cf` after `v`, the message comes while a thread of the root
+//!   task's spins in ring 3, CF clear or set
+//!   (`user/root/src/redteam/vector.rs`); `redteam-vector-frame` keeps
+//!   `0d-user-cf`.
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use l4core::irq::{IRQS, Interrupts, Source};
 
 use crate::boot::{RootSpace, start_root_task};
 
+use super::trap::{StubMsis, stub_msis};
 use super::{
-    ExitCode, FACTS, Objects, StaticCell, apic, cpu, exit, hpet, idle, idle_interrupts,
+    ExitCode, FACTS, Objects, StaticCell, apic, cpu, exit, hpet, idle, idle_interrupts, irq,
     set_resume_hook,
 };
 
@@ -209,7 +215,7 @@ fn step() -> ! {
         // unless the message is the timer's own vector.
         0 if new && expected.is_some_and(|v| last == v) && (last != TIMER || s.vector == TIMER) => {
             ctx.source.stop();
-            outcome(ctx, s);
+            outcome(s);
             PHASE.store(1, Ordering::Relaxed);
             arm(ctx, 100);
         }
@@ -266,7 +272,7 @@ fn step() -> ! {
 }
 
 /// What the kernel did with `s`'s message, which has just been handled.
-fn outcome(ctx: &Ctx, s: Step) {
+fn outcome(s: Step) {
     let v = s.vector;
     let isr = apic::in_service(v);
     match v {
@@ -317,18 +323,31 @@ fn outcome(ctx: &Ctx, s: Step) {
 /// HPET main-counter ticks from arming to a message that must land while
 /// the root task's spinner runs: two seconds at QEMU's 100 MHz.
 const USER_TICKS: u64 = 200_000_000;
+/// Timer ticks (100 Hz) the `-user` variant waits, once the stub took the
+/// message, for a fault the kernel might still send the root task.
+const SETTLE_TICKS: u64 = 20;
+/// Timer ticks the `-user` variant waits for the message at all.
+const USER_DEADLINE_TICKS: u64 = 500;
+
+/// The vector `test=redteam-vector-<v>` sent, whether `-cf` asked for CF
+/// set, and, for `-user`, the tick its hook first ran and the tick it saw
+/// the stub's MSI (0 before each).
+static VECTOR: AtomicU8 = AtomicU8::new(0);
+static WANT_CF: AtomicBool = AtomicBool::new(false);
+static FIRST_TICK: AtomicU64 = AtomicU64::new(0);
+static MSI_TICK: AtomicU64 = AtomicU64::new(0);
 
 /// `test=redteam-vector-<v>`: one message on exception vector `v` (two hex
 /// digits below `0x20`), or `nmi` for an NMI-mode message, taken in the
-/// idle loop; the kernel's handling of it ends the run. With `-user`, or
-/// `-user-cf`, after the vector: the message is sent two seconds after
-/// the root task starts, whose `test=redteam-vector-*` spins a thread in
-/// ring 3, with CF set for `-cf` (`user/root/src/redteam/vector.rs`), so
-/// that it lands while that thread runs.
+/// idle loop. With `-user`, or `-user-cf`, after the vector: the message is
+/// sent two seconds after the root task starts, whose
+/// `test=redteam-vector-*` spins a thread in ring 3, with CF set for `-cf`
+/// (`user/root/src/redteam/vector.rs`), so that it lands while that thread
+/// runs.
 pub fn test_redteam_vector(which: &str, root: &'static RootSpace) -> ! {
-    let (which, user) = match which.split_once("-user") {
-        Some((v, _)) => (v, true),
-        None => (which, false),
+    let (which, user, cf) = match which.split_once("-user") {
+        Some((v, rest)) => (v, true, rest == "-cf"),
+        None => (which, false, false),
     };
     let (data, what) = match which {
         "nmi" => (NMI, "an NMI-mode message"),
@@ -339,12 +358,15 @@ pub fn test_redteam_vector(which: &str, root: &'static RootSpace) -> ! {
             )),
         },
     };
+    VECTOR.store(data as u8, Ordering::Relaxed);
+    WANT_CF.store(cf, Ordering::Relaxed);
     let ctx = context();
     if user {
         kprintln!(
             "redteam-vectors: {what}, data {data:#x}, to {:#x} by FSB in two seconds, while a thread runs in ring 3",
             ctx.address
         );
+        irq::set_tick_hook(user_tick);
         ctx.source.fire_fsb(ctx.address, data, USER_TICKS);
         start_root_task(root)
     }
@@ -358,10 +380,49 @@ pub fn test_redteam_vector(which: &str, root: &'static RootSpace) -> ! {
     idle()
 }
 
-/// The hook of `test=redteam-vector-<v>`: any interrupt but a tick means
-/// the message arrived as one; the deadline, that it never came.
+/// Checks what an error-code stub saw of the message: the vector sent,
+/// from `ring` (with CF as `-cf` asked, from ring 3), and its ISR bit
+/// clear since. Fails the test otherwise.
+fn stub_took(m: StubMsis, ring: u64) {
+    let v = VECTOR.load(Ordering::Relaxed);
+    let cf = m.rflags & 1;
+    if m.count != 1 || m.vector != v {
+        fail(format_args!(
+            "the stubs EOI'd {} messages, the last on {:#04x}, not one on {v:#04x}",
+            m.count, m.vector
+        ))
+    }
+    if m.cs & 3 != ring || (ring == 3 && cf != u64::from(WANT_CF.load(Ordering::Relaxed))) {
+        fail(format_args!(
+            "vector {v:#04x}'s MSI interrupted CS {:#x}, RFLAGS {:#x}: not ring {ring} as the test set up",
+            m.cs, m.rflags
+        ))
+    }
+    if apic::in_service(v) {
+        fail(format_args!(
+            "vector {v:#04x} still in service after its stub, PPR {:#x}",
+            apic::processor_priority()
+        ))
+    }
+    kprintln!(
+        "redteam-vectors: ok   vector {v:#04x} came as an MSI from ring {ring}, CF {cf} (rip {:#x}): its stub saw the ISR bit set, EOI'd it and returned, the frame unread; ISR clear, ESR {:#x}",
+        m.rip,
+        apic::read_esr().0
+    );
+}
+
+/// The hook of `test=redteam-vector-<v>`: once an error-code stub took the
+/// message, the next tick runs this and the test passes; any interrupt but
+/// a tick means the message arrived as one, and the deadline that it never
+/// came, both for the record.
 fn single() -> ! {
     let ctx = CTX.get().expect("redteam-vectors' context");
+    if let Some(m) = stub_msis() {
+        ctx.source.stop();
+        stub_took(m, 0);
+        kprintln!("TEST PASS");
+        exit(ExitCode::Success)
+    }
     let (count, last) = idle_interrupts();
     if count > SEEN.load(Ordering::Relaxed) && last != TIMER {
         ctx.source.stop();
@@ -381,4 +442,44 @@ fn single() -> ! {
         exit(ExitCode::Success)
     }
     idle()
+}
+
+/// The tick hook of `test=redteam-vector-<v>-user[-cf]`: once an error-code
+/// stub took the message, from the spinner in ring 3, and
+/// [`SETTLE_TICKS`] more ticks passed with no fault sent to the root task
+/// (whose `recv` fails the test on any), the test passes. A kernel that
+/// misreads the frame panics or faults the spinner instead.
+fn user_tick(n: u64) {
+    let first = match FIRST_TICK.load(Ordering::Relaxed) {
+        0 => {
+            FIRST_TICK.store(n, Ordering::Relaxed);
+            n
+        }
+        t => t,
+    };
+    let Some(m) = stub_msis() else {
+        if n - first > USER_DEADLINE_TICKS {
+            fail(format_args!(
+                "no MSI reached an error-code stub in {USER_DEADLINE_TICKS} ticks"
+            ))
+        }
+        return;
+    };
+    let saw = match MSI_TICK.load(Ordering::Relaxed) {
+        0 => {
+            CTX.get().expect("redteam-vectors' context").source.stop();
+            MSI_TICK.store(n, Ordering::Relaxed);
+            n
+        }
+        t => t,
+    };
+    if n - saw < SETTLE_TICKS {
+        return;
+    }
+    stub_took(m, 3);
+    kprintln!(
+        "redteam-vectors: ok   no fault reached the root task in the {SETTLE_TICKS} ticks after"
+    );
+    kprintln!("TEST PASS");
+    exit(ExitCode::Success)
 }

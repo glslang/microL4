@@ -4,10 +4,12 @@
 //! MSI on exception vector `v` two seconds after boot, then starts the
 //! root task): a thread spins in ring 3 with CF clear, or set with `-cf`,
 //! the root task its fault handler, so that the message lands while it
-//! runs. Root prints the fault it gets, if any, and the thread's registers
-//! then, for the record in `docs/redteam/m10-msi-exception-vectors.md`: a
-//! fault is the kernel blaming the thread for an interrupt; a kernel panic
-//! ends the run instead.
+//! runs. On an error-code vector the stub EOIs the message and the thread
+//! runs on (R24's hardening), and the kernel's tick hook ends the run once
+//! it has seen that. Any fault that reaches root is the kernel blaming the
+//! thread for an interrupt, as it did before the hardening
+//! (`docs/redteam/m10-msi-exception-vectors.md`): root prints it with the
+//! thread's registers and fails.
 
 use core::arch::global_asm;
 
@@ -51,7 +53,7 @@ pub fn run(bi: &BootInfo, name: &str) -> ! {
         rtv_spin_cf0 as *const () as u64
     };
     println!(
-        "redteam: vector: thread {tcb} spins in ring 3 at {entry:#x} with CF {}, the root task its fault handler",
+        "redteam: vector: thread {tcb} spins in ring 3 at {entry:#x} with CF {}, the root task its fault handler; the kernel ends the run",
         u8::from(cf)
     );
     start(ipc, tcb, entry, STACKS[0].top() - 72, [0; 3]);
@@ -67,13 +69,11 @@ pub fn run(bi: &BootInfo, name: &str) -> ! {
     };
     let regs = tcb_read_registers(Some(ipc), tcb, true, USER_REGS)
         .unwrap_or_else(|e| fail!("redteam: vector: reading the spinner's registers: {e}"));
-    println!(
-        "redteam: vector: the spinner got fault label {}: MR0 to MR4 {a:#x} {b:#x} {c:#x} {d:#x} {e:#x}; its rip {:#x}, rsp {:#x}, rflags {:#x}",
+    fail!(
+        "redteam: vector: the spinner got fault label {}: MR0 to MR4 {a:#x} {b:#x} {c:#x} {d:#x} {e:#x}; its rip {:#x}, rsp {:#x}, rflags {:#x}: the kernel blamed it for an interrupt",
         r.msg.info.label(),
         regs.get(UserReg::Rip),
         regs.get(UserReg::Rsp),
         regs.get(UserReg::Rflags)
-    );
-    println!("TEST PASS");
-    libsys::debug_halt(0)
+    )
 }
