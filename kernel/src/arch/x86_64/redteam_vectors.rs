@@ -15,11 +15,9 @@
 //!   `0x22` and an ExtINT one. After each it checks what the kernel did
 //!   (the vector's ISR bit, the IRQ table's stale count) and that a timer
 //!   tick still arrives. An MSI on `0xFF` sets its ISR bit, which the
-//!   kernel never clears (`l4core::apic::needs_eoi`: the spurious vector
-//!   gets no EOI), so PPR's class goes to 15 and no interrupt is taken
-//!   again: the test records that (the accepted behaviour, R3;
-//!   `docs/redteam/m10-msi-spurious-vector.md`), then writes the EOI
-//!   itself so that it can go on.
+//!   interrupt path now sees and EOIs (R23's hardening,
+//!   `l4core::apic::needs_eoi`, `docs/redteam/m10-msi-spurious-vector.md`);
+//!   before it, PPR's class went to 15 and no interrupt was taken again.
 //! - `test=redteam-vector-<v>`, `v` two hex digits below `0x20`, or `nmi`
 //!   for an NMI-mode message: one message, for a record of what the kernel
 //!   does with an exception vector, which panics (no scenario: the
@@ -272,38 +270,18 @@ fn outcome(ctx: &Ctx, s: Step) {
     let v = s.vector;
     let isr = apic::in_service(v);
     match v {
-        0xFF => {
-            // The accepted behaviour (R3): the spurious vector gets no EOI,
-            // but a message on it set its ISR bit, so PPR's class is 15 and
-            // nothing more is taken. Shown by a tick held in IRR.
-            let ppr = apic::processor_priority();
-            if !isr || ppr & 0xF0 != 0xF0 {
-                fail(format_args!(
-                    "{}: ISR bit {isr}, PPR {ppr:#x}: the kernel EOI'd it",
-                    s.what
-                ))
-            }
-            let until = cpu::rdtsc() + ctx.tsc_hz / 1000 * 30;
-            while cpu::rdtsc() < until {
-                core::hint::spin_loop();
-            }
-            let held = apic::requested(TIMER);
-            if !held {
-                fail(format_args!(
-                    "{}: no timer tick pending after 30 ms with ISR 0xff set",
-                    s.what
-                ))
-            }
-            kprintln!(
-                "redteam-vectors: ok   {} (0xff): no EOI, so its ISR bit stays set, PPR {ppr:#x} holds back every vector, and a tick waits in IRR after 30 ms: accepted (R3)",
-                s.what
-            );
-            // So that the test can go on: the EOI the kernel never writes.
-            apic::eoi();
-            if apic::in_service(0xFF) {
-                fail(format_args!("ISR bit 0xff still set after an EOI"))
-            }
-        }
+        // R23, hardened: a message on the spurious vector set its ISR bit,
+        // so the interrupt path EOI'd it (`l4core::apic::needs_eoi`); a
+        // real spurious interrupt sets none and still gets no EOI.
+        0xFF if isr => fail(format_args!(
+            "{} (0xff): still in service after the interrupt path, so PPR {:#x} holds back every vector: the kernel did not EOI it",
+            s.what,
+            apic::processor_priority()
+        )),
+        0xFF => kprintln!(
+            "redteam-vectors: ok   {} (0xff): its ISR bit was set, so the kernel EOI'd it, and nothing is held back",
+            s.what
+        ),
         _ if isr => fail(format_args!(
             "{} (vector {v:#04x}): still in service after the interrupt path",
             s.what

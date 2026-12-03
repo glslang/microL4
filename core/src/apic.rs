@@ -256,16 +256,19 @@ pub const fn preempt_irr_mask(word: usize) -> u32 {
 
 /// Whether the interrupt path writes EOI for `vector`, given whether its
 /// ISR bit is set (`docs/design.md`, "Vector map" and the invariant "Every
-/// fixed interrupt is EOI'd exactly once"): always for `0x30`-`0xFE`, for
-/// the PIC's `0x20`-`0x2F` only when the bit is set (an injected MSI; a
-/// masked 8259's spurious IRQ 7 or 15 sets none), never for the spurious
-/// vector `0xFF`, whose delivery sets no ISR bit. Exceptions never reach
+/// fixed interrupt is EOI'd exactly once"): always for `0x30`-`0xFE`, and
+/// for the PIC's `0x20`-`0x2F` and the spurious vector `0xFF` only when the
+/// bit is set. A masked 8259's spurious IRQ 7 or 15 and a real spurious
+/// interrupt set none; an MSI on one of these vectors, which a driver with
+/// MSI power can send, sets it, and without its EOI PPR would hold back
+/// every vector of its class and below for good, all of them for `0xFF`
+/// (R23, `docs/redteam/m10-msi-spurious-vector.md`). Exceptions never reach
 /// the interrupt path.
 pub const fn needs_eoi(vector: u8, in_service: bool) -> bool {
     match trap::kind(vector) {
-        Kind::Pic { .. } => in_service,
+        Kind::Pic { .. } | Kind::Spurious => in_service,
         Kind::Device { .. } | Kind::Ipi | Kind::Timer | Kind::ApicError => true,
-        Kind::Spurious | Kind::Exception | Kind::Fatal | Kind::CannotOccur => false,
+        Kind::Exception | Kind::Fatal | Kind::CannotOccur => false,
     }
 }
 
@@ -535,7 +538,8 @@ mod tests {
                 0x00..=0x1F => assert!(!with && !without, "{v:#x}"),
                 0x20..=0x2F => assert!(with && !without, "{v:#x}"),
                 0x30..=0xFE => assert!(with && without, "{v:#x}"),
-                0xFF => assert!(!with && !without, "{v:#x}"),
+                // R23: EOI'd only if an MSI set its ISR bit.
+                0xFF => assert!(with && !without, "{v:#x}"),
             }
         }
     }

@@ -3,10 +3,9 @@
 # delivery as a driver that can program MSI could (R3), each taken in the
 # idle loop. The PIC's, a free device vector, the IPI range, the timer's and
 # the APIC error vector are handled and EOI'd, and a tick follows each. An
-# MSI on the spurious vector 0xff sets its ISR bit, which the kernel never
-# clears, so PPR holds back every vector: recorded as accepted (R3,
-# docs/redteam/m10-msi-spurious-vector.md), and the test writes the EOI
-# itself to go on.
+# MSI on the spurious vector 0xff sets its ISR bit, which the kernel now
+# sees and EOIs (R23's hardening, docs/redteam/m10-msi-spurious-vector.md);
+# before it, PPR held back every vector for good.
 cmdline: test=redteam-vectors
 qemu_args: -global hpet.msi=on
 exit: success
@@ -19,7 +18,7 @@ expect: redteam-vectors: ok   the first IPI vector (0xf0, fixed)
 expect: redteam-vectors: ok   the last IPI vector (0xfc, fixed)
 expect: redteam-vectors: ok   the timer's vector (0xfd, fixed)
 expect: redteam-vectors: ok   the APIC error vector (0xfe, fixed)
-expect: redteam-vectors: ok   the spurious vector (0xff): no EOI, so its ISR bit stays set
+expect: redteam-vectors: ok   the spurious vector (0xff): its ISR bit was set, so the kernel EOI'd it
 expect: redteam-vectors: ok   a timer tick arrived after the spurious vector
 expect: redteam-vectors: ok   a lowest-priority message on the PIC's line 2 (0x22, lowest priority)
 expect: redteam-vectors: ok   an ExtINT message
