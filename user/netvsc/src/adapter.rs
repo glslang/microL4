@@ -33,10 +33,18 @@
 //! guest-to-host half, then its monitor trigger if the offer has one,
 //! else `SignalEvent`). After a batch of the inbound ring it signals the
 //! host if the host waits for room that it now has.
+//!
+//! **The channel gone.** A `SignalEvent` the host refuses, or one that
+//! fails because `vmbus` revoked netvsc's capability when the host
+//! rescinded the channel, means the channel is gone: netvsc says so once,
+//! never touches the rings or the host again, and drops what `net` sends,
+//! counted; `Stats` still answers (R25,
+//! `docs/redteam/m10-netvsc-rescind-panic.md`).
 
 use core::fmt;
 use core::sync::atomic::Ordering::SeqCst;
 
+use libsys::Error;
 use libsys::frames::{Driver, Link, Mac, PushError};
 use libsys::mem::{self, Memory, Part};
 use libsys::proto::{NdisVersion, NetvscStats, NvspVersion, VmbusAttach};
@@ -136,7 +144,9 @@ pub enum Why {
     Mac(Mac),
 }
 
-/// Why netvsc cannot go on: [`crate::run`] panics with it.
+/// Why netvsc cannot go on: [`crate::run`] panics with it, but for
+/// [`Failure::Signal`] and [`Failure::Revoked`], which mean the channel is
+/// gone and stop netvsc quietly instead ([`Adapter::gone`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// The host took none of NVSP 5, 4 and 2.
@@ -145,9 +155,20 @@ pub enum Failure {
     Refused(Step, Why),
     /// `SignalEvent` failed: the hypervisor's status.
     Signal { connection: u32, status: Status },
+    /// `SignalEvent` failed as an invocation: `vmbus` revoked the
+    /// capability, on a rescind of the channel.
+    Revoked { connection: u32, error: Error },
     /// With `netvsc.mnf=1`, an offer's monitor trigger past monitor page
     /// 2's 128, which FreeBSD refuses too.
     Trigger(u8),
+}
+
+impl Failure {
+    /// Whether the failure means the channel is gone: a failed
+    /// `SignalEvent`, refused or revoked.
+    pub const fn channel_gone(&self) -> bool {
+        matches!(self, Failure::Signal { .. } | Failure::Revoked { .. })
+    }
 }
 
 impl fmt::Display for Failure {
@@ -173,6 +194,9 @@ impl fmt::Display for Failure {
                     f,
                     "netvsc: SignalEvent on connection {connection}: {status}"
                 )
+            }
+            Failure::Revoked { connection, error } => {
+                write!(f, "netvsc: SignalEvent on connection {connection}: {error}")
             }
             Failure::Trigger(t) => write!(
                 f,
@@ -215,6 +239,10 @@ pub enum Note {
     /// counted as ignored`: the first send completion whose status is not
     /// success, printed once.
     SendFailed(Option<u32>),
+    /// `netvsc: SignalEvent on connection <c>: <why>; the channel is gone:
+    /// stopping, and dropping what net sends`: a failed `SignalEvent`
+    /// ([`Failure::channel_gone`]), printed once.
+    Gone(Failure),
 }
 
 const fn up_down(up: bool) -> &'static str {
@@ -259,6 +287,10 @@ impl fmt::Display for Note {
             ),
             Note::SendFailed(None) => f.write_str(
                 "netvsc: the host failed a send (a completion that is no RNDIS_ACK); further failures are counted as ignored",
+            ),
+            Note::Gone(why) => write!(
+                f,
+                "{why}; the channel is gone: stopping, and dropping what net sends"
             ),
         }
     }
@@ -356,6 +388,8 @@ struct State<Q> {
     send_failed: bool,
     stats: NetvscStats,
     failure: Option<Failure>,
+    /// The failed `SignalEvent` that stopped netvsc quietly.
+    gone: Option<Failure>,
 }
 
 /// netvsc: its channel frame `M`, the monitor window, and the frame
@@ -425,6 +459,7 @@ impl<M: Memory, Q: Memory> Adapter<M, Q> {
                 send_failed: false,
                 stats: NetvscStats::default(),
                 failure: None,
+                gone: None,
             },
             channel,
             mnf,
@@ -441,7 +476,8 @@ impl<M: Memory, Q: Memory> Adapter<M, Q> {
     /// `FRAMES` or both). Drains the inbound ring, answers what waits and
     /// moves the setup on; takes the receive buffers `net` handed back and
     /// sends what `TX_FILLED` holds. Returns whether to signal `net`. Once
-    /// it fails it does nothing more and returns the same failure.
+    /// it fails it does nothing more and returns the same failure; once the
+    /// channel is gone it only drops what `TX_FILLED` holds.
     pub fn on_signal(&mut self, bits: u64, host: &mut impl Signal) -> Result<bool, Failure> {
         self.run(bits, host)
     }
@@ -479,6 +515,12 @@ impl<M: Memory, Q: Memory> Adapter<M, Q> {
     /// The failure netvsc stopped at, if any.
     pub fn failed(&self) -> Option<Failure> {
         self.s.failure
+    }
+
+    /// The failed `SignalEvent` after which netvsc stopped quietly, the
+    /// channel gone, if any.
+    pub fn gone(&self) -> Option<Failure> {
+        self.s.gone
     }
 
     /// The MAC, once the host gave it.
@@ -528,11 +570,34 @@ impl<Q: Memory> State<Q> {
         if let Some(e) = self.failure {
             return Err(e);
         }
-        let r = self.work(f, bits, host);
-        if let Err(e) = r {
-            self.failure = Some(e);
+        if self.gone.is_some() {
+            return Ok(self.discard());
         }
-        r
+        match self.work(f, bits, host) {
+            Err(e) if e.channel_gone() => {
+                self.gone = Some(e);
+                self.note(Note::Gone(e));
+                Ok(self.discard())
+            }
+            Err(e) => {
+                self.failure = Some(e);
+                Err(e)
+            }
+            ok => ok,
+        }
+    }
+
+    /// The channel is gone: drops every frame `TX_FILLED` holds, counted,
+    /// and touches neither ring nor the host. Returns whether to signal
+    /// `net`.
+    fn discard(&mut self) -> bool {
+        if !self.linked() {
+            return false;
+        }
+        while self.queues.take_tx_with(|_| ()).is_some() {
+            self.stats.gone += 1;
+        }
+        self.queues.end_batch()
     }
 
     fn work<M: Memory>(
@@ -605,7 +670,12 @@ impl<Q: Memory> State<Q> {
                 return Ok(());
             }
         }
-        let status = host.signal_event(a.connection);
+        let status = host
+            .signal_event(a.connection)
+            .map_err(|error| Failure::Revoked {
+                connection: a.connection,
+                error,
+            })?;
         if !status.is_success() {
             return Err(Failure::Signal {
                 connection: a.connection,
@@ -832,7 +902,16 @@ impl<Q: Memory> State<Q> {
             let size = (rndis::PACKET_HEADER + n) as u32;
             let m = nvs::rndis(nvs::MTYPE_DATA, s, size);
             let x = xid::send(s);
-            if !self.write(f, host, kind::INBAND, FLAG_COMPLETION, x, &[], &m)? {
+            let written = self
+                .write(f, host, kind::INBAND, FLAG_COMPLETION, x, &[], &m)
+                .inspect_err(|e| {
+                    // Taken, but the host was never told: lost with the
+                    // channel.
+                    if e.channel_gone() {
+                        self.stats.gone += 1;
+                    }
+                })?;
+            if !written {
                 // Only a ring the host broke since the check: the frame
                 // goes with it.
                 break;

@@ -646,6 +646,7 @@ mod tests {
             skipped: 0,
             ignored: 1,
             bad_entries: 0,
+            gone: 0,
         }
     }
 
@@ -692,11 +693,11 @@ mod tests {
             ", 0 dropped for no buffer,",
             ", 0 broken packets,",
             ", 0 packets skipped,",
-            ", 0 bad queue entries",
+            ", 0 bad queue entries,",
         ] {
             assert!(n.contains(want), "{n} has no {want:?}");
         }
-        assert!(n.ends_with(", 0 bad queue entries"), "{n}");
+        assert!(n.ends_with(", 0 frames lost with the channel"), "{n}");
         let net = NetLine(hyperv_report()).to_string();
         // The two the scenarios expect, in the order they come.
         let pings = net.find(", 4 ICMP echo requests answered,").unwrap();
@@ -786,7 +787,7 @@ mod tests {
             assert_eq!(f.to_string(), text);
         }
         // The replies root asks for on Hyper-V: 9, 15 and 41 words.
-        assert_eq!((VmbusStats::WORDS, NetvscStats::WORDS), (9, 15));
+        assert_eq!((VmbusStats::WORDS, NetvscStats::WORDS), (9, 16));
     }
 
     #[test]

@@ -268,6 +268,9 @@ stats! {
         ignored,
         /// MR14: bad frame-queue entries ([`crate::frames::Counters::bad`]).
         bad_entries,
+        /// MR15: frames from `TX_FILLED` lost with the channel: the one
+        /// whose `SignalEvent` failed, and every one after, dropped.
+        gone,
     }
 }
 
@@ -276,7 +279,7 @@ impl fmt::Display for NetvscStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "NVSP {}, NDIS {}, {} receive-buffer packets, {} frames received, {} dropped for no buffer, {} acknowledgements sent, {} acknowledgements waiting, {} frames sent, {} sections in flight at most, {} send completions, {} status indications, {} broken packets, {} packets skipped, {} ignored messages, {} bad queue entries",
+            "NVSP {}, NDIS {}, {} receive-buffer packets, {} frames received, {} dropped for no buffer, {} acknowledgements sent, {} acknowledgements waiting, {} frames sent, {} sections in flight at most, {} send completions, {} status indications, {} broken packets, {} packets skipped, {} ignored messages, {} bad queue entries, {} frames lost with the channel",
             NvspVersion(low(self.nvsp)),
             NdisVersion(low(self.ndis)),
             self.rxbuf_packets,
@@ -291,7 +294,8 @@ impl fmt::Display for NetvscStats {
             self.broken,
             self.skipped,
             self.ignored,
-            self.bad_entries
+            self.bad_entries,
+            self.gone
         )
     }
 }
@@ -396,7 +400,7 @@ mod tests {
         assert_eq!(s.to_words(), w);
         let w = counting::<{ NetvscStats::WORDS }>();
         let s = NetvscStats::from_words(w);
-        assert_eq!((s.nvsp, s.bad_entries), (100, 114));
+        assert_eq!((s.nvsp, s.bad_entries, s.gone), (100, 114, 115));
         assert_eq!(s.to_words(), w);
         // Every reply fits one message, past MR3 in the IPC buffers.
         assert_eq!(
@@ -406,7 +410,7 @@ mod tests {
                 NetvscStats::WORDS,
                 VmbusAttach::WORDS
             ],
-            [9, 9, 15, 8]
+            [9, 9, 16, 8]
         );
     }
 
@@ -494,7 +498,9 @@ mod tests {
         };
         let t = format!("{s}");
         assert!(t.starts_with("NVSP 5, NDIS 6.30, 0 receive-buffer packets, 104 frames received,"));
-        assert!(t.ends_with(", 0 ignored messages, 0 bad queue entries"));
+        assert!(t.ends_with(
+            ", 0 ignored messages, 0 bad queue entries, 0 frames lost with the channel"
+        ));
         assert!(t.contains(", 103 frames sent,"));
     }
 

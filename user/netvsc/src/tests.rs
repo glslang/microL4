@@ -57,11 +57,13 @@ impl vmbus::Hypervisor for Hyp<'_, '_> {
     }
 }
 
-/// What vmbus does to the rest of the system: its signals to netvsc.
+/// What vmbus does to the rest of the system: its signals to netvsc, and
+/// whether it revoked netvsc's capability (a rescind).
 #[derive(Default)]
 struct Sys {
     netvsc: bool,
     mints: Vec<u64>,
+    revoked: bool,
 }
 
 impl vmbus::System for Sys {
@@ -72,26 +74,37 @@ impl vmbus::System for Sys {
     fn mint(&mut self, data: u64) {
         self.mints.push(data);
     }
-    fn revoke(&mut self) {}
+    fn revoke(&mut self) {
+        self.revoked = true;
+    }
     fn back_off(&mut self, _ms: u32) {}
 }
 
 /// netvsc's restricted capability, on the mock host, which fails a test
-/// that signals another connection.
+/// that signals another connection: `status` refuses every signal, and
+/// once vmbus revoked it (`revoked`) the slot is empty, so the kernel
+/// refuses the invocation.
 struct Cap<'a, 'm> {
     host: &'a mut Host<'m>,
     cap: Restriction,
     signals: &'a mut u64,
     status: Status,
+    revoked: bool,
 }
 
+/// The kernel's answer to an invocation of an empty slot.
+const EMPTY_SLOT: libsys::Error = libsys::Error::Kernel(libsys::SyscallError::InvalidCapability(0));
+
 impl Signal for Cap<'_, '_> {
-    fn signal_event(&mut self, connection: u32) -> Status {
+    fn signal_event(&mut self, connection: u32) -> Result<Status, libsys::Error> {
         *self.signals += 1;
-        if !self.status.is_success() {
-            return self.status;
+        if self.revoked {
+            return Err(EMPTY_SLOT);
         }
-        self.host.signal_restricted(self.cap, connection, 0)
+        if !self.status.is_success() {
+            return Ok(self.status);
+        }
+        Ok(self.host.signal_restricted(self.cap, connection, 0))
     }
 }
 
@@ -208,6 +221,7 @@ impl<'m> Rig<'m> {
             cap,
             signals: &mut self.signals,
             status: self.signal_status,
+            revoked: self.sys.revoked,
         });
         self.took(r.map(|()| false));
         self.run();
@@ -246,6 +260,7 @@ impl<'m> Rig<'m> {
                     cap,
                     signals: &mut self.signals,
                     status: self.signal_status,
+                    revoked: self.sys.revoked,
                 },
             );
             self.took(r);

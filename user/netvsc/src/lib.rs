@@ -190,10 +190,11 @@ impl Start {
 /// allows: on the target `libsys::hyperv::signal_event`, in the tests the
 /// mock host's, which fails a test that signals another connection.
 pub trait Signal {
-    /// `Hypervisor_SignalEvent(connection, 0)`: the host's status. A
-    /// failed invocation is a panic in the implementation, since netvsc
-    /// signals only the connection its capability names.
-    fn signal_event(&mut self, connection: u32) -> Status;
+    /// `Hypervisor_SignalEvent(connection, 0)`: the host's status, or the
+    /// invocation's error. netvsc signals only the connection its
+    /// capability names, so an error means `vmbus` revoked the capability
+    /// on a rescind of the channel ([`Failure::Revoked`]).
+    fn signal_event(&mut self, connection: u32) -> Result<Status, libsys::Error>;
 }
 
 /// A request on endpoint NS: only `Stats` (`0x170`), with no words, from
