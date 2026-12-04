@@ -1,0 +1,23 @@
+# M11 done-when: TLB shootdown (user/root/src/smp/shootdown.rs). Reader R,
+# pinned to core 1 with the root task's fault endpoint, reads a page in a
+# loop and counts its reads. Once Frame_Unmap returns on core 0, R may
+# finish at most the read it had started: its next one faults to the root
+# task, and a poisoned frame A shows that no read after the unmap found
+# A. Then 200 remaps between frames A and B: after each Frame_Map returns
+# R must find the new frame's value and never the old one. Last, with the
+# page under a page table of its own, PageTable_Unmap must make R's next
+# read fault. One core would have no stale TLB on another core to miss.
+cmdline: test=smp-shootdown
+smp: 4
+timeout: 60
+forbid: KERNEL PANIC
+forbid: TEST FAIL
+expect: root: cmdline "test=smp-shootdown"
+expect: smp-shootdown: 4 cores; the root task runs on core 0
+expect: smp-shootdown: R, pinned to core 1
+expect: smp-shootdown: ok   Frame_Unmap: R's next read faulted
+expect: smp-shootdown: ok   Frame_Map of frame B and the fault's reply
+expect: smp-shootdown: ok   200 remaps to the other frame
+expect: smp-shootdown: ok   PageTable_Unmap: R's next read faulted
+expect: TEST PASS
+exit: success

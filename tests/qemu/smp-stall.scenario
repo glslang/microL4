@@ -1,0 +1,29 @@
+# M11 done-when: operations on a thread running on another core
+# (user/root/src/smp/stall.rs). S spins in ring 3 on core 1, counting in
+# r14 and storing the count on every pass. From core 0 the root task reads
+# S's registers while it runs (rip inside the loop, r14 between the counts
+# before and after), suspends it and checks that the counter stays where
+# TCB_ReadRegisters' suspend or TCB_Suspend left it, rewrites its
+# registers while it runs so that a second loop takes over, moves it round
+# cores 2, 3 and 1 with TCB_SetAffinity while it runs (it must run on each
+# core's processor), and moves itself to cores 1, 2, 3 and back to 0,
+# suspending S from core 2. One core never has S running while the root
+# task acts on it.
+cmdline: test=smp-stall
+smp: 4
+timeout: 60
+forbid: KERNEL PANIC
+forbid: TEST FAIL
+expect: root: cmdline "test=smp-stall"
+expect: smp-stall: 4 cores; the root task runs on core 0
+expect: smp-stall: S spins in ring 3 on core 1
+expect: smp-stall: ok   50 TCB_ReadRegisters of S while it ran on core 1
+expect: smp-stall: ok   TCB_ReadRegisters with suspend: the counter stopped
+expect: smp-stall: ok   10 TCB_Suspend of S running on core 1
+expect: smp-stall: ok   TCB_WriteRegisters of S running on core 1
+expect: smp-stall: ok   12 TCB_SetAffinity of S while it ran
+expect: smp-stall: ok   the root task, on core 2, suspended S on core 1
+expect: smp-stall: ok   the root task moved itself to cores 1, 2, 3 and 0
+expect: smp-stall: ok   TCB_Suspend from core 0 after the moves
+expect: TEST PASS
+exit: success

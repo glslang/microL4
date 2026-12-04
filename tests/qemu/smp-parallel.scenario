@@ -1,0 +1,21 @@
+# M11 done-when: threads pinned to four cores run in parallel
+# (user/root/src/smp/parallel.rs). The root task on core 0 and P1 to P3,
+# pinned to cores 1 to 3 with TCB_SetAffinity, pass a token round a ring
+# in shared memory 10,000 times, each spinning in ring 3 for its turn
+# with no system call. One core switches between spinning threads only
+# at its 100 Hz tick, so it would take 400 s for the 40,000 steps; the
+# test fails unless they take under a tenth of that, each thread took its
+# 10,000 turns, and the four ran on four processors (cpuid's APIC IDs)
+# that stayed the same throughout.
+cmdline: test=smp-parallel
+smp: 4
+timeout: 60
+forbid: KERNEL PANIC
+forbid: TEST FAIL
+expect: root: cmdline "test=smp-parallel"
+expect: smp-parallel: 4 cores; the root task runs on core 0
+expect: smp-parallel: a token goes round 10000 times
+expect: smp-parallel: 40000 of 40000 steps in
+expect: smp-parallel: the four threads ran at once on four processors
+expect: TEST PASS
+exit: success

@@ -1,0 +1,22 @@
+# M11 done-when: FP state and FS/GS bases follow threads between cores
+# (user/root/src/smp/fpu.rs). Workers X0 to X3 each load XMM0 to XMM15,
+# ST0, ST1, MXCSR and FCW values of their own and get FS and GS bases of
+# their own over marker words, then check them without a system call in a
+# loop, publishing their processor (cpuid) after each check. The root task
+# moves them 240 times round cores 1 to 3 with TCB_SetAffinity, four
+# workers on three cores, and after each move waits for the moved worker
+# to check twice on its new core's processor; every 30 moves it moves
+# itself to another core and back, checking its own x87, SSE and FS
+# marker. At the end each worker's TCB must hold its own FS and GS bases.
+cmdline: test=smp-fpu
+smp: 4
+timeout: 60
+forbid: KERNEL PANIC
+forbid: TEST FAIL
+expect: root: cmdline "test=smp-fpu"
+expect: smp-fpu: 4 cores; the root task runs on core 0
+expect: smp-fpu: X0 to X3, each with x87, SSE, FS and GS values of its own
+expect: smp-fpu: ok   240 moves of X0 to X3 round cores 1 to 3
+expect: smp-fpu: ok   each worker, stopped, has its own FS and GS bases in its TCB
+expect: TEST PASS
+exit: success

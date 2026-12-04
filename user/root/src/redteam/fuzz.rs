@@ -656,6 +656,30 @@ static L_STACKS: [Stack; WORLDS - 1] = [const { Stack::new() }; WORLDS - 1];
 static FINISHED: [AtomicU64; WORLDS] = [const { AtomicU64::new(0) }; WORLDS];
 static MOVES: [[AtomicU64; 2]; WORLDS] = [const { [const { AtomicU64::new(0) }; 2] }; WORLDS];
 
+/// The kinds of the starting set, each of which must reach `NoError`.
+const COVERED: [Kind; 9] = [
+    Kind::Untyped,
+    Kind::Tcb,
+    Kind::CNode,
+    Kind::Frame,
+    Kind::PageTable,
+    Kind::PageDirectory,
+    Kind::Pdpt,
+    Kind::IrqHandler,
+    Kind::IoPort,
+];
+
+/// On several cores, each world's `NoError`s for [`COVERED`]'s kinds, in
+/// its order: a world makes a quarter of the calls, and a kind it rarely
+/// targets (an IOPort: a few kernel replies in 20,000) may reach `NoError`
+/// in another world only, so W_0 checks them all together.
+static COVERED_OK: [[AtomicU64; COVERED.len()]; WORLDS] =
+    [const { [const { AtomicU64::new(0) }; COVERED.len()] }; WORLDS];
+
+/// A world on several cores fails a kind on its own only past this many
+/// kernel replies to it with none `NoError`.
+const COVERED_ALONE: u64 = 20;
+
 /// Root slots of the objects W remakes every epoch from the arena, and
 /// the ones it keeps.
 struct W {
@@ -1653,20 +1677,20 @@ impl W {
             );
         }
         // Every kind of the starting set reached NoError, and enough calls
-        // did.
-        for k in [
-            Kind::Untyped,
-            Kind::Tcb,
-            Kind::CNode,
-            Kind::Frame,
-            Kind::PageTable,
-            Kind::PageDirectory,
-            Kind::Pdpt,
-            Kind::IrqHandler,
-            Kind::IoPort,
-        ] {
-            if s.outcomes[k as usize][0] == 0 && n >= 10_000 {
-                wfail!("no {} invocation reached NoError", names[k as usize]);
+        // did. On several cores, a world fails a kind alone only if it got
+        // enough kernel replies to it; W_0 checks the worlds together.
+        let smp = SMP.load(Relaxed);
+        for (i, k) in COVERED.into_iter().enumerate() {
+            let row = &s.outcomes[k as usize];
+            let replies: u64 = row[..11].iter().map(|&c| u64::from(c)).sum();
+            if smp {
+                COVERED_OK[self.world][i].store(u64::from(row[0]), Relaxed);
+            }
+            if row[0] == 0 && n >= 10_000 && (!smp || replies >= COVERED_ALONE) {
+                wfail!(
+                    "no {} invocation reached NoError, of {replies} kernel replies",
+                    names[k as usize]
+                );
             }
         }
         if n >= 10_000 && total_ok * 10 < kernel_replies {
@@ -1720,6 +1744,11 @@ impl W {
         let secs_x1000 = ticks * 1000 / self.tsc_hz.max(1);
         if moved == 0 {
             wfail!("smp: no TCB_SetAffinity reached NoError in {replies} kernel replies");
+        }
+        for (i, k) in COVERED.into_iter().enumerate() {
+            if n >= 10_000 && COVERED_OK.iter().all(|w| w[i].load(Relaxed) == 0) {
+                wfail!("smp: no {k:?} invocation reached NoError in any world");
+            }
         }
         out!(
             "redteam: fuzz: smp: {WORLDS} worlds, {n} invocations, {moved} TCB_SetAffinity NoError of {replies} kernel replies, {} a second, no kernel panic",

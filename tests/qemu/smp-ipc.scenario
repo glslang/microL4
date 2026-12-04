@@ -1,0 +1,22 @@
+# M11 done-when: cross-core IPC (user/root/src/smp/ipc.rs). Server S,
+# pinned to core 1, answers the root task on core 0: 1,016 Call/ReplyRecv
+# round trips each of one word, none and a full message, every word of
+# every reply checked against the request it answers. Then C2 on core 2,
+# C3 on core 3 and the root task call S at once, 1,000 one-word round
+# trips each, with S counting each caller's badge; each reply must answer
+# its own request, S must have answered each badge exactly as often as it
+# was called, and the four threads must have run on four processors.
+cmdline: test=smp-ipc
+smp: 4
+timeout: 60
+forbid: KERNEL PANIC
+forbid: TEST FAIL
+expect: root: cmdline "test=smp-ipc"
+expect: smp-ipc: 4 cores; the root task runs on core 0
+expect: smp-ipc: server S pinned to core 1
+expect: smp-ipc: 1016 round trips of 1-word messages between cores 0 and 1, every reply checked
+expect: smp-ipc: 1016 round trips of 0-word messages between cores 0 and 1, every reply checked
+expect: smp-ipc: 1016 round trips of 120-word messages between cores 0 and 1, every reply checked
+expect: smp-ipc: 1000 one-word round trips from each of three cores at once to S on core 1, every reply checked
+expect: TEST PASS
+exit: success
