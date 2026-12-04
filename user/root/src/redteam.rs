@@ -179,6 +179,11 @@ impl Expect {
     }
 }
 
+/// `test=smp-fuzz` (M11): the fuzzer, one world on each of four cores.
+pub(crate) fn fuzz_smp(bi: &'static BootInfo) -> ! {
+    fuzz::run_smp(bi)
+}
+
 /// Runs the named red-team test.
 pub fn run(bi: &'static BootInfo, name: &str) -> ! {
     match name {

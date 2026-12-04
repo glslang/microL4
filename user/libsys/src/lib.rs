@@ -37,6 +37,9 @@
 //!   the [`mem::Regs`] and [`mem::Memory`] traits, which [`mem::Ram`]
 //!   implements on the host for the drivers' tests (M9).
 //! - [`frames`] is the frame queues a network driver and `net` share (M9).
+//! - [`smp`] says how many cores run user threads (M11); [`cpu::apic_id`]
+//!   tells which processor runs the caller, and
+//!   [`invoke::tcb_set_affinity`] moves a thread to another core.
 //!
 //! User programs build for `x86_64-unknown-none`, like the kernel, so
 //! nothing uses SSE (`docs/design.md`, "FP and SIMD"), but with the small
@@ -68,6 +71,7 @@ pub mod notification;
 pub mod objects;
 pub mod output;
 pub mod proto;
+pub mod smp;
 #[cfg(target_os = "none")]
 mod start;
 pub mod syscall;

@@ -408,6 +408,21 @@ pub fn tcb_unbind_notification(tcb: CPtr) -> Result<(), Error> {
     Ok(())
 }
 
+/// `TCB_SetAffinity` (M11): the thread runs on core `core` from now on, 0
+/// to BootInfo's `cores` - 1 ([`crate::smp::cores`]); `RangeError` past
+/// that, the whole word compared. The kernel first stalls the thread if
+/// another core holds it, so its registers, FP state and FS and GS bases
+/// follow it. A runnable thread joins the tail of its new core's queue, or
+/// runs at once on the caller's core if it outranks the caller; on the
+/// caller itself the reply waits for it on its new core, and moving it to
+/// the core it is on is a yield (`docs/abi.md`, "`TCB_SetAffinity`"). A
+/// new TCB's core is the one whose thread retyped it; the root task's is
+/// 0. Needs no IPC buffer.
+pub fn tcb_set_affinity(tcb: CPtr, core: u64) -> Result<(), Error> {
+    invoke(None, tcb, tcb_label::SET_AFFINITY, &[core], &[])?;
+    Ok(())
+}
+
 /// The user register set in `docs/abi.md`'s order ("User register set"),
 /// which `TCB_ReadRegisters` and `TCB_WriteRegisters` use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -27,9 +27,26 @@
 //! invocation from the `n`th on, the first `n` rerun exactly as before),
 //! `fuzz.release=1` (the release kernel: W prints through COM1's IOPort and
 //! ends through the exit port).
+//!
+//! `test=smp-fuzz` (M11, [`run_smp`]) runs [`WORLDS`] of these at once,
+//! world `i` on core `i`: its own W (the root task for world 0, a thread
+//! on `STACKS[i]` with KiB `i` of the root task's IPC buffer frame for the
+//! others), F, L, E, N, C, arena and canaries, and originals of its own
+//! (an MSI, GSI [`GSIS`]`[i]`, the ports from `root::fuzz::IO_BASES[i]`),
+//! so that one world's revokes reach none of another's copies. `fuzz.seed`
+//! is world 0's seed and `fuzz.count` each world's count; F's generator
+//! issues `TCB_SetAffinity` too, so arena threads, and F itself in a
+//! self epoch, move between cores while other worlds use them, and W puts
+//! F back on its core whenever it restarts it. W_0 alone has the PIT and
+//! passes each tick to the other Ws. Each W prints with `core <i>: ` after
+//! `redteam: fuzz: `, one line at a time; W_0 ends the run once every
+//! world is done.
 
 use core::cell::UnsafeCell;
 use core::fmt::Write;
+use core::hint::spin_loop;
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use core::sync::atomic::{AtomicBool, AtomicU64};
 
 use libsys::bootinfo::{
     CAP_INIT_CNODE, CAP_INIT_TCB, CAP_INIT_VSPACE, CAP_IO_PORT_CONTROL, CAP_IRQ_CONTROL,
@@ -40,8 +57,8 @@ use libsys::device::{
 };
 use libsys::invoke::{
     cnode_copy, cnode_mint, cnode_move, cnode_revoke, tcb_bind_notification, tcb_configure,
-    tcb_resume, tcb_set_priority, tcb_set_sched_params, tcb_suspend, tcb_write_registers,
-    untyped_retype,
+    tcb_resume, tcb_set_affinity, tcb_set_priority, tcb_set_sched_params, tcb_suspend,
+    tcb_write_registers, untyped_retype,
 };
 use libsys::output::{IoPort, Polled};
 use libsys::vspace::{self, READ, READ_WRITE, Table, WRITE_BACK};
@@ -49,11 +66,13 @@ use libsys::{
     BootInfo, CPtr, Error, Ipc, IpcBufferFrame, Message, MessageInfo, ObjectAlloc, ObjectType,
     Registers, Rights, Slot, SyscallError, UserReg, cmdline, rdtsc, recv, reply,
 };
-use root::fuzz::{self, Gen, Inv, KINDS, Kind, Model, OUTCOMES, slot};
+use root::fuzz::{
+    self, Gen, IO_BASES, Inv, KINDS, Kind, Model, OUTCOMES, SET_AFFINITY, slot, world_seed,
+};
 use root::process::Plan;
 
 use crate::servers;
-use crate::spawn::{self, STACKS, Thread};
+use crate::spawn::{self, STACKS, Space, Stack, Thread};
 
 // ---------------------------------------------------------------------------
 // Output
@@ -64,25 +83,87 @@ use crate::spawn::{self, STACKS, Thread};
 static mut COM1: CPtr = 0;
 
 fn com1() -> CPtr {
-    // SAFETY: W, the only thread that runs this module's printing, writes
-    // `COM1` once in `run` before anything prints; no other thread reads
-    // it.
+    // SAFETY: the root task writes `COM1` once in `run` or `run_smp`
+    // before anything prints and before any other W starts; after that it
+    // is only read.
     unsafe { COM1 }
 }
 
+/// The worlds of `test=smp-fuzz`, one on each core from 0.
+pub const WORLDS: usize = 4;
+/// Each world's GSI, of which it holds the handler F gets copies of: 5 for
+/// world 0 as in `test=redteam-fuzz`, then GSIs that no device of the
+/// machine raises.
+const GSIS: [u64; WORLDS] = [5, 10, 11, 6];
+
+/// Whether this is `test=smp-fuzz`: set once by `run_smp` before any W but
+/// the root task runs.
+static SMP: AtomicBool = AtomicBool::new(false);
+/// Held while a W prints a line, so that lines from several cores never
+/// mix.
+static PRINTING: AtomicBool = AtomicBool::new(false);
+
+const PREFIXES: [&str; WORLDS] = [
+    "redteam: fuzz: core 0: ",
+    "redteam: fuzz: core 1: ",
+    "redteam: fuzz: core 2: ",
+    "redteam: fuzz: core 3: ",
+];
+
+/// The world of the W this runs on: W_i, for `i` from 1, runs on
+/// `STACKS[i]`, and W_0, the root task, on the root task's own stack.
+fn world() -> usize {
+    let here = 0u8;
+    let at = core::hint::black_box(&here) as *const u8 as u64;
+    (1..WORLDS).find(|&i| STACKS[i].contains(at)).unwrap_or(0)
+}
+
+/// What starts each of the fuzzer's lines: `redteam: fuzz: `, then on
+/// several cores the W's.
+fn prefix() -> &'static str {
+    if SMP.load(Relaxed) {
+        PREFIXES[world()]
+    } else {
+        "redteam: fuzz: "
+    }
+}
+
+fn print_lock() {
+    while PRINTING
+        .compare_exchange_weak(false, true, Acquire, Relaxed)
+        .is_err()
+    {
+        spin_loop();
+    }
+}
+
+fn print_unlock() {
+    PRINTING.store(false, Release);
+}
+
+/// A line as it is.
 macro_rules! out {
     ($($arg:tt)*) => {{
+        print_lock();
         if com1() == 0 {
             libsys::println!($($arg)*);
         } else {
             let _ = writeln!(Polled::com1(IoPort(com1())), $($arg)*);
         }
+        print_unlock();
     }};
+}
+
+/// One of the fuzzer's lines: [`prefix`], then the text.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        out!("{}{}", prefix(), format_args!($($arg)*))
+    };
 }
 
 macro_rules! wfail {
     ($($arg:tt)*) => {{
-        out!("TEST FAIL: redteam: fuzz: {}", format_args!($($arg)*));
+        out!("TEST FAIL: {}{}", prefix(), format_args!($($arg)*));
         libsys::exit(1)
     }};
 }
@@ -100,13 +181,12 @@ fn rs(n: CPtr) -> Slot {
 // ---------------------------------------------------------------------------
 
 /// F's shared page: at [`SHARED`] read-write in F's VSpace, at
-/// [`W_SHARED`] read-only in W's.
+/// [`W::window`] read-only in W's.
 const SHARED: u64 = 0x4000_0000;
-/// W's own window: a page directory and table of its own at 2 GiB, for
-/// the shared page and the canaries.
+/// The Ws' window: a page directory and table of their own at 2 GiB, for
+/// each world's shared page and its two canaries, three pages a world.
 const W_WINDOW: u64 = 0x8000_0000;
-const W_SHARED: u64 = W_WINDOW;
-const W_CANARY: u64 = W_WINDOW + 0x1000;
+const W_PAGES: u64 = 3;
 
 const MAGIC: u64 = 0xF022_F022_0006_0010;
 /// F's badge on E.
@@ -122,11 +202,14 @@ const FAULTED: u64 = 0xFA17_ED00_FA17_ED00;
 const DONE: u64 = 0xF022_0000_0000_D0E5;
 const TRACE: u64 = 0xF022_0000_0000_76AC;
 const FAIL: u64 = 0xF022_0000_0000_FA11;
-/// F's flags, in `rcx` at its entry.
+/// F's flags, in `rcx` at its entry, and on several cores the cores from
+/// bit [`F_CORES`] and its ports' base from bit [`F_PORTS`].
 const F_RESET: u64 = 1;
 const F_EPOCH: u64 = 2;
 const F_SELF: u64 = 4;
 const F_RELEASE: u64 = 8;
+const F_CORES: u32 = 8;
+const F_PORTS: u32 = 16;
 /// Labels below this are counted for the longest calls.
 const LABELS: usize = 0x90;
 /// Fault labels.
@@ -150,6 +233,8 @@ struct Shared {
     /// A broken check: a code and what F saw.
     fail: u64,
     fail_words: [u64; 8],
+    /// `TCB_SetAffinity` on a TCB: kernel replies, and `NoError`s.
+    moves: [u64; 2],
 }
 
 const _: () = assert!(core::mem::size_of::<Shared>() <= 4096);
@@ -353,11 +438,17 @@ extern "C" fn f_main(seed: u64, stop_at: u64, trace_from: u64, flags: u64) -> ! 
     if flags & F_RESET != 0 || st.magic != MAGIC {
         st.magic = MAGIC;
         st.generator = Gen::new(seed, flags & F_RELEASE != 0);
+        if flags >> F_CORES != 0 {
+            st.generator = st
+                .generator
+                .smp((flags >> F_CORES) & 0xFF, flags >> F_PORTS);
+        }
         st.counter = 0;
         st.inflight = false;
         sh.counter = 0;
         sh.outcomes = [[0; OUTCOMES]; KINDS];
         sh.longest = [0; LABELS];
+        sh.moves = [0; 2];
     }
     sh.magic = MAGIC;
     if flags & F_EPOCH != 0 {
@@ -477,6 +568,10 @@ extern "C" fn f_main(seed: u64, stop_at: u64, trace_from: u64, flags: u64) -> ! 
             match fuzz::check_reply(rdi, rsi, mrs, sent) {
                 Ok(code) => {
                     outcome = code as usize;
+                    if kind == Kind::Tcb && inv.label() == SET_AFFINITY {
+                        sh.moves[0] += 1;
+                        sh.moves[1] += u64::from(code == 0);
+                    }
                     if code == 0 {
                         st.generator.succeeded(inv);
                         let l = inv.label() as usize;
@@ -534,6 +629,7 @@ extern "C" fn l_main(ntfn: u64, _: u64, _: u64, _: u64) -> ! {
 // W
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 struct Config {
     seed: u64,
     count: u64,
@@ -551,11 +647,34 @@ fn number(bi: &BootInfo, key: &str, default: u64) -> u64 {
     }
 }
 
+/// L's stacks in worlds 1 to 3; world 0's L has `STACKS[0]`, as in
+/// `test=redteam-fuzz`, and W_1 to W_3 `STACKS[1]` to `STACKS[3]`.
+static L_STACKS: [Stack; WORLDS - 1] = [const { Stack::new() }; WORLDS - 1];
+
+/// Each world's invocations plus one once its W is done, and its
+/// `TCB_SetAffinity` kernel replies and `NoError`s.
+static FINISHED: [AtomicU64; WORLDS] = [const { AtomicU64::new(0) }; WORLDS];
+static MOVES: [[AtomicU64; 2]; WORLDS] = [const { [const { AtomicU64::new(0) }; 2] }; WORLDS];
+
 /// Root slots of the objects W remakes every epoch from the arena, and
 /// the ones it keeps.
 struct W {
     ipc: Ipc,
     cfg: Config,
+    /// Its world, 0 in `test=redteam-fuzz`.
+    world: usize,
+    /// W's TCB (the root task's in world 0), N, bound to it, and L's TCB.
+    w_tcb: CPtr,
+    n: CPtr,
+    l: CPtr,
+    /// In `test=smp-fuzz`, the core of F, L and W, where W puts F back
+    /// whenever it restarts it, and F's flags that name the cores and its
+    /// ports.
+    core: Option<u64>,
+    f_smp: u64,
+    /// W_0's copies of the other worlds' N with the PIT's badge, to which
+    /// it passes each tick; 0 elsewhere.
+    forward: [CPtr; WORLDS - 1],
     /// E, N and N's badged copies.
     e: CPtr,
     /// F's TCB, CNode C, VSpace and IPC buffer frame.
@@ -565,18 +684,20 @@ struct W {
     f_buffer: CPtr,
     f_entry_rsp: u64,
     f_buffer_addr: u64,
-    /// The arena untyped (16 MiB) and a slot for the whole-retype check.
+    /// The arena untyped (16 MiB; 8 MiB on several cores) and a slot for
+    /// the whole-retype check.
     arena: CPtr,
     arena_bits: u64,
     whole: CPtr,
     /// 64 free root slots the epoch's objects take.
     epoch_slots: CPtr,
-    /// The handlers and the IOPort W keeps the originals of.
+    /// The handlers and the IOPort W keeps the originals of; the PIT's
+    /// handler is W_0's alone.
     msi: CPtr,
     gsi5: CPtr,
     com2: CPtr,
     pit_handler: CPtr,
-    /// The canary frames, mapped at `W_CANARY` and the next page.
+    /// The canary frames, mapped in the two pages after the shared page.
     canaries: [CPtr; 2],
     /// The shared page, read-only.
     tsc_hz: u64,
@@ -586,112 +707,185 @@ struct W {
 
 const CANARY: u64 = 0xCA4A_21E5_0F0F_F0F0;
 
-fn shared_ro() -> &'static Shared {
-    // SAFETY: `setup` mapped a read-only copy of F's shared frame at
-    // `W_SHARED` in this VSpace; F writes it, so W reads only words it
-    // tolerates seeing mid-update. Every bit pattern is a valid `Shared`.
-    unsafe { &*(W_SHARED as *const Shared) }
-}
-
-fn canary_page(i: u64) -> &'static mut [u64; 512] {
-    // SAFETY: `setup` mapped canary frame `i` read-write at `W_CANARY` +
-    // `i` pages in this VSpace and no other; W is the one thread that
-    // touches it.
-    unsafe { &mut *((W_CANARY + i * 0x1000) as *mut [u64; 512]) }
-}
-
-pub fn run(bi: &'static BootInfo) -> ! {
-    let ipc = Ipc::root();
-    let cfg = Config {
+fn config(bi: &BootInfo) -> Config {
+    Config {
         seed: number(bi, "fuzz.seed", 1),
         count: number(bi, "fuzz.count", 20_000),
         epoch: number(bi, "fuzz.epoch", 5_000).max(1),
         trace_from: number(bi, "fuzz.trace_from", u64::MAX),
         release: cmdline::value(bi.cmdline(), "fuzz.release") == Some("1"),
-    };
+    }
+}
+
+/// On the release kernel, the exit port and COM1's ports, through which W
+/// prints.
+fn release(bi: &'static BootInfo, ipc: Ipc, objects: &mut ObjectAlloc) {
+    let exit = servers::exit_port(ipc, objects, bi);
+    libsys::output::set_exit_port(exit);
+    let port = objects.slots.alloc(1).unwrap_or_else(|| libsys::exit(1));
+    if ioport_control_issue(ipc, CAP_IO_PORT_CONTROL, 0x3F8, 0x3FF, rs(port)).is_err() {
+        libsys::exit(1);
+    }
+    // SAFETY: the root task is the only thread yet, and nothing has
+    // printed.
+    unsafe { COM1 = port };
+}
+
+/// The Ws' window at 2 GiB: a page directory and a page table.
+fn window(ipc: Ipc, objects: &mut ObjectAlloc) {
+    for (ty, table, what) in [
+        (
+            ObjectType::PageDirectory,
+            Table::PageDirectory,
+            "W's page directory",
+        ),
+        (ObjectType::PageTable, Table::PageTable, "W's page table"),
+    ] {
+        let t = objects
+            .retype(ipc, ty, 0, 1)
+            .unwrap_or_else(|e| wfail!("retyping 1 {ty:?}: {e}"));
+        ok(
+            vspace::map_table(ipc, t, table, W_WINDOW, CAP_INIT_VSPACE),
+            what,
+        );
+    }
+}
+
+pub fn run(bi: &'static BootInfo) -> ! {
+    let ipc = Ipc::root();
+    let cfg = config(bi);
     let mut objects = ObjectAlloc::new(bi);
     if cfg.release {
-        let exit = servers::exit_port(ipc, &mut objects, bi);
-        libsys::output::set_exit_port(exit);
-        let port = objects.slots.alloc(1).unwrap_or_else(|| libsys::exit(1));
-        if ioport_control_issue(ipc, CAP_IO_PORT_CONTROL, 0x3F8, 0x3FF, rs(port)).is_err() {
-            libsys::exit(1);
-        }
-        // SAFETY: W is the only thread yet, and the only one that prints.
-        unsafe { COM1 = port };
+        release(bi, ipc, &mut objects);
     }
-    let mut w = setup(bi, ipc, &mut objects, cfg);
-    out!(
-        "redteam: fuzz: seed {}: {} invocations in epochs of {}, F at priority 200 (MCP 150), W at 250, L at 1, the PIT at 100 Hz{}",
-        w.cfg.seed,
-        w.cfg.count,
-        w.cfg.epoch,
-        if w.cfg.release {
-            ", release kernel"
-        } else {
-            ""
-        }
+    window(ipc, &mut objects);
+    let mut w = setup(bi, ipc, &mut objects, cfg, 0, None);
+    // W drops to 250; its MCP stays 255.
+    ok(
+        tcb_set_priority(ipc, CAP_INIT_TCB, CAP_INIT_TCB, 250),
+        "W's priority",
     );
-    w.started = rdtsc();
-    let mut reset = true;
-    let mut last_checkpoint = 0;
-    while shared_ro().counter < w.cfg.count || reset {
-        let start = if reset { 0 } else { shared_ro().counter };
-        let stop = (start + w.cfg.epoch).min(w.cfg.count);
-        let self_epoch = w.epoch_no % 4 == 3;
-        w.start_epoch(self_epoch);
-        w.start_f(
-            stop,
-            F_EPOCH | if reset { F_RESET } else { 0 } | if self_epoch { F_SELF } else { 0 },
-        );
-        reset = false;
-        w.serve(stop, self_epoch);
-        w.end_epoch(self_epoch);
-        let n = shared_ro().counter;
-        let secs_x1000 = (rdtsc() - w.started) * 1000 / w.tsc_hz.max(1);
-        out!(
-            "redteam: fuzz: epoch {}: {} invocations, {} a second",
-            w.epoch_no,
-            n,
-            n * 1000 / secs_x1000.max(1)
-        );
-        if n / 10_000 > last_checkpoint {
-            last_checkpoint = n / 10_000;
-            out!(
-                "redteam: fuzz: checkpoint {n}: generator {:#x} (progress only; replay with fuzz.seed={} fuzz.trace_from=<n>)",
-                shared_ro().rng,
-                w.cfg.seed
-            );
-        }
-        w.epoch_no += 1;
-    }
+    w.epochs();
     w.finish()
 }
 
-fn setup(bi: &'static BootInfo, ipc: Ipc, objects: &mut ObjectAlloc, cfg: Config) -> W {
+/// `test=smp-fuzz`: [`WORLDS`] worlds, world `i` on core `i`.
+pub fn run_smp(bi: &'static BootInfo) -> ! {
+    let m = crate::smp::require(bi, "smp-fuzz");
+    let ipc = Ipc::root();
+    let cfg = config(bi);
+    let mut objects = ObjectAlloc::new(bi);
+    if cfg.release {
+        release(bi, ipc, &mut objects);
+    }
+    SMP.store(true, Relaxed);
+    window(ipc, &mut objects);
+    let cores = u64::from(m.cores);
+    let mut ws: [W; WORLDS] = core::array::from_fn(|i| {
+        let cfg = Config {
+            seed: world_seed(cfg.seed, i as u64),
+            ..cfg
+        };
+        setup(bi, ipc, &mut objects, cfg, i, Some(cores))
+    });
+    // W_0 passes the PIT's ticks on to the other Ws.
+    for i in 1..WORLDS {
+        let fwd = objects
+            .slots
+            .alloc(1)
+            .unwrap_or_else(|| wfail!("no free slots"));
+        ok(
+            cnode_mint(ipc, rs(fwd), rs(ws[i].n), Rights::WRITE, PIT_BADGE),
+            "N for the PIT's ticks",
+        );
+        ws[0].forward[i - 1] = fwd;
+    }
+    // W_1 to W_3, each with KiB i of the root task's IPC buffer frame.
+    let mut tcbs = [0; WORLDS];
+    for (i, w) in ws.iter_mut().enumerate().skip(1) {
+        let buffer = spawn::root_frame_buffer(bi, i as u64)
+            .unwrap_or_else(|| wfail!("no IPC buffer for W_{i}"));
+        w.ipc = spawn::thread_ipc(buffer.addr);
+        tcbs[i] = w.w_tcb;
+        let space = Space {
+            buffer: Some(buffer),
+            ..Space::ROOT
+        };
+        let t = Thread {
+            tcb: w.w_tcb,
+            fault_ep: 0,
+            stack: STACKS[i],
+            entry: w_main,
+            args: [w as *mut W as u64, 0, 0, 0],
+        };
+        ok(spawn::prepare_with(ipc, &t, space), "preparing a W");
+        ok(
+            tcb_set_priority(ipc, w.w_tcb, CAP_INIT_TCB, 250),
+            "a W's priority",
+        );
+        ok(tcb_set_affinity(w.w_tcb, i as u64), "a W's core");
+    }
+    out!(
+        "redteam: fuzz: smp: {WORLDS} worlds on cores 0 to {}, each with its W, F, L, arena and seed (world 0's {}), {} invocations each",
+        WORLDS - 1,
+        cfg.seed,
+        cfg.count
+    );
+    ok(
+        tcb_set_priority(ipc, CAP_INIT_TCB, CAP_INIT_TCB, 250),
+        "W's priority",
+    );
+    let w0: *mut W = &mut ws[0];
+    for &t in tcbs.iter().skip(1) {
+        ok(tcb_resume(t), "starting a W");
+    }
+    // SAFETY: `ws` lives in this frame, which never returns; W_1 to W_3
+    // each use their own element alone, through the pointer in their
+    // `rdi`, and this thread uses element 0 alone from here on.
+    let w0 = unsafe { &mut *w0 };
+    w0.epochs();
+    w0.finish()
+}
+
+/// W_1 to W_3: `w` is the W `run_smp` built for this world.
+extern "C" fn w_main(w: u64, _: u64, _: u64, _: u64) -> ! {
+    // SAFETY: `run_smp` passes a pointer to this world's element of its
+    // `ws`, in a frame that never returns, and touches that element no
+    // more once this thread can run; no other thread uses it.
+    let w = unsafe { &mut *(w as *mut W) };
+    w.epochs();
+    w.finish()
+}
+
+/// Sets up world `world`: everything but the Ws' window. `core` is
+/// `Some(cores)` in `test=smp-fuzz`.
+fn setup(
+    bi: &'static BootInfo,
+    ipc: Ipc,
+    objects: &mut ObjectAlloc,
+    cfg: Config,
+    world: usize,
+    core: Option<u64>,
+) -> W {
     let retype = |o: &mut ObjectAlloc, ty, bits, n| {
         o.retype(ipc, ty, bits, n)
             .unwrap_or_else(|e| wfail!("retyping {n} {ty:?}: {e}"))
     };
     let slots =
         |o: &mut ObjectAlloc, n| o.slots.alloc(n).unwrap_or_else(|| wfail!("no free slots"));
+    let cores = core;
+    let core = cores.map(|_| world as u64);
+    let window = W_WINDOW + W_PAGES * 0x1000 * world as u64;
+    // On several cores four arenas share the machine.
+    let arena_bits: u64 = if cores.is_some() { 23 } else { 24 };
     let e = retype(objects, ObjectType::Endpoint, 0, 1);
     let n = retype(objects, ObjectType::Notification, 0, 1);
-    ok(
-        tcb_bind_notification(ipc, CAP_INIT_TCB, n),
-        "binding N to W",
-    );
-    // W's window at 2 GiB: a page directory and a page table.
-    let pd = retype(objects, ObjectType::PageDirectory, 0, 1);
-    let pt = retype(objects, ObjectType::PageTable, 0, 1);
-    ok(
-        vspace::map_table(ipc, pd, Table::PageDirectory, W_WINDOW, CAP_INIT_VSPACE),
-        "W's page directory",
-    );
-    ok(
-        vspace::map_table(ipc, pt, Table::PageTable, W_WINDOW, CAP_INIT_VSPACE),
-        "W's page table",
-    );
+    let w_tcb = if world == 0 {
+        CAP_INIT_TCB
+    } else {
+        retype(objects, ObjectType::Tcb, 0, 1)
+    };
+    ok(tcb_bind_notification(ipc, w_tcb, n), "binding N to W");
     // F's VSpace from the image, as a server's, and its shared page.
     let plan = Plan::new(servers::image(bi), bi.user_image_frames)
         .unwrap_or_else(|e| wfail!("the root task's image: {e}"));
@@ -718,21 +912,22 @@ fn setup(bi: &'static BootInfo, ipc: Ipc, objects: &mut ObjectAlloc, cfg: Config
         "F's shared page",
     );
     ok(
-        vspace::frame_map(ipc, sh_ro, W_SHARED, READ, WRITE_BACK, CAP_INIT_VSPACE),
+        vspace::frame_map(ipc, sh_ro, window, READ, WRITE_BACK, CAP_INIT_VSPACE),
         "W's shared page",
     );
     let f_tcb = retype(objects, ObjectType::Tcb, 0, 1);
     let c = retype(objects, ObjectType::CNode, 8, 1);
     // The arena and its canaries: from a 64 MiB untyped P, B, the arena
-    // and D at 16 MiB each; the last page of B and the first of D.
-    let p = retype(objects, ObjectType::Untyped, 26, 1);
+    // and D at 16 MiB each (half that on several cores); the last page of
+    // B and the first of D.
+    let p = retype(objects, ObjectType::Untyped, arena_bits + 2, 1);
     let bad = slots(objects, 3);
     ok(
         untyped_retype(
             ipc,
             p,
             ObjectType::Untyped,
-            24,
+            arena_bits,
             Slot::cnode_itself(CAP_INIT_CNODE),
             bad,
             3,
@@ -740,16 +935,17 @@ fn setup(bi: &'static BootInfo, ipc: Ipc, objects: &mut ObjectAlloc, cfg: Config
         "B, the arena and D",
     );
     let (b, arena, d) = (bad, bad + 1, bad + 2);
-    let halves = slots(objects, 2 * 12 + 2);
+    let halvings = arena_bits - 12;
+    let halves = slots(objects, 2 * halvings + 2);
     let mut cur = b;
-    for i in 0..12 {
+    for i in 0..halvings {
         let at = halves + 2 * i;
         ok(
             untyped_retype(
                 ipc,
                 cur,
                 ObjectType::Untyped,
-                23 - i,
+                arena_bits - 1 - i,
                 Slot::cnode_itself(CAP_INIT_CNODE),
                 at,
                 2,
@@ -758,8 +954,8 @@ fn setup(bi: &'static BootInfo, ipc: Ipc, objects: &mut ObjectAlloc, cfg: Config
         );
         cur = at + 1;
     }
-    let before = halves + 24;
-    let after = halves + 25;
+    let before = halves + 2 * halvings;
+    let after = before + 1;
     ok(
         untyped_retype(
             ipc,
@@ -786,7 +982,7 @@ fn setup(bi: &'static BootInfo, ipc: Ipc, objects: &mut ObjectAlloc, cfg: Config
     );
     let addr = |f| ok(vspace::frame_get_address(f), "a frame's address");
     let arena_at = ok(vspace::frame_get_address(before), "the canary") + 0x1000;
-    if addr(after) != arena_at + (1 << 24) {
+    if addr(after) != arena_at + (1 << arena_bits) {
         wfail!(
             "the canaries are not next to the arena: {:#x}, {:#x}, arena at {arena_at:#x}",
             addr(before),
@@ -798,14 +994,14 @@ fn setup(bi: &'static BootInfo, ipc: Ipc, objects: &mut ObjectAlloc, cfg: Config
             vspace::frame_map(
                 ipc,
                 f,
-                W_CANARY + 0x1000 * i as u64,
+                window + 0x1000 * (1 + i as u64),
                 READ_WRITE,
                 WRITE_BACK,
                 CAP_INIT_VSPACE,
             ),
             "a canary",
         );
-        let page = canary_page(i as u64);
+        let page = canary_page(window, i as u64);
         for (j, v) in page.iter_mut().enumerate() {
             *v = CANARY ^ j as u64;
         }
@@ -820,15 +1016,78 @@ fn setup(bi: &'static BootInfo, ipc: Ipc, objects: &mut ObjectAlloc, cfg: Config
     );
     let gsi5 = slots(objects, 1);
     ok(
-        irq_control_get_ioapic(ipc, CAP_IRQ_CONTROL, 5, true, false, rs(gsi5)).map(|_| ()),
-        "GetIOAPIC(5)",
+        irq_control_get_ioapic(ipc, CAP_IRQ_CONTROL, GSIS[world], true, false, rs(gsi5))
+            .map(|_| ()),
+        "GetIOAPIC",
     );
     let com2 = slots(objects, 1);
+    let io = IO_BASES[world];
     ok(
-        ioport_control_issue(ipc, CAP_IO_PORT_CONTROL, 0x2F8, 0x2FF, rs(com2)),
-        "COM2's ports",
+        ioport_control_issue(ipc, CAP_IO_PORT_CONTROL, io as u16, io as u16 + 7, rs(com2)),
+        "the IOPort's ports",
     );
-    // The PIT at 100 Hz on GSI 2, bound to N with its badge.
+    let pit_handler = if world == 0 { pit(ipc, objects, n) } else { 0 };
+    // L, at priority 1.
+    let l = retype(objects, ObjectType::Tcb, 0, 1);
+    let n_l = slots(objects, 1);
+    ok(
+        cnode_mint(ipc, rs(n_l), rs(n), Rights::WRITE, L_BADGE),
+        "N for L",
+    );
+    let t = Thread {
+        tcb: l,
+        fault_ep: 0,
+        stack: if world == 0 {
+            STACKS[0]
+        } else {
+            &L_STACKS[world - 1]
+        },
+        entry: l_main,
+        args: [n_l, 0, 0, 0],
+    };
+    ok(spawn::prepare(ipc, &t), "preparing L");
+    ok(tcb_set_priority(ipc, l, CAP_INIT_TCB, 1), "L's priority");
+    if let Some(c) = core {
+        ok(tcb_set_affinity(l, c), "L's core");
+    }
+    ok(tcb_resume(l), "starting L");
+    let end = plan.image().end;
+    W {
+        ipc,
+        cfg,
+        world,
+        w_tcb,
+        n,
+        l,
+        core,
+        f_smp: cores.map_or(0, |c| c << F_CORES | io << F_PORTS),
+        forward: [0; WORLDS - 1],
+        e,
+        f_tcb,
+        c,
+        f_pml4: space.pml4,
+        f_buffer: space.buffer,
+        f_entry_rsp: end - 8,
+        f_buffer_addr: end,
+        arena,
+        arena_bits,
+        whole,
+        epoch_slots,
+        msi,
+        gsi5,
+        com2,
+        pit_handler,
+        canaries: [before, after],
+        tsc_hz: bi.tsc_hz,
+        epoch_no: 0,
+        started: 0,
+    }
+}
+
+/// The PIT at 100 Hz on GSI 2, bound to `n` with its badge: its handler.
+fn pit(ipc: Ipc, objects: &mut ObjectAlloc, n: CPtr) -> CPtr {
+    let slots =
+        |o: &mut ObjectAlloc, n| o.slots.alloc(n).unwrap_or_else(|| wfail!("no free slots"));
     let pit = slots(objects, 1);
     ok(
         ioport_control_issue(ipc, CAP_IO_PORT_CONTROL, 0x40, 0x43, rs(pit)),
@@ -854,55 +1113,89 @@ fn setup(bi: &'static BootInfo, ipc: Ipc, objects: &mut ObjectAlloc, cfg: Config
     ok(ioport_out8(pit, 0x40, lo), "PIT divisor");
     ok(ioport_out8(pit, 0x40, hi), "PIT divisor");
     ok(irq_handler_ack(pit_handler), "the PIT's first Ack");
-    // L, at priority 1.
-    let l = retype(objects, ObjectType::Tcb, 0, 1);
-    let n_l = slots(objects, 1);
-    ok(
-        cnode_mint(ipc, rs(n_l), rs(n), Rights::WRITE, L_BADGE),
-        "N for L",
-    );
-    let t = Thread {
-        tcb: l,
-        fault_ep: 0,
-        stack: STACKS[0],
-        entry: l_main,
-        args: [n_l, 0, 0, 0],
-    };
-    ok(spawn::prepare(ipc, &t), "preparing L");
-    ok(tcb_set_priority(ipc, l, CAP_INIT_TCB, 1), "L's priority");
-    ok(tcb_resume(l), "starting L");
-    // W drops to 250; its MCP stays 255.
-    ok(
-        tcb_set_priority(ipc, CAP_INIT_TCB, CAP_INIT_TCB, 250),
-        "W's priority",
-    );
-    let end = plan.image().end;
-    W {
-        ipc,
-        cfg,
-        e,
-        f_tcb,
-        c,
-        f_pml4: space.pml4,
-        f_buffer: space.buffer,
-        f_entry_rsp: end - 8,
-        f_buffer_addr: end,
-        arena,
-        arena_bits: 24,
-        whole,
-        epoch_slots,
-        msi,
-        gsi5,
-        com2,
-        pit_handler,
-        canaries: [before, after],
-        tsc_hz: bi.tsc_hz,
-        epoch_no: 0,
-        started: 0,
-    }
+    pit_handler
+}
+
+fn canary_page(window: u64, i: u64) -> &'static mut [u64; 512] {
+    // SAFETY: `setup` mapped canary frame `i` of the world whose window
+    // starts at `window` read-write `1 + i` pages after it in this VSpace
+    // and no other; that world's W is the one thread that touches it.
+    unsafe { &mut *((window + (1 + i) * 0x1000) as *mut [u64; 512]) }
 }
 
 impl W {
+    /// The start of this world's pages in the Ws' window: its shared
+    /// page, then its canaries.
+    fn window(&self) -> u64 {
+        W_WINDOW + W_PAGES * 0x1000 * self.world as u64
+    }
+
+    fn shared_ro(&self) -> &'static Shared {
+        // SAFETY: `setup` mapped a read-only copy of F's shared frame at
+        // `window()` in this VSpace; F writes it, so W reads only words it
+        // tolerates seeing mid-update. Every bit pattern is a valid
+        // `Shared`.
+        unsafe { &*(self.window() as *const Shared) }
+    }
+
+    /// The epochs, until F's counter reaches the count.
+    fn epochs(&mut self) {
+        say!(
+            "seed {}: {} invocations in epochs of {}, F at priority 200 (MCP 150), W at 250, L at 1, the PIT at 100 Hz{}",
+            self.cfg.seed,
+            self.cfg.count,
+            self.cfg.epoch,
+            if self.cfg.release {
+                ", release kernel"
+            } else {
+                ""
+            }
+        );
+        self.started = rdtsc();
+        let mut reset = true;
+        let mut last_checkpoint = 0;
+        while self.shared_ro().counter < self.cfg.count || reset {
+            let start = if reset { 0 } else { self.shared_ro().counter };
+            let stop = (start + self.cfg.epoch).min(self.cfg.count);
+            let self_epoch = self.epoch_no % 4 == 3;
+            self.start_epoch(self_epoch);
+            self.start_f(
+                stop,
+                F_EPOCH | if reset { F_RESET } else { 0 } | if self_epoch { F_SELF } else { 0 },
+            );
+            reset = false;
+            self.serve(stop, self_epoch);
+            self.end_epoch(self_epoch);
+            let n = self.shared_ro().counter;
+            let secs_x1000 = (rdtsc() - self.started) * 1000 / self.tsc_hz.max(1);
+            say!(
+                "epoch {}: {} invocations, {} a second",
+                self.epoch_no,
+                n,
+                n * 1000 / secs_x1000.max(1)
+            );
+            if n / 10_000 > last_checkpoint {
+                last_checkpoint = n / 10_000;
+                say!(
+                    "checkpoint {n}: generator {:#x} (progress only; replay with fuzz.seed={} fuzz.trace_from=<n>)",
+                    self.shared_ro().rng,
+                    self.cfg.seed
+                );
+            }
+            self.epoch_no += 1;
+        }
+    }
+
+    /// A tick of the PIT: W_0 acknowledges it and passes it on.
+    fn tick(&self) {
+        if self.pit_handler != 0 {
+            let _ = irq_handler_ack(self.pit_handler);
+        }
+        for &f in self.forward.iter().filter(|&&f| f != 0) {
+            libsys::signal(f);
+        }
+    }
+
     fn c_slot(&self, n: u64) -> Slot {
         Slot::new(self.c, n, 8)
     }
@@ -946,8 +1239,15 @@ impl W {
         let pd = make(ObjectType::PageDirectory, 0, 2);
         let pt = make(ObjectType::PageTable, 0, 2);
         let frames = make(ObjectType::Frame4K, 0, 7);
-        let big = make(ObjectType::Frame2M, 0, 1);
-        let small = make(ObjectType::Untyped, 16, 1);
+        // In an 8 MiB arena (several cores) the half is 4 MiB: the small
+        // untyped goes first, and the 2 MiB frame, aligned, ends it.
+        let (big, small) = if self.arena_bits < 24 {
+            let small = make(ObjectType::Untyped, 16, 1);
+            (make(ObjectType::Frame2M, 0, 1), small)
+        } else {
+            let big = make(ObjectType::Frame2M, 0, 1);
+            (big, make(ObjectType::Untyped, 16, 1))
+        };
         // The mapped VSpace: PDPT, page directory and table, frames at
         // 2 MiB.
         ok(
@@ -1120,6 +1420,9 @@ impl W {
             tcb_set_sched_params(ipc, self.f_tcb, CAP_INIT_TCB, 150, 200),
             "F's priority",
         );
+        if let Some(core) = self.core {
+            ok(tcb_set_affinity(self.f_tcb, core), "F's core");
+        }
         // The fixed slots F may have emptied: C and its fault endpoint.
         let _ = cnode_copy(ipc, self.c_slot(slot::C), rs(self.c), Rights::ALL);
         let _ = cnode_mint(
@@ -1129,7 +1432,7 @@ impl W {
             Rights::ALL,
             F_BADGE,
         );
-        let flags = flags | if self.cfg.release { F_RELEASE } else { 0 };
+        let flags = flags | self.f_smp | if self.cfg.release { F_RELEASE } else { 0 };
         let regs = Registers::ZERO
             .with(UserReg::Rip, f_main as *const () as u64)
             .with(UserReg::Rsp, self.f_entry_rsp)
@@ -1146,14 +1449,14 @@ impl W {
 
     /// Answers F until it reaches `stop`, or the watchdog ends the epoch.
     fn serve(&self, stop: u64, self_epoch: bool) {
-        let mut last = shared_ro().counter;
+        let mut last = self.shared_ro().counter;
         let mut idle_ticks = 0;
         loop {
             let r = recv(self.e);
             if r.badge & (L_BADGE | PIT_BADGE) != 0 && r.badge != F_BADGE {
                 if r.badge & PIT_BADGE != 0 {
-                    let _ = irq_handler_ack(self.pit_handler);
-                    let now = shared_ro().counter;
+                    self.tick();
+                    let now = self.shared_ro().counter;
                     if now == last {
                         idle_ticks += 1;
                     } else {
@@ -1161,15 +1464,13 @@ impl W {
                         last = now;
                     }
                     if idle_ticks >= 20 {
-                        out!(
-                            "redteam: fuzz: no progress for 20 ticks at {now}: the epoch ends early"
-                        );
+                        say!("no progress for 20 ticks at {now}: the epoch ends early");
                         return;
                     }
                 }
                 if r.badge & L_BADGE != 0 {
                     // F is blocked: restart it.
-                    if shared_ro().counter >= stop {
+                    if self.shared_ro().counter >= stop {
                         return;
                     }
                     self.start_f(stop, 0);
@@ -1190,17 +1491,17 @@ impl W {
                         *w = if i < 4 { r.msg.mr[i] } else { ipc.mr(i) };
                     }
                     let number = ipc.mr(18);
-                    if number == DONE && shared_ro().counter >= stop {
+                    if number == DONE && self.shared_ro().counter >= stop {
                         return;
                     }
                     if number == TRACE {
-                        out!(
-                            "redteam: fuzz: trace {}: {:x?}",
-                            shared_ro().counter,
-                            &shared_ro().current[..26]
+                        say!(
+                            "trace {}: {:x?}",
+                            self.shared_ro().counter,
+                            &self.shared_ro().current[..26]
                         );
                     } else if number == FAIL {
-                        let s = shared_ro();
+                        let s = self.shared_ro();
                         wfail!(
                             "F's check {} broke at invocation {}: {:#x?}; the call: {:x?}",
                             s.fail,
@@ -1233,7 +1534,7 @@ impl W {
                     // sender if it faulted, and restart F.
                     let _ = CAP_FAULT;
                     reply(&Message::new(MessageInfo::new(1, 0, 0, 0), [0; 4]));
-                    if shared_ro().counter >= stop {
+                    if self.shared_ro().counter >= stop {
                         return;
                     }
                     self.start_f(stop, 0);
@@ -1287,14 +1588,14 @@ impl W {
         }
         ok(cnode_revoke(rs(self.arena)), "the arena's whole child");
         for i in 0..2 {
-            let page = canary_page(i);
+            let page = canary_page(self.window(), i);
             for (j, &v) in page.iter().enumerate() {
                 if v != CANARY ^ j as u64 {
                     wfail!("epoch {}: canary {i} word {j} is {v:#x}", self.epoch_no);
                 }
             }
         }
-        let s = shared_ro();
+        let s = self.shared_ro();
         if s.magic != MAGIC && !self_epoch {
             wfail!(
                 "epoch {}: F's shared page lost its magic word",
@@ -1305,7 +1606,7 @@ impl W {
     }
 
     fn finish(&self) -> ! {
-        let s = shared_ro();
+        let s = self.shared_ro();
         let n = s.counter;
         let ticks = rdtsc() - self.started;
         let secs_x1000 = ticks * 1000 / self.tsc_hz.max(1);
@@ -1327,8 +1628,8 @@ impl W {
             "IOPort",
             "Reply",
         ];
-        out!(
-            "redteam: fuzz: outcomes by the target's kind in F's model: NoError, errors 1 to 10, faulted, no kernel reply"
+        say!(
+            "outcomes by the target's kind in F's model: NoError, errors 1 to 10, faulted, no kernel reply"
         );
         let mut total_ok = 0u64;
         let mut kernel_replies = 0u64;
@@ -1336,7 +1637,7 @@ impl W {
             if row.iter().all(|&c| c == 0) {
                 continue;
             }
-            out!("redteam: fuzz:   {:>13}: {:?}", names[k], row);
+            say!("  {:>13}: {:?}", names[k], row);
             if Kind::ALL[k].is_kernel_object() {
                 total_ok += u64::from(row[0]);
                 kernel_replies += row[..11].iter().map(|&c| u64::from(c)).sum::<u64>();
@@ -1346,8 +1647,8 @@ impl W {
         let mut longest: [(u64, usize); LABELS] = core::array::from_fn(|l| (s.longest[l], l));
         longest.sort_unstable_by(|a, b| b.cmp(a));
         for &(t, l) in longest.iter().take(10).filter(|(t, _)| *t > 0) {
-            out!(
-                "redteam: fuzz: longest label {l:#04x}: {} us",
+            say!(
+                "longest label {l:#04x}: {} us",
                 t * 1_000_000 / self.tsc_hz.max(1)
             );
         }
@@ -1371,12 +1672,63 @@ impl W {
         if n >= 10_000 && total_ok * 10 < kernel_replies {
             wfail!("only {total_ok} of {kernel_replies} kernel replies were NoError");
         }
-        out!(
-            "redteam: fuzz: seed {}: {n} invocations, {total_ok} NoError of {kernel_replies} kernel replies, {rate} a second, {} epochs, no kernel panic",
+        say!(
+            "seed {}: {n} invocations, {total_ok} NoError of {kernel_replies} kernel replies, {rate} a second, {} epochs, no kernel panic",
             self.cfg.seed,
             self.epoch_no
+        );
+        if !SMP.load(Relaxed) {
+            out!("TEST PASS");
+            libsys::exit(0)
+        }
+        let moves = s.moves;
+        say!(
+            "TCB_SetAffinity: {} kernel replies, {} NoError",
+            moves[0],
+            moves[1]
+        );
+        // L stops; W_1 to W_3 stop too, and W_0 waits for them.
+        let _ = tcb_suspend(self.l);
+        for (m, v) in MOVES[self.world].iter().zip(moves) {
+            m.store(v, Relaxed);
+        }
+        FINISHED[self.world].store(n + 1, Release);
+        if self.world != 0 {
+            crate::smp::park(self.w_tcb)
+        }
+        self.gather()
+    }
+
+    /// W_0, done: answers the PIT and passes its ticks on until every
+    /// other world is done, then ends the run.
+    fn gather(&self) -> ! {
+        let deadline = rdtsc().saturating_add(self.tsc_hz.saturating_mul(GATHER_SECS));
+        while let Some(i) = (0..WORLDS).find(|&i| FINISHED[i].load(Acquire) == 0) {
+            if rdtsc() > deadline {
+                wfail!("world {i} was not done {GATHER_SECS} s after world 0");
+            }
+            // F and L are stopped: only the PIT, or a stray message.
+            let r = recv(self.e);
+            if r.badge & PIT_BADGE != 0 && r.badge != F_BADGE {
+                self.tick();
+            }
+        }
+        let n: u64 = FINISHED.iter().map(|d| d.load(Acquire) - 1).sum();
+        let [replies, moved] =
+            [0, 1].map(|k| MOVES.iter().map(|m| m[k].load(Relaxed)).sum::<u64>());
+        let ticks = rdtsc() - self.started;
+        let secs_x1000 = ticks * 1000 / self.tsc_hz.max(1);
+        if moved == 0 {
+            wfail!("smp: no TCB_SetAffinity reached NoError in {replies} kernel replies");
+        }
+        out!(
+            "redteam: fuzz: smp: {WORLDS} worlds, {n} invocations, {moved} TCB_SetAffinity NoError of {replies} kernel replies, {} a second, no kernel panic",
+            n * 1000 / secs_x1000.max(1)
         );
         out!("TEST PASS");
         libsys::exit(0)
     }
 }
+
+/// How long W_0, done, waits for the other worlds.
+const GATHER_SECS: u64 = 40;

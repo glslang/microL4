@@ -26,7 +26,7 @@ pub struct Stack(UnsafeCell<[u8; STACK_BYTES]>);
 unsafe impl Sync for Stack {}
 
 impl Stack {
-    const fn new() -> Stack {
+    pub(crate) const fn new() -> Stack {
         Stack(UnsafeCell::new([0; STACK_BYTES]))
     }
 
