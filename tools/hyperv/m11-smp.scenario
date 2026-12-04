@@ -1,0 +1,31 @@
+# The M11 Hyper-V check (tools/hyperv/README.md, "At the M11 check";
+# docs/design.md, "Multi-core (M11)"): test=smp on the selftest kernel in a
+# VM of four virtual processors, which smp: 4 gives it before the boot.
+# Boot step 11 starts every processor the MADT lists besides the BSP, each
+# AP sets up its own GDT, TSS, MSRs, FP state and local APIC timer, the BSP
+# sends 3,000 remote calls to every AP, and each AP takes ticks. Hyper-V's
+# APIC IDs and MADT are its own, so the lines are expected up to the APIC
+# ID; the session reads them in the log. The root-task tests run from the
+# tests/qemu scenarios beside this one, one VHDX each.
+cmdline: test=smp
+smp: 4
+forbid: KERNEL PANIC
+expect: loader: microL4 loader
+expect: microL4 kernel
+expect: cpu: hypervisor Hyper-V
+expect: smp: trampoline at
+expect: smp: core 1: APIC ID
+expect: smp: core 2: APIC ID
+expect: smp: core 3: APIC ID
+expect: smp: 4 cores running; the MADT lists
+expect: smp: test: 4 cores, 4 expected
+expect: smp: 3000 remote calls
+expect: smp: core 1 served 3000 of them
+expect: smp: core 2 served 3000 of them
+expect: smp: core 3 served 3000 of them
+expect: smp: core 1, APIC ID
+expect: smp: core 2, APIC ID
+expect: smp: core 3, APIC ID
+expect: smp: every AP started, serves remote calls and takes timer ticks
+expect: TEST PASS
+exit: success

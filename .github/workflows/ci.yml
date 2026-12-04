@@ -160,6 +160,27 @@ jobs:
           name: microl4-vhdx-m10-check
           path: target/xtask/m10-check
           if-no-files-found: error
+      # The M11 Hyper-V check (tools/hyperv/README.md, "At the M11
+      # check"): test=smp and the root task's smp-* tests on the selftest
+      # kernel, one VHDX each in a folder named after it, beside
+      # m11-smp.scenario and the tests' QEMU scenarios, whose smp: 4 gives
+      # the VM four virtual processors.
+      - name: Build the M11 check images
+        run: |
+          for test in smp smp-parallel smp-ipc smp-shootdown smp-stall smp-fpu; do
+            cargo xtask image --cmdline "test=$test"
+            mkdir -p "target/xtask/m11-check/$test"
+            mv target/xtask/image/disk.vhdx "target/xtask/m11-check/$test/disk.vhdx"
+          done
+          cp tools/hyperv/m11-smp.scenario tests/qemu/smp-parallel.scenario \
+            tests/qemu/smp-ipc.scenario tests/qemu/smp-shootdown.scenario \
+            tests/qemu/smp-stall.scenario tests/qemu/smp-fpu.scenario target/xtask/m11-check/
+      - name: Upload the M11 check VHDXs
+        uses: actions/upload-artifact@v4
+        with:
+          name: microl4-vhdx-m11-check
+          path: target/xtask/m11-check
+          if-no-files-found: error
 
   lint:
     name: rustfmt and clippy

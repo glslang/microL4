@@ -473,6 +473,43 @@ finding, handled then. Besides that, each settles:
 | `redteam-movss` | 5 | the five probe lines; the same as at the M5 check (`docs/redteam/m5-movss-db.md`) | that the M5 fix still holds on the M10 tree |
 | `redteam-entry` | 5 | the `CPU vendor` line (AMD's `sysretq` keeps SS's hidden attributes; a 64-bit thread does not notice); `cpu: meltdown:` (R1); the last page's `mov ss; syscall` and `mov ss; int3` lines (`0x1` at `0x7fffffffeffe` on QEMU; on a CPU `0x1` at `0x7ffffffff000` or a VMFault there for the first, `0x3` at `0x7ffffffff000` for the second, after the ring-0 `#DB` the kernel returns from); probes 0 to 3 and 23 (`pop ss`, and `mov ss` with TF before a `#PF`, `int 0x30`, an `iretq` into `syscall` with RSP 2^47, and `sysenter`): any vector, but a `fatal trap` at a stub other than `trap_vector_03` means the CPU delivered the deferred `#DB` there; probe 3 gets past its `iretq` only on a CPU, and must end `0x1` or `0x3` with `rsp 0x0`; the `XCR0 reads` line and probes 11, 12 and 14 (AVX, `vzeroupper`, `xgetbv 1`); `flags: phase 2`'s single steps, each a ring-3 `#DB` on IST4 and every 128th a stepped `syscall` whose `#DB` the kernel takes and returns from at `syscall_entry` | the deferred single steps of brief 5 attack 3 before a fault, a device vector's `#GP` and `sysenter`, which QEMU never defers; K2 at the last page on a CPU; K5's ring-0 `#DB` at `syscall_entry` thousands of times; the CPU vendor for R8 |
 
+## At the M11 check
+
+M11's done-when ends with the VHDX starting every virtual processor of a
+four-processor VM. CI builds `microl4-vhdx-m11-check`: one VHDX per test
+on the selftest kernel, each in a folder named after it, beside
+`m11-smp.scenario` and the root-task tests' scenarios from `tests/qemu/`.
+Each scenario says `smp: 4`, so `Test-L4Vhdx.ps1` gives the VM four
+virtual processors, with it off, before the boot; the VM keeps them
+afterwards (`-ProcessorCount 1` sets it back for a later check).
+
+```powershell
+gh run download --repo glslang/microL4 --name microl4-vhdx-m11-check --dir m11-check <run-id>
+
+.\Test-L4Vhdx.ps1 -VhdxPath .\m11-check\smp\disk.vhdx -Scenario .\m11-check\m11-smp.scenario `
+    -LogPath m11-smp.log
+$failed = @()
+foreach ($test in 'smp-parallel', 'smp-ipc', 'smp-shootdown', 'smp-stall', 'smp-fpu') {
+    .\Test-L4Vhdx.ps1 -VhdxPath ".\m11-check\$test\disk.vhdx" -Scenario ".\m11-check\$test.scenario" `
+        -TimeoutSeconds 120 -LogPath "m11-$test.log"
+    if ($LASTEXITCODE -ne 0) { $failed += $test }
+}
+"failed: $failed"
+```
+
+Paste the logs, `m11-smp.log` and `m11-<test>.log`, into the PR. Every
+log must reach `TEST PASS` with no `KERNEL PANIC`; a panic is a finding,
+handled then.
+
+| Log | What to record | What it settles |
+| --- | --- | --- |
+| `m11-smp` | `smp: trampoline at ...` (the low pages Hyper-V's memory map left, and the start-up vector); the three `smp: core <n>: APIC ID <id> ready` lines and their IDs; `smp: 4 cores running; the MADT lists <n> enabled processors`, and any `did not start` or `lacks` line; each `served 3000` line; the three `smp: core <n>, APIC ID <id>:` tick lines | M11's done-when on Hyper-V: INIT-SIPI-SIPI through the trampoline starts every virtual processor, each runs the kernel's per-core set-up (its own GDT, TSS, MSRs, XSAVE, PAT, CR4 and local APIC) and takes its own timer's ticks, and remote calls reach every core; whether Hyper-V's MADT lists more processors than it starts |
+| `m11-smp-parallel` | `40000 of 40000 steps in <t>` and the four processors' IDs | threads on four virtual processors run at once, on real cores |
+| `m11-smp-ipc` | the four round-trip lines | IPC between cores, each reply checked, under real concurrency |
+| `m11-smp-shootdown` | the four `ok` lines | the translation shootdown on a real TLB: no core reads a page after its unmap returns |
+| `m11-smp-stall` | the `ok` lines | `Stall` against a thread running on another virtual processor |
+| `m11-smp-fpu` | the two `ok` lines | each thread's x87, SSE and FS/GS state follows it between virtual processors |
+
 ## Optional: the M4 check
 
 The M4 self-test still runs on Hyper-V, though CI no longer uploads its
@@ -523,13 +560,14 @@ tables.
 | `New-L4Vm.ps1` | creates the VM, once |
 | `Set-L4Vhdx.ps1` | turns the VM off and swaps in a new VHDX |
 | `Read-L4Com1.ps1` | reads COM1 from the named pipe until a marker line; with `-Raw <file>` (M9), copies the pipe's bytes into the file as they come, off the script's thread, and reads the lines from it |
-| `Test-L4Vhdx.ps1` | all of the above, plus the pass or fail verdict; with `-Scenario`, follows a scenario file, typing into COM1 and saving the screen (M8), and at a `udp_echo:` running `Send-L4Udp.ps1` (M9); `-Raw` as `Read-L4Com1.ps1`'s |
+| `Test-L4Vhdx.ps1` | all of the above, plus the pass or fail verdict; with `-Scenario`, follows a scenario file, typing into COM1 and saving the screen (M8), and at a `udp_echo:` running `Send-L4Udp.ps1` (M9); `-Raw` as `Read-L4Com1.ps1`'s; a scenario's `smp:`, or `-ProcessorCount`, sets the VM's virtual processors before the boot (M11) |
 | `New-L4Switch.ps1` | (M9) once: the internal switch `l4-net` with the host at `192.168.77.1/24`, or `-Subnet`'s first address, and the VM's adapter on it |
 | `Send-L4Udp.ps1` | (M9) pings the guest and has it echo UDP datagrams, as xtask's `udp_echo:` does |
 | `Set-L4Cmdline.ps1` | (M9) writes another kernel command line into a VHDX, for a host whose network overlaps `192.168.77.0/24` |
 | `m8-tui.scenario`, `m8-release.scenario` | the M8 check's scenarios; `golden/` holds the screens `m8-tui` must show |
 | `m9-release-burst1.scenario`, `m9-release-burst15.scenario` | the M9 check's COM1 runs, with `uart`'s burst capped at 1 and at 15 and root's flood |
 | `m9-net.scenario`, `m9-net-mnf.scenario` | the M9 check's network runs, M9's done-when on Hyper-V, with `netvsc` signalling the host by `SignalEvent` and through the monitor page |
+| `m11-smp.scenario` | (M11) the four-processor check: `test=smp` starts every virtual processor; its `smp: 4` sets the VM's processors before the boot |
 
 To watch COM1 by hand instead, start the VM and run `.\Read-L4Com1.ps1`, or
 connect PuTTY to the serial line `\\.\pipe\l4-com1`.
