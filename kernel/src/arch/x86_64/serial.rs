@@ -8,10 +8,17 @@
 //! COM1 belongs to the `uart` server, which reaches it through an IOPort
 //! capability; `cargo xtask test` checks that kernel's disassembly for
 //! UART code (`docs/design.md`, "A release kernel without UART code").
+//!
+//! From M11 every core prints: [`print`] takes a spin lock of its own
+//! around each line, so lines from two cores never interleave, and
+//! [`put_byte`] takes it around each byte (`docs/design.md`, "Panics and
+//! the debug output").
 
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::io::{inb, outb};
+use super::{cpu, smp};
 
 const COM1: u16 = 0x3F8;
 const DATA: u16 = COM1;
@@ -65,17 +72,61 @@ fn write_byte(b: u8) {
     unsafe { outb(DATA, b) };
 }
 
-/// Writes one byte to COM1, `\n` as `\r\n`: `DebugPutChar`, whose byte
-/// need not be UTF-8.
+/// Writes one byte to COM1, `\n` as `\r\n`, under the print lock:
+/// `DebugPutChar`, whose byte need not be UTF-8. Two threads' characters
+/// can still interleave.
 pub fn put_byte(b: u8) {
+    let locked = lock();
     if b == b'\n' {
         write_byte(b'\r');
     }
     write_byte(b);
+    unlock(locked);
 }
 
-/// Writes to COM1, turning `\n` into `\r\n`.
-pub struct Writer;
+/// Writes `args`, one line of kernel output, to COM1 under the print lock.
+pub fn print(args: fmt::Arguments<'_>) {
+    let locked = lock();
+    // The writer never fails, so there is nothing to report.
+    let _ = fmt::Write::write_fmt(&mut Writer, args);
+    unlock(locked);
+}
+
+/// The print lock (M11).
+static PRINTING: AtomicBool = AtomicBool::new(false);
+
+/// How long a print waits for the lock once the run is ending, by the TSC:
+/// a core stopped by NMI may hold it for good.
+const PANIC_WAIT_US: u64 = 10_000;
+
+/// Takes the print lock and returns true; once the run is ending
+/// (`smp::stopping`), gives up after 10 ms and returns false, and the
+/// caller prints anyway.
+fn lock() -> bool {
+    let start = cpu::rdtsc();
+    loop {
+        if PRINTING
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+        if smp::stopping() && cpu::rdtsc().wrapping_sub(start) >= smp::tsc_ticks(PANIC_WAIT_US) {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Releases the print lock if [`lock`] took it.
+fn unlock(locked: bool) {
+    if locked {
+        PRINTING.store(false, Ordering::Release);
+    }
+}
+
+/// Writes to COM1, turning `\n` into `\r\n`, with no lock: [`print`]'s.
+struct Writer;
 
 impl fmt::Write for Writer {
     fn write_str(&mut self, s: &str) -> fmt::Result {

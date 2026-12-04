@@ -856,6 +856,9 @@ pub struct FakeDevices {
     pub hv_status: u16,
     /// What `VpIndex` reads.
     pub vp_index: u64,
+    /// The core the Hypervisor invocations run on (M11): `Eom` and
+    /// `VpIndex` are refused off core 0.
+    pub core: usize,
 }
 
 impl FakeDevices {
@@ -880,6 +883,7 @@ impl FakeDevices {
             hypercalls: Vec::new(),
             hv_status: 0,
             vp_index: 0,
+            core: 0,
         }
     }
 
@@ -1093,6 +1097,10 @@ impl Hypercalls for TestKernel {
         self.dev.hypercalls.push(Hypercall::VpIndex);
         self.dev.vp_index
     }
+
+    fn on_core_zero(&self) -> bool {
+        self.dev.core == 0
+    }
 }
 
 impl IoPorts for TestKernel {
@@ -1162,6 +1170,10 @@ impl Hypercalls for IpcTestKernel {
 
     fn vp_index(&mut self) -> u64 {
         self.0.vp_index()
+    }
+
+    fn on_core_zero(&self) -> bool {
+        self.0.on_core_zero()
     }
 }
 

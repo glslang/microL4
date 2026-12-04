@@ -35,7 +35,6 @@ mod rootimage;
 mod selftest;
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use l4core::bootinfo::BootInfo;
 use l4core::cmdline;
@@ -204,22 +203,28 @@ fn print_boot_info(boot: &BootState) {
     kprintln!("cmdline: {:?}", boot.cmdline());
 }
 
+/// A panic on any core (`docs/design.md`, "Panics and the debug output"):
+/// the first stops every other started core by NMI, prints and ends the
+/// run. A core that finds another ending the run halts at once, printing
+/// nothing; the first core panicking again, while it prints, ends the run
+/// without printing, as one recursion would never stop.
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    // A panic while printing a panic would recurse forever; stop instead.
-    static PANICKING: AtomicBool = AtomicBool::new(false);
-    if !PANICKING.swap(true, Ordering::Relaxed) {
-        match info.location() {
-            Some(loc) => kprintln!(
-                "KERNEL PANIC at {}:{}: {}",
-                loc.file(),
-                loc.line(),
-                info.message()
-            ),
-            None => kprintln!("KERNEL PANIC: {}", info.message()),
-        }
-        #[cfg(feature = "selftest")]
-        arch::print_stack_use();
+    match arch::stop() {
+        arch::Stop::First => {}
+        arch::Stop::Again => arch::exit(arch::ExitCode::Failure),
+        arch::Stop::Elsewhere => arch::halt(),
     }
+    match info.location() {
+        Some(loc) => kprintln!(
+            "KERNEL PANIC at {}:{}: {}",
+            loc.file(),
+            loc.line(),
+            info.message()
+        ),
+        None => kprintln!("KERNEL PANIC: {}", info.message()),
+    }
+    #[cfg(feature = "selftest")]
+    arch::print_stack_use();
     arch::exit(arch::ExitCode::Failure)
 }

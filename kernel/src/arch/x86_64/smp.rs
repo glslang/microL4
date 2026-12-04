@@ -11,9 +11,19 @@
 //!   ([`contended`]).
 //! - Reschedule IPIs the lock holder asked for go out at the release,
 //!   before `serving` moves on.
+//! - Remote calls ([`remote_call`]): the holder writes a request to the
+//!   mailbox, sets each target's bit in `pending` and sends it the `0xF0`
+//!   IPI, then waits. A target serves the request in the lock's spin loop
+//!   or in the IPI's own entry ([`remote_call_entry`]), without the lock.
+//!   For a `Stall`, each core records the entry from ring 3 it is in until
+//!   it holds the lock ([`lock_from_user`]), so the stall can save the
+//!   current thread from that entry's frame and give the entry up.
 //! - Boot step 11 ([`start_cores`]) starts the APs through a trampoline in
 //!   low memory; each enters [`ap_start`], sets itself up, and waits for
 //!   [`go`].
+//! - Ending the run ([`stop`]): the first core to panic, or to end the run
+//!   outside QEMU, stops every other started core by NMI; a core that finds
+//!   the run ending halts.
 
 use core::arch::{asm, global_asm};
 use core::ptr;
@@ -23,11 +33,15 @@ use core::sync::atomic::{
 
 use l4core::apic as a;
 use l4core::handoff::{MemoryRegion, PHYS_MAP_BASE};
-use l4core::smp::{CoreMask, MAX_CORES, RESCHEDULE_VECTOR};
+use l4core::smp::{CoreMask, MAX_CORES, REMOTE_CALL_VECTOR, RESCHEDULE_VECTOR, RemoteCall};
+use l4core::tcb::TcbRef;
 use l4core::trampoline::{self, ApStart, Code};
+use l4core::trap::TrapFrame;
 use l4core::vspace::{Span, Table};
 
-use super::{FACTS, acpi, apic, cpu, entry, fpu, gdt, hyperv, idt, paging, phys_to_virt, timer};
+use super::{
+    FACTS, acpi, apic, cpu, entry, fpu, gdt, hyperv, idt, objects, paging, phys_to_virt, timer,
+};
 
 /// This core's number, from its per-CPU area. Ring 0 with GS on the
 /// per-CPU area, which is every path after an entry's `swapgs` and before
@@ -97,10 +111,40 @@ static LOCK: Lock = Lock {
 /// holder touches it.
 static RESCHEDULE: AtomicU8 = AtomicU8::new(0);
 
-/// Takes the lock, spinning until this core's ticket is served. Interrupts
-/// are off. Panics in debug builds if this core holds it already.
+/// Takes the lock, spinning until this core's ticket is served and serving
+/// the holder's remote calls meanwhile: for an entry that has no ring-3
+/// frame, which runs no thread (the idle loop's, and an AP's first). Use
+/// [`lock_from_user`] for an entry from ring 3. Interrupts are off. Panics
+/// in debug builds if this core holds it already.
 pub fn lock() {
     let me = core();
+    acquire(me);
+    let stalled = ENTRIES[me].stalled.swap(false, Ordering::Relaxed);
+    debug_assert!(!stalled, "core {me} was stalled with no thread current");
+}
+
+/// Takes the lock for an entry from ring 3 whose frame is `frame`, as
+/// [`lock`] does, with the entry recorded meanwhile for a `Stall`
+/// (`docs/design.md`, "Stall"): `give_up` for a system call or an
+/// exception, which a stall that takes the current thread gives up.
+/// Returns whether a stall took the current thread while this core waited:
+/// its registers are then in its TCB, and the entry, which now holds the
+/// lock, must not save its frame, only handle its interrupt if it is one,
+/// and choose anew.
+pub fn lock_from_user(frame: &TrapFrame, give_up: bool) -> bool {
+    let me = core();
+    let e = &ENTRIES[me];
+    e.frame
+        .store(frame as *const TrapFrame as u64, Ordering::Relaxed);
+    e.give_up.store(give_up, Ordering::Relaxed);
+    acquire(me);
+    e.frame.store(0, Ordering::Relaxed);
+    e.stalled.swap(false, Ordering::Relaxed)
+}
+
+/// The ticket lock's acquisition: one ticket, then the spin loop, which
+/// serves every remote call the holders send this core meanwhile.
+fn acquire(me: usize) {
     debug_assert_ne!(
         LOCK.holder.load(Ordering::Relaxed),
         me,
@@ -108,6 +152,10 @@ pub fn lock() {
     );
     let ticket = LOCK.next.fetch_add(1, Ordering::Relaxed);
     while LOCK.serving.load(Ordering::Acquire) != ticket {
+        if serve(me) {
+            #[cfg(feature = "selftest")]
+            count_served(me, SERVED_IN_SPIN);
+        }
         core::hint::spin_loop();
     }
     LOCK.holder.store(me, Ordering::Relaxed);
@@ -133,6 +181,12 @@ pub fn held() -> bool {
     LOCK.holder.load(Ordering::Relaxed) == core()
 }
 
+/// The lock holder's core, for a core serving its remote call: the
+/// holder waits meanwhile, so the value cannot change.
+pub fn holder() -> usize {
+    LOCK.holder.load(Ordering::Relaxed)
+}
+
 /// Whether another core waits for the lock: `next - serving > 1`, which
 /// makes a preemption point preempt (`docs/design.md`, "The big kernel
 /// lock").
@@ -149,6 +203,242 @@ pub fn request_reschedule(core: usize) {
     let mut marked = CoreMask::from_bits(RESCHEDULE.load(Ordering::Relaxed));
     marked.set(core);
     RESCHEDULE.store(marked.bits(), Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Remote calls
+// ---------------------------------------------------------------------------
+
+/// The shared mailbox (`docs/design.md`, "Remote calls"): the request's
+/// two words, [`RemoteCall::encode`]'s, which the holder writes before it
+/// publishes them with [`PENDING`].
+static MAILBOX: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The cores yet to serve the request in [`MAILBOX`]: the holder sets
+/// their bits with a release store, each target clears its own with a
+/// release read-modify-write once it has served the request, and the
+/// holder waits, with acquire loads, until it reads 0.
+static PENDING: AtomicU8 = AtomicU8::new(0);
+
+/// What a core's entry from ring 3 is doing until it holds the lock, for a
+/// `Stall` it serves meanwhile (`docs/design.md`, "Per-core state" and
+/// "Stall"). Only its own core touches it: the core records an entry and
+/// serves the calls itself.
+struct Entry {
+    /// The frame of the entry from ring 3 this core is in, while it waits
+    /// for the lock or serves a remote call from the `0xF0` entry; 0 for
+    /// none (the idle loop's entry, an AP's first lock).
+    frame: AtomicU64,
+    /// Whether that entry is a system call's or an exception's, which a
+    /// stall gives up; an interrupt's is kept.
+    give_up: AtomicBool,
+    /// A stall took this core's current thread; cleared once the entry
+    /// holds the lock, which then chooses anew.
+    stalled: AtomicBool,
+    /// Whether this core is serving a remote call now: `Objects` may then
+    /// be used for what the call names.
+    serving: AtomicBool,
+}
+
+static ENTRIES: [Entry; MAX_CORES] = [const {
+    Entry {
+        frame: AtomicU64::new(0),
+        give_up: AtomicBool::new(false),
+        stalled: AtomicBool::new(false),
+        serving: AtomicBool::new(false),
+    }
+}; MAX_CORES];
+
+/// How long the holder waits for a remote call before a debug build
+/// panics: one second.
+const REMOTE_CALL_LIMIT_US: u64 = 1_000_000;
+
+/// Sends `call` to `targets`, other cores that run, and waits until each
+/// has served it (`docs/design.md`, "Remote calls"). The lock holder only,
+/// one call at a time; nothing when `targets` is empty. Debug builds panic
+/// after a second of waiting, naming the cores that did not answer.
+pub fn remote_call(call: RemoteCall, targets: CoreMask) {
+    if targets.is_empty() {
+        return;
+    }
+    let me = core();
+    debug_assert!(held(), "core {me} sends {call} without the lock");
+    debug_assert!(
+        !targets.contains(me) && targets.iter().all(|k| k < cores()),
+        "core {me} sends {call} to cores {targets}"
+    );
+    debug_assert_eq!(
+        PENDING.load(Ordering::Relaxed),
+        0,
+        "a remote call under way"
+    );
+    let [kind, arg] = call.encode();
+    MAILBOX[0].store(kind, Ordering::Relaxed);
+    MAILBOX[1].store(arg, Ordering::Relaxed);
+    PENDING.store(targets.bits(), Ordering::Release);
+    for k in targets.iter() {
+        apic::send_fixed(apic_id(k), REMOTE_CALL_VECTOR);
+    }
+    let (start, limit) = (cpu::rdtsc(), tsc_ticks(REMOTE_CALL_LIMIT_US));
+    loop {
+        let left = PENDING.load(Ordering::Acquire);
+        if left == 0 {
+            return;
+        }
+        if cfg!(debug_assertions) && cpu::rdtsc().wrapping_sub(start) > limit {
+            panic!(
+                "smp: core {me}: cores {} did not serve \"{call}\" in one second",
+                CoreMask::from_bits(left)
+            );
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Serves the request in the mailbox if this core's bit is set in
+/// [`PENDING`], with the holder's authority over what it names, then
+/// clears the bit; whether there was one. Called by the lock's spin loop
+/// and the `0xF0` entry.
+fn serve(me: usize) -> bool {
+    let bit = CoreMask::single(me).bits();
+    if PENDING.load(Ordering::Acquire) & bit == 0 {
+        return false;
+    }
+    let words = [
+        MAILBOX[0].load(Ordering::Relaxed),
+        MAILBOX[1].load(Ordering::Relaxed),
+    ];
+    let e = &ENTRIES[me];
+    e.serving.store(true, Ordering::Relaxed);
+    match RemoteCall::decode(words) {
+        Some(RemoteCall::Flush(f)) => paging::apply_here(f),
+        Some(RemoteCall::Unload(pml4)) => paging::unload(pml4),
+        Some(RemoteCall::Stall(t)) => {
+            let t = TcbRef::new(t).expect("a Stall names a TCB");
+            let frame = e.frame.load(Ordering::Relaxed) as *const TrapFrame;
+            // SAFETY: a non-zero `frame` is the frame of the entry from
+            // ring 3 this core is in (`lock_from_user` or
+            // `remote_call_entry` recorded it), which lies on this core's
+            // kernel stack or IST4 below the frames of the code running
+            // now, was pushed whole before it was recorded, and is not
+            // written while the entry waits; the record is cleared before
+            // the entry goes on.
+            let frame = unsafe { frame.as_ref() };
+            let entry = frame.map(|f| (f, e.give_up.load(Ordering::Relaxed)));
+            if objects::serve_stall(t, entry) {
+                e.stalled.store(true, Ordering::Relaxed);
+            }
+        }
+        None => panic!("smp: core {me}: a remote call {words:#x?} that names nothing"),
+    }
+    e.serving.store(false, Ordering::Relaxed);
+    PENDING.fetch_and(!bit, Ordering::Release);
+    true
+}
+
+/// Whether this core is serving the holder's remote call, so that
+/// `Objects` may act for the holder on what the call names.
+pub fn serving() -> bool {
+    ENTRIES[core()].serving.load(Ordering::Relaxed)
+}
+
+/// The remote-call IPI's entry (`0xF0`), from ring 3 with its `frame` or
+/// from the idle loop with `None`, before it takes a ticket: serves the
+/// request, if the lock's spin loop has not already, and EOIs. Returns
+/// whether a `Stall` took this core's current thread; if so, the entry
+/// takes the lock ([`lock_from_user`]) and chooses anew. Otherwise it goes
+/// back to ring 3 or the idle loop without the lock.
+pub fn remote_call_entry(frame: Option<&TrapFrame>) -> bool {
+    let me = core();
+    let e = &ENTRIES[me];
+    if let Some(f) = frame {
+        e.frame
+            .store(f as *const TrapFrame as u64, Ordering::Relaxed);
+        e.give_up.store(false, Ordering::Relaxed);
+    }
+    let served = serve(me);
+    #[cfg(feature = "selftest")]
+    count_served(
+        me,
+        if served {
+            SERVED_IN_ENTRY
+        } else {
+            STALE_ENTRIES
+        },
+    );
+    #[cfg(not(feature = "selftest"))]
+    let _ = served;
+    apic::eoi();
+    e.frame.store(0, Ordering::Relaxed);
+    e.stalled.load(Ordering::Relaxed)
+}
+
+/// For `test=smp`, each core's remote calls served in the lock's spin
+/// loop and in the `0xF0` entry, and its `0xF0` entries that found the call
+/// served already.
+#[cfg(feature = "selftest")]
+static SERVED: [[AtomicU64; 3]; MAX_CORES] =
+    [const { [const { AtomicU64::new(0) }; 3] }; MAX_CORES];
+#[cfg(feature = "selftest")]
+const SERVED_IN_SPIN: usize = 0;
+#[cfg(feature = "selftest")]
+const SERVED_IN_ENTRY: usize = 1;
+#[cfg(feature = "selftest")]
+const STALE_ENTRIES: usize = 2;
+
+#[cfg(feature = "selftest")]
+fn count_served(me: usize, what: usize) {
+    SERVED[me][what].fetch_add(1, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Ending the run
+// ---------------------------------------------------------------------------
+
+/// The core that is ending the run, by a panic or by an exit outside QEMU,
+/// or [`NO_HOLDER`] (`docs/design.md`, "Panics and the debug output").
+static STOPPING: AtomicUsize = AtomicUsize::new(NO_HOLDER);
+
+/// How a core stands when it starts to end the run.
+pub enum Stop {
+    /// It is the first: every other started core has been sent an NMI.
+    First,
+    /// It started already: a panic while it ended the run.
+    Again,
+    /// Another core is ending the run: halt at once, printing nothing.
+    Elsewhere,
+}
+
+/// Starts to end the run on this core, found from RSP, so that a panic on
+/// an IST stack, with the user's GS, finds it too. The first core to call
+/// it sends each other started core an NMI, by its APIC ID, never by
+/// shorthand, so no processor the kernel did not start gets one; the NMI
+/// handler of each finds the run ending and halts.
+pub fn stop() -> Stop {
+    let me = gdt::core_by_stack();
+    match STOPPING.compare_exchange(NO_HOLDER, me, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {
+            for k in (0..cores()).filter(|&k| k != me) {
+                apic::send_nmi(apic_id(k));
+            }
+            Stop::First
+        }
+        Err(c) if c == me => Stop::Again,
+        Err(_) => Stop::Elsewhere,
+    }
+}
+
+/// Whether the run is ending: for the print lock.
+#[cfg(feature = "debug")]
+pub fn stopping() -> bool {
+    STOPPING.load(Ordering::Relaxed) != NO_HOLDER
+}
+
+/// Whether another core is ending the run, so that this one halts at once:
+/// for the NMI handler, which an NMI from that core enters.
+pub fn stopped_elsewhere() -> bool {
+    let c = STOPPING.load(Ordering::Acquire);
+    c != NO_HOLDER && c != gdt::core_by_stack()
 }
 
 // ---------------------------------------------------------------------------
@@ -301,8 +591,8 @@ pub fn go() {
     GO.store(true, Ordering::Release);
 }
 
-/// TSC ticks in `us` microseconds, by step 5's calibration.
-fn tsc_ticks(us: u64) -> u64 {
+/// TSC ticks in `us` microseconds, by step 5's calibration; 0 before it.
+pub fn tsc_ticks(us: u64) -> u64 {
     let hz = FACTS.get().map_or(0, |f| f.tsc_hz);
     (u128::from(hz) * u128::from(us) / 1_000_000) as u64
 }
@@ -528,8 +818,12 @@ extern "C" fn ap_start(block: u64) -> ! {
 }
 
 /// `test=smp` (M11): every processor the MADT lists started as a core,
-/// and each AP takes timer ticks. Core 0 idles while the APs tick; after
-/// 50 of its own ticks it checks each AP's count.
+/// every AP serves remote calls, and each AP takes timer ticks. Core 0
+/// idles; on its fifth tick, holding the lock, it sends
+/// [`SMP_TEST_CALLS`] remote calls to every AP, which serves each in its
+/// `0xF0` entry while it idles, or in the lock's spin loop once its own
+/// timer has fired. Then core 0 idles again while the APs tick; after 50
+/// more of its own ticks it checks each AP's count.
 #[cfg(feature = "selftest")]
 pub fn test_smp() -> ! {
     let n = cores();
@@ -539,36 +833,93 @@ pub fn test_smp() -> ! {
         kprintln!("TEST FAIL: {n} cores running, not {expected}");
         super::exit(super::ExitCode::Failure)
     }
-    for (k, start) in SMP_TEST_START.iter().enumerate().take(n) {
-        start.store(super::irq::ticks(k), Ordering::Relaxed);
-    }
+    record_smp_test_start();
     super::irq::set_tick_hook(smp_test_tick);
     super::idle()
 }
 
-/// Each core's tick count when `test=smp` started.
+/// The remote calls `test=smp` sends every AP: enough that the APs' timers
+/// fire meanwhile, so that each serves calls in the spin loop too.
+#[cfg(feature = "selftest")]
+const SMP_TEST_CALLS: u64 = 3000;
+
+/// Each core's tick count when `test=smp`'s current phase started.
 #[cfg(feature = "selftest")]
 static SMP_TEST_START: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
+
+/// Whether `test=smp` has sent its remote calls.
+#[cfg(feature = "selftest")]
+static SMP_TEST_CALLED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "selftest")]
+fn record_smp_test_start() {
+    for (k, start) in SMP_TEST_START.iter().enumerate().take(cores()) {
+        start.store(super::irq::ticks(k), Ordering::Relaxed);
+    }
+}
+
+/// `test=smp`'s remote calls, from core 0's tick hook under the lock.
+#[cfg(feature = "selftest")]
+fn smp_test_calls() {
+    let mut aps = CoreMask::first(cores());
+    aps.clear(0);
+    let calls = [
+        RemoteCall::Flush(l4core::vspace::Flush::All),
+        RemoteCall::Flush(l4core::vspace::Flush::Page(0)),
+        RemoteCall::Unload(0),
+    ];
+    let start = cpu::rdtsc();
+    for c in calls.iter().cycle().take(SMP_TEST_CALLS as usize) {
+        remote_call(*c, aps);
+    }
+    let hz = FACTS.get().map_or(0, |f| f.tsc_hz).max(1);
+    let us = u128::from(cpu::rdtsc().wrapping_sub(start)) * 1_000_000 / u128::from(hz);
+    kprintln!(
+        "smp: {SMP_TEST_CALLS} remote calls (flush all, flush a page, unload nothing) to cores {aps} took {us} us"
+    );
+    for k in aps.iter() {
+        let [spin, entry, _] = SERVED[k].each_ref().map(|c| c.load(Ordering::Relaxed));
+        kprintln!(
+            "smp: core {k} served {} of them: {spin} in the lock's spin loop, {entry} in the 0xF0 entry",
+            spin + entry
+        );
+        if spin + entry != SMP_TEST_CALLS {
+            kprintln!("TEST FAIL: core {k} served {} remote calls", spin + entry);
+            super::exit(super::ExitCode::Failure)
+        }
+    }
+}
 
 /// `test=smp`'s tick hook, on core 0.
 #[cfg(feature = "selftest")]
 fn smp_test_tick(n: u64) {
+    const CALLS_AT: u64 = 5;
     const WAIT: u64 = 50;
     const AT_LEAST: u64 = 10;
-    if n < SMP_TEST_START[0].load(Ordering::Relaxed) + WAIT {
+    let start = SMP_TEST_START[0].load(Ordering::Relaxed);
+    if !SMP_TEST_CALLED.load(Ordering::Relaxed) {
+        if n >= start + CALLS_AT {
+            SMP_TEST_CALLED.store(true, Ordering::Relaxed);
+            smp_test_calls();
+            record_smp_test_start();
+        }
+        return;
+    }
+    if n < start + WAIT {
         return;
     }
     let mut ok = true;
     for (k, start) in SMP_TEST_START.iter().enumerate().take(cores()).skip(1) {
         let ticks = super::irq::ticks(k) - start.load(Ordering::Relaxed);
+        let stale = SERVED[k][STALE_ENTRIES].load(Ordering::Relaxed);
         kprintln!(
-            "smp: core {k}, APIC ID {}: {ticks} timer ticks while core 0 took {WAIT}",
+            "smp: core {k}, APIC ID {}: {ticks} timer ticks while core 0 took {WAIT}; {stale} 0xF0 entries found their call served",
             apic_id(k)
         );
         ok &= ticks >= AT_LEAST;
     }
     if ok {
-        kprintln!("smp: every AP started and takes timer ticks");
+        kprintln!("smp: every AP started, serves remote calls and takes timer ticks");
         kprintln!("TEST PASS");
         super::exit(super::ExitCode::Success)
     }

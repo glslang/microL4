@@ -13,7 +13,12 @@
 //!   against [`ObjectMemory`], computed once at the end of step 5: RAM the
 //!   kernel hands out, inside the direct map, outside the kernel image; and
 //!   from boot step 8 `.rootimage`'s reclaimed pages ([`reclaim`]).
-//! - The scheduler's queues live in a static that only `Objects` reaches.
+//! - The scheduler's queues live in a static that only `Objects` reaches,
+//!   one scheduler per core (M11).
+//! - From M11, [`Threads::stall`] makes every core hold nothing of a
+//!   thread before an invocation touches it: this core saves its FP state
+//!   and bases, and a remote `Stall` goes to the thread's core if that core
+//!   runs it or holds them; [`serve_stall`] is that core's side.
 //! - The hooks: a new TCB gets its initial fields, the initial FP state and
 //!   a place in the debug list, a new PML4 the kernel's half; a TCB's last
 //!   capability suspends it and drops its FP and FS/GS-base ownership; a
@@ -50,11 +55,12 @@ use l4core::ipc::{self, IpcEnv};
 use l4core::irq::{self, Action, IRQS, Interrupts, IrqTable, Routing, SintAction};
 use l4core::kernel::{Kernel, Preempted};
 use l4core::objmem::ObjectMemory;
-use l4core::sched::{Scheduler, Scheduling};
+use l4core::sched::{self, Scheduler, Scheduling};
 use l4core::slot::{Slot, SlotAddr, SlotMemory};
-use l4core::smp::MAX_CORES;
+use l4core::smp::{CoreMask, MAX_CORES, RemoteCall};
 use l4core::syscall;
 use l4core::tcb::{self, EpRef, NtfnRef, REGS_OFFSET, TcbRef, Tcbs, Threads, XSAVE_OFFSET};
+use l4core::trap::TrapFrame;
 
 use super::{
     BootFacts, StaticCell, apic, entry, fpu, hyperv, io, ioapic, paging, phys_to_virt, smp, thread,
@@ -117,7 +123,9 @@ struct SchedulerCell(UnsafeCell<Scheduler>);
 
 // SAFETY: kernel code reaches the schedulers only through `Objects`, which
 // exists only while its core holds the kernel lock (`Objects::begin`), with
-// interrupts off, so no two cores touch them at once; `Objects`'
+// interrupts off, or while its core serves the holder's remote call
+// (`serve_stall`), during which the holder waits and holds no reference
+// into a scheduler; so no two cores touch them at once. `Objects`'
 // `Scheduling` methods are the only way to them, and each reference they
 // give lives no longer than the borrow of the `Objects` it came through.
 unsafe impl Sync for SchedulerCell {}
@@ -228,8 +236,9 @@ pub fn bootinfo_frames(paddr: u64) -> &'static mut BootInfo {
 /// memory and its hooks into the rest of the kernel. Make one with
 /// [`Objects::begin`] at the start of each kernel operation (a system call,
 /// a boot step, a self-test's call), and drop it when the operation ends or
-/// is preempted. Only the core that holds the kernel lock makes one, so
-/// two never run at once (M11).
+/// is preempted. Only the core that holds the kernel lock makes one, or a
+/// core serving its remote call while it waits, so two never run at once
+/// (M11).
 pub struct Objects {
     memory: &'static ObjectMemory,
     /// The lock holder's core: `Scheduling::core`.
@@ -255,6 +264,25 @@ impl Objects {
         Objects {
             memory,
             core: smp::core(),
+        }
+    }
+
+    /// The view a core serving the holder's `Stall` uses, with the
+    /// holder's authority (`docs/design.md`, "Remote calls"): its
+    /// `Scheduling::core` is the holder's. Panics in debug builds unless
+    /// this core is serving a remote call.
+    fn for_remote_call() -> Objects {
+        let memory = MEMORY
+            .get()
+            .expect("kernel objects exist only after arch::init");
+        debug_assert!(
+            smp::serving(),
+            "core {} uses kernel objects for a remote call it is not serving",
+            smp::core()
+        );
+        Objects {
+            memory,
+            core: smp::holder(),
         }
     }
 
@@ -500,6 +528,54 @@ impl Threads for Objects {
         // the notification and no slot, kernel code or static data.
         unsafe { ptr::write(phys_to_virt(at) as *mut u64, value) };
     }
+
+    /// M11 (`docs/design.md`, "Stall"): this core saves `t`'s FP state and
+    /// bases if its registers hold them, as when `t` is the caller or ran
+    /// here last; then, if `t`'s core is another and runs `t` or holds its
+    /// FP state or bases, a remote `Stall` makes it hold nothing of `t`,
+    /// and this core waits for it. A thread runs, and its state is held,
+    /// only on its affinity's core, so no other core is asked.
+    fn stall(&mut self, t: TcbRef) {
+        fpu::release(t);
+        thread::release_bases(self, t);
+        let k = self.affinity(t);
+        if k != self.core
+            && (self.scheduler_of(k).current() == Some(t)
+                || fpu::holds(k, t)
+                || thread::holds_bases(k, t))
+        {
+            smp::remote_call(RemoteCall::Stall(t.get()), CoreMask::single(k));
+        }
+    }
+}
+
+/// Serves `Stall(t)` on this core for the lock holder, which waits
+/// (`docs/design.md`, "Stall"; seL4 `ipiStallCoreCallback`). `entry` is the
+/// frame of the entry from ring 3 this core is in, with whether a stall
+/// gives that entry up (a system call or an exception), or `None` with no
+/// such entry. If `t` is this core's current thread, its registers go from
+/// the frame to its TCB, `sched::stall_current` gives it up (a given-up
+/// entry's `Running` thread becomes `Restart`) and this core loads the
+/// kernel PML4. Then this core saves `t`'s FP state and bases if its
+/// registers hold them. Returns whether `t` was the current thread.
+pub fn serve_stall(t: TcbRef, entry: Option<(&TrapFrame, bool)>) -> bool {
+    let me = smp::core();
+    let mut k = Objects::for_remote_call();
+    let took = k.scheduler_of(me).current() == Some(t);
+    if took {
+        // A thread is current only while it runs in ring 3 or its core is
+        // in an entry from it, which is recorded before it spins.
+        let (frame, give_up) =
+            entry.unwrap_or_else(|| panic!("core {me} runs {:#x} outside an entry", t.get()));
+        let mut regs = k.regs(t);
+        l4core::entry::save(frame, &mut regs);
+        k.set_regs(t, &regs);
+        sched::stall_current(&mut k, me, give_up);
+        paging::set_vm_root(Cap::NULL);
+    }
+    fpu::release(t);
+    thread::release_bases(&mut k, t);
+    took
 }
 
 /// Endpoint words and IPC buffer reads through the direct map, for
@@ -596,6 +672,12 @@ impl Hypercalls for Objects {
 
     fn vp_index(&mut self) -> u64 {
         hyperv::vp_index()
+    }
+
+    /// The SynIC is core 0's (M11): `Eom` and `VpIndex` act on the running
+    /// processor's, so other cores refuse them.
+    fn on_core_zero(&self) -> bool {
+        self.core == 0
     }
 }
 

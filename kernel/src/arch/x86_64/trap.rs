@@ -34,6 +34,7 @@ use core::arch::{asm, global_asm};
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
+use l4core::smp::REMOTE_CALL_VECTOR;
 use l4core::trap::{self as t, KernelTrap, Report, TrapFrame};
 use l4core::window::{DeviceWindow, LAPIC_PAGE};
 
@@ -352,9 +353,14 @@ extern "C" fn debug_from_user(frame: u64) -> ! {
 }
 
 /// NMI, `#DF` and `#MC`, from either ring, on their own IST stacks. Fatal;
-/// never reads GS or the interrupted RSP.
+/// never reads GS or the interrupted RSP. From M11, a core that takes one
+/// while another core ends the run, which is how that core's NMI arrives,
+/// halts at once, printing nothing.
 extern "C" fn trap_fatal(frame: *const TrapFrame) -> ! {
     let cr2 = cpu::read_cr2();
+    if smp::stopped_elsewhere() {
+        super::halt()
+    }
     // SAFETY: as in `trap_from_kernel`; `trap_fatal_entry` pushed the frame
     // on the vector's IST stack.
     let frame = unsafe { &*frame };
@@ -399,6 +405,16 @@ unsafe fn on_fresh_stack(f: extern "C" fn(u64) -> !, arg: u64) -> ! {
 /// address staying valid, such as a pinned value: in practice, at the end of
 /// `kmain` or of an entry path.
 pub fn idle() -> ! {
+    // The last thing before `sti; hlt`: nothing after it reads shared
+    // state.
+    smp::unlock();
+    idle_unlocked()
+}
+
+/// Enters the idle loop at the top of this core's kernel stack, without
+/// the kernel lock: [`idle`] after its release, and the remote-call IPI's
+/// entry from the idle loop, which never took it (M11).
+fn idle_unlocked() -> ! {
     #[cfg(feature = "selftest")]
     let entry = if smp::core() == 0 && selftest::idle_test_running() {
         idle_loop_int as *const () as u64
@@ -408,8 +424,6 @@ pub fn idle() -> ! {
     #[cfg(not(feature = "selftest"))]
     let entry = idle_loop as *const () as u64;
     let top = gdt::kernel_stack_top();
-    // The last thing before `sti; hlt`: nothing below reads shared state.
-    smp::unlock();
     // SAFETY: the loop enables interrupts and halts; it touches no memory and
     // never returns, and every interrupt leaves it through
     // `trap_from_kernel`. Kernel code runs on one stack with no pinned or
@@ -432,12 +446,30 @@ pub fn idle() -> ! {
 /// (M11). After the interrupt, the resume hook an M4 self-test installed,
 /// if any, runs on core 0, and restarts the operation an interrupt
 /// preempted; otherwise the scheduler runs, and a thread the interrupt
-/// woke, or one preempted in a system call, goes on.
+/// woke, or one preempted in a system call, goes on. The remote-call IPI
+/// serves its call without the lock and idles again (M11): an idle core
+/// runs no thread, so no stall takes one.
 extern "C" fn interrupt_from_idle(vector: u64) -> ! {
     #[cfg(feature = "selftest")]
     let (rsp, rflags) = (selftest::rsp(), selftest::rflags());
-    smp::lock();
     let vector = vector as u8;
+    if vector == REMOTE_CALL_VECTOR {
+        let took = smp::remote_call_entry(None);
+        debug_assert!(!took, "a stall took an idle core's thread");
+        // A self-test on core 0 still sees the interrupt, an MSI on 0xF0
+        // in `test=redteam-vectors`, and its resume hook runs under the
+        // lock, as after any other.
+        #[cfg(feature = "selftest")]
+        if smp::core() == 0 {
+            selftest::count_idle_interrupt(vector);
+            if let Some(resume) = selftest::RESUME_HOOK.get() {
+                smp::lock();
+                resume()
+            }
+        }
+        idle_unlocked()
+    }
+    smp::lock();
     irq::handle(vector);
     // The self-tests run on core 0; the other cores only idle and tick.
     #[cfg(feature = "selftest")]

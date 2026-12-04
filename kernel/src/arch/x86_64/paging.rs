@@ -19,6 +19,9 @@
 //!   capabilities: they call `l4core::vspace` and apply its flush;
 //! - [`set_vm_root`], on every exit to a thread, with the capability in its
 //!   VSpace slot;
+//! - from M11, [`apply_here`] and [`unload`], for a core serving the lock
+//!   holder's remote `Flush` and `Unload`, which [`apply`] and [`finalise`]
+//!   send to every other core that needs them;
 //! - [`unmap_rootimage`], at the end of boot step 8, which takes
 //!   `.rootimage` out of the kernel window and lets paging structures lie
 //!   in its reclaimed pages.
@@ -32,7 +35,7 @@ use l4core::cap::{Cap, CapType};
 use l4core::cpu::Feature;
 use l4core::handoff::Handoff;
 use l4core::slot::{SlotAddr, SlotMemory};
-use l4core::smp::MAX_CORES;
+use l4core::smp::{CoreMask, MAX_CORES, RemoteCall};
 use l4core::vspace::{
     self, ADDR_4K, BACKREFS, BuildInput, ENTRIES, Flush, KERNEL_HALF, KernelLayout, KernelTables,
     PML4, PagingStore, STRUCTURE_LIMIT, Table,
@@ -379,11 +382,40 @@ impl PagingStore for Objects {
 }
 
 /// Applies a flush `l4core::vspace` returned, after the writes it covers
-/// ("TLB maintenance"): `invlpg` for a page [H5], a CR3 reload for
-/// everything not global [H4]. The kernel's only `invlpg` and only CR3
-/// reload. Flushes do not depend on which VSpace is loaded: an `invlpg` of
-/// another VSpace's page drops at worst one unrelated translation.
+/// ("TLB maintenance"), on this core and, from M11, as a remote `Flush` on
+/// every other core whose loaded VSpace is a user PML4, waiting for them
+/// (`docs/design.md`, "Translations"): once it returns, no core holds the
+/// translation. `Flush` does not name its VSpace, so a core running another
+/// user VSpace flushes too, which costs only refills.
 pub fn apply(flush: Flush) {
+    apply_here(flush);
+    if flush != Flush::None {
+        let kernel = kernel_pml4().0;
+        let user = |pml4: u64| pml4 != 0 && pml4 != kernel;
+        smp::remote_call(RemoteCall::Flush(flush), other_cores(user));
+    }
+}
+
+/// The other cores that run and whose recorded PML4 `wanted` accepts. The
+/// lock holder only: another core changes its record only under the lock
+/// or while serving the holder's remote call.
+fn other_cores(wanted: impl Fn(u64) -> bool) -> CoreMask {
+    let me = smp::core();
+    let mut mask = CoreMask::EMPTY;
+    for (k, loaded) in LOADED.iter().enumerate().take(smp::cores()) {
+        if k != me && wanted(loaded.load(Ordering::Relaxed)) {
+            mask.set(k);
+        }
+    }
+    mask
+}
+
+/// Applies `flush` on this core only: `invlpg` for a page [H5], a CR3
+/// reload for everything not global [H4]. The kernel's only `invlpg` and
+/// only CR3 reload, for [`apply`] and for a core serving a remote `Flush`.
+/// Flushes do not depend on which VSpace is loaded: an `invlpg` of another
+/// VSpace's page drops at worst one unrelated translation.
+pub fn apply_here(flush: Flush) {
     match flush {
         Flush::None => {}
         Flush::Page(vaddr) => {
@@ -496,15 +528,28 @@ pub fn init_object<K: PagingStore + ?Sized>(k: &mut K, cap: Cap) {
 }
 
 /// The `finalise` hook's part for Frame and paging-structure capabilities
-/// (`docs/design.md`, "Deletion"): if the last capability to the loaded
-/// PML4 goes, the kernel PML4 is loaded first; then `l4core::vspace`
-/// unmaps what the capability maps, and its flush is applied. Nothing
-/// for other capabilities.
+/// (`docs/design.md`, "Deletion"): if the last capability to a PML4 goes,
+/// the kernel PML4 is loaded first wherever it is loaded, here and, from
+/// M11, by a remote `Unload` on every other core that has it loaded
+/// ("Translations"); then `l4core::vspace` unmaps what the capability maps,
+/// and its flush is applied. Nothing for other capabilities.
 pub fn finalise<K: SlotMemory + PagingStore + ?Sized>(k: &mut K, cap: Cap, last: bool) {
-    if cap.cap_type() == CapType::Pml4 && last && read_cr3() & ADDR_4K == cap.object() {
-        set_vm_root(Cap::NULL);
+    if cap.cap_type() == CapType::Pml4 && last {
+        let pml4 = cap.object();
+        unload(pml4);
+        smp::remote_call(RemoteCall::Unload(pml4), other_cores(|l| l == pml4));
     }
     apply(vspace::finalise(k, cap, last));
+}
+
+/// Loads the kernel PML4, and records it, if CR3 holds `pml4`, which is
+/// about to be finalised: for [`finalise`] and a core serving a remote
+/// `Unload`. A thread running in that VSpace here faults at its next user
+/// access, as it does on one core when its VSpace is deleted.
+pub fn unload(pml4: u64) {
+    if read_cr3() & ADDR_4K == pml4 {
+        set_vm_root(Cap::NULL);
+    }
 }
 
 /// The `moved` hook's part: a mapped Frame or paging structure's
@@ -823,6 +868,26 @@ mod vspace_test {
         fn scheduler_mut(&mut self) -> &mut Scheduler {
             self.0.scheduler_mut()
         }
+
+        fn core(&self) -> usize {
+            self.0.core()
+        }
+
+        fn cores(&self) -> usize {
+            self.0.cores()
+        }
+
+        fn scheduler_of(&self, core: usize) -> &Scheduler {
+            self.0.scheduler_of(core)
+        }
+
+        fn scheduler_of_mut(&mut self, core: usize) -> &mut Scheduler {
+            self.0.scheduler_of_mut(core)
+        }
+
+        fn request_reschedule(&mut self, core: usize) {
+            self.0.request_reschedule(core)
+        }
     }
 
     impl Threads for Wired {
@@ -856,6 +921,10 @@ mod vspace_test {
 
         fn set_notification_word(&mut self, n: NtfnRef, offset: u64, value: u64) {
             self.0.set_notification_word(n, offset, value)
+        }
+
+        fn stall(&mut self, t: TcbRef) {
+            self.0.stall(t)
         }
     }
 
@@ -908,6 +977,10 @@ mod vspace_test {
 
         fn vp_index(&mut self) -> u64 {
             self.0.vp_index()
+        }
+
+        fn on_core_zero(&self) -> bool {
+            self.0.on_core_zero()
         }
     }
 

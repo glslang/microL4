@@ -105,7 +105,8 @@ fn debug_call(_: &mut Objects, _: TcbRef, call: DebugCall) {
 }
 
 /// `DebugDumpScheduler`: one line per TCB, newest first: its address,
-/// state, priority, where it resumes, and `*` for the caller.
+/// state, priority, where it resumes, from M11 its core (every core's
+/// threads are listed), and `*` for the caller.
 #[cfg(feature = "debug")]
 fn dump_scheduler(k: &Objects, caller: TcbRef) {
     use l4core::tcb::{Tcbs, ThreadState};
@@ -119,9 +120,10 @@ fn dump_scheduler(k: &Objects, caller: TcbRef) {
             regs.fault_ip
         };
         kprintln!(
-            "tcb {:#x}: {state:?}, priority {}, at {at:#x}{}",
+            "tcb {:#x}: {state:?}, priority {}, at {at:#x}, core {}{}",
             t.get(),
             k.priority(t),
+            k.affinity(t),
             if t == caller { " *" } else { "" }
         );
     });

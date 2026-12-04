@@ -78,7 +78,14 @@ pub fn kernel_stack_top() -> u64 {
 /// which is on one of them on every kernel path, so that the IST handlers
 /// and the panic path can call it whatever GS holds.
 pub fn stack_layout() -> StackLayout {
-    stack_layout_of(core_of_stack(rsp()).unwrap_or(0))
+    stack_layout_of(core_by_stack())
+}
+
+/// This core's number found from RSP, for the paths that may run with the
+/// user's GS: the IST handlers and the panic path (M11). 0 off every stack
+/// set, which only the loader's stack before `_start` switches is.
+pub fn core_by_stack() -> usize {
+    core_of_stack(rsp()).unwrap_or(0)
 }
 
 /// Where core `core`'s kernel stack and four IST stacks lie.
