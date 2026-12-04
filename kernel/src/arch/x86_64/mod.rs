@@ -52,7 +52,7 @@ pub use hyperv::{hypercalls_enabled, set_up_synic};
 pub use objects::for_each_tcb;
 pub use objects::{Objects, bootinfo_frames};
 pub use rootimage::take_rootimage;
-pub use smp::{go, start_cores};
+pub use smp::{Stop, go, start_cores, stop};
 pub use thread::exit_to_scheduled;
 #[cfg_attr(
     not(feature = "selftest"),
@@ -251,10 +251,12 @@ pub enum ExitCode {
     Failure = 0x11,
 }
 
-/// Ends the run. Under QEMU this exits through `isa-debug-exit`; anywhere
-/// else, including Hyper-V, it halts and the host stops the VM. Never
-/// inlined: it is one of the three functions a release kernel may call
-/// [`io`] from, which the disassembly check finds by its symbol.
+/// Ends the run, from any core. Under QEMU this exits through
+/// `isa-debug-exit`; anywhere else, including Hyper-V, it first halts the
+/// other started cores by NMI, as a panic does (M11), then halts, and the
+/// host stops the VM. Never inlined: it is one of the three functions a
+/// release kernel may call [`io`] from, which the disassembly check finds
+/// by its symbol.
 #[inline(never)]
 pub fn exit(code: ExitCode) -> ! {
     if hypervisor().is_qemu() {
@@ -262,6 +264,8 @@ pub fn exit(code: ExitCode) -> ! {
         // port, and writing to it only ends the emulator.
         unsafe { io::outl(DEBUG_EXIT_PORT, code as u32) };
     }
+    // Whoever ends the run first, the others halt.
+    let _ = smp::stop();
     halt()
 }
 

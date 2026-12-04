@@ -19,7 +19,11 @@
 //!   [`user_syscall`], [`user_exception`] and [`user_interrupt`]. Each
 //!   saves the frame into the current thread's registers, hands the work
 //!   to `crate::dispatch` or `irq::handle`, and ends through the
-//!   scheduler (`thread::exit_to_scheduled`).
+//!   scheduler (`thread::exit_to_scheduled`). From M11 each first takes
+//!   the kernel lock, with the entry recorded for a remote `Stall` while it
+//!   waits; the remote-call IPI's entry serves its call without the lock
+//!   and goes straight back to ring 3 ([`return_unlocked`]) unless the call
+//!   stalled the thread.
 //! - [`exit_to_user`] leaves for a thread from its saved [`Regs`]: the
 //!   frame comes from `l4core::entry::exit_frame`, and `exit_sysret` or
 //!   `exit_iret` pops it, runs `swapgs`, and returns.
@@ -43,6 +47,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use l4core::entry::{FMASK, STAR, SYSCALL_VECTOR, UserEntry, exit_frame, lower_half};
 use l4core::regs::{Exit, Regs};
 use l4core::sched::Scheduling;
+use l4core::smp::REMOTE_CALL_VECTOR;
 use l4core::tcb::{TcbRef, Tcbs};
 use l4core::trap::{TrapFrame, USER_CS, USER_DS};
 
@@ -330,18 +335,44 @@ extern "C" fn compat_from_user() -> ! {
 /// trap frame the stub built, at the top of the kernel stack (or, for
 /// `#DB`, on IST4, which nothing else uses meanwhile), and `entry` what
 /// `l4core::entry::classify` made of it. The core takes the kernel lock
-/// first (M11).
+/// first (M11), recording the entry meanwhile for a remote `Stall`; the
+/// remote-call IPI serves its call first, without the lock
+/// (`docs/design.md`, "Remote calls").
 pub(super) fn from_user(frame: &TrapFrame, entry: UserEntry) -> ! {
-    smp::lock();
+    let give_up = match entry {
+        UserEntry::Syscall | UserEntry::Exception { .. } => true,
+        UserEntry::Interrupt(REMOTE_CALL_VECTOR) => {
+            if !smp::remote_call_entry(Some(frame)) {
+                return_unlocked(frame)
+            }
+            false
+        }
+        UserEntry::Interrupt(_) => false,
+        UserEntry::Fatal => panic!("fatal trap from ring 3: {}", trap::report(frame, 0)),
+    };
+    let stalled = smp::lock_from_user(frame, give_up);
     #[cfg(feature = "selftest")]
     if let Some(hook) = selftest::USER_ENTRY_HOOK.get() {
         hook(frame, entry)
+    }
+    if stalled {
+        // A stall took the current thread while this entry waited
+        // (`docs/design.md`, "Stall"): its registers are in its TCB, and a
+        // system call or exception was given up, to run again when the
+        // thread next runs. An interrupt is still handled; then this core,
+        // which has no current thread, chooses anew.
+        if let UserEntry::Interrupt(vector) = entry
+            && vector != REMOTE_CALL_VECTOR
+        {
+            irq::handle(vector);
+        }
+        thread::exit_to_scheduled()
     }
     match entry {
         UserEntry::Syscall => user_syscall(frame),
         UserEntry::Exception { vector, error, cr2 } => user_exception(frame, vector, error, cr2),
         UserEntry::Interrupt(vector) => user_interrupt(frame, vector),
-        UserEntry::Fatal => panic!("fatal trap from ring 3: {}", trap::report(frame, 0)),
+        UserEntry::Fatal => unreachable!("a fatal entry panicked"),
     }
 }
 
@@ -466,6 +497,36 @@ pub fn exit_to_user(regs: &Regs) -> ! {
         asm!(
             "jmp {stub}",
             stub = in(reg) stub,
+            in("rdi") &raw const frame,
+            options(noreturn),
+        )
+    }
+}
+
+/// Leaves the remote-call IPI's entry for ring 3 without the lock (M11,
+/// `docs/design.md`, "Remote calls"), resuming what the IPI interrupted
+/// with the registers in `frame`, by `iretq`. The frame is sanitised as
+/// every exit's is (`l4core::entry::exit_frame`), so `iretq` cannot fault.
+/// Reads nothing shared: the thread's TCB is untouched, and its CR3, bases
+/// and FP state are still in their registers.
+fn return_unlocked(frame: &TrapFrame) -> ! {
+    let mut regs = Regs::default();
+    l4core::entry::save(frame, &mut regs);
+    let (frame, path) = exit_frame(&regs);
+    debug_assert!(matches!(path, Exit::Iret), "an interrupt returns by iretq");
+    // SAFETY: as in `exit_to_user`: `frame` is a complete frame from
+    // `exit_frame` whose path is `Iret` (an interrupt's saved registers
+    // never ask for `sysretq`), in this function's own stack frame, which
+    // the stub makes the stack; it pops the frame and leaves ring 0, so
+    // nothing on the kernel stack is used again. The entry ran `swapgs`
+    // and this path kept GS on the per-CPU area, so the stub's `swapgs`
+    // gives the thread its GS base back. RIP and RSP are below 2^47, CS
+    // and SS the user selectors and RFLAGS masked, so `iretq` cannot
+    // fault in ring 0.
+    unsafe {
+        asm!(
+            "jmp {stub}",
+            stub = in(reg) exit_iret as *const () as u64,
             in("rdi") &raw const frame,
             options(noreturn),
         )

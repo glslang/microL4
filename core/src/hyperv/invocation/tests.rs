@@ -285,6 +285,38 @@ fn eom_and_vp_index_need_the_unrestricted_capability() {
     assert!(w.k.dev.hypercalls.is_empty());
 }
 
+/// M11 (ADR 0030): off core 0, `Eom` and `VpIndex` are `IllegalOperation`
+/// with no hypercall made, after every earlier check, so a restricted
+/// capability is refused as before; the hypercalls, which the partition
+/// owns, still work there. Back on core 0 both work again.
+#[test]
+fn eom_and_vp_index_are_refused_off_core_0() {
+    let mut w = world();
+    assert_eq!(
+        mint(&mut w, S_M1, S_HV, 9 | MINT_POST | MINT_SIGNAL),
+        ok(&[])
+    );
+    w.k.dev.core = 1;
+    for l in [label::EOM, label::VP_INDEX] {
+        assert_eq!(call(&mut w, S_HV, l, &[]), error(ILLEGAL));
+        assert_eq!(call(&mut w, S_M1, l, &[]), error(ILLEGAL));
+    }
+    assert_eq!(call(&mut w, S_HV, label::VP_INDEX + 1, &[]), error(ILLEGAL));
+    assert!(w.k.dev.hypercalls.is_empty(), "a refused call made one");
+    assert_eq!(call(&mut w, S_HV, label::SIGNAL_EVENT, &[9, 1]), ok(&[0]));
+    assert_eq!(call(&mut w, S_M1, label::SIGNAL_EVENT, &[9, 2]), ok(&[0]));
+    assert_eq!(
+        call(&mut w, S_HV, label::POST_MESSAGE, &[9, 1, 0]),
+        ok(&[0])
+    );
+    assert_eq!(w.k.dev.hypercalls.len(), 3);
+    w.k.dev.hypercalls.clear();
+    w.k.dev.core = 0;
+    assert_eq!(call(&mut w, S_HV, label::EOM, &[]), ok(&[]));
+    assert_eq!(call(&mut w, S_HV, label::VP_INDEX, &[]), ok(&[7]));
+    assert_eq!(w.k.dev.hypercalls, [Hypercall::Eom, Hypercall::VpIndex]);
+}
+
 #[test]
 fn a_restricted_capability_acts_only_on_its_connection_with_its_rights() {
     let mut w = world();

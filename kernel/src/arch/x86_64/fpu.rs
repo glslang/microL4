@@ -150,6 +150,29 @@ pub fn switch_to(t: TcbRef) {
     here.store(t.get(), Ordering::Relaxed);
 }
 
+/// If this core's registers hold `t`'s x87 and SSE state, XSAVE64s it into
+/// `t`'s area and owns none (M11, "Stall": the holder for a thread it is
+/// about to touch, and a core serving a `Stall`). Nothing otherwise. `t`
+/// must be a live TCB.
+pub fn release(t: TcbRef) {
+    let here = &OWNER[smp::core()];
+    if here.load(Ordering::Relaxed) != t.get() {
+        return;
+    }
+    // SAFETY: as in `switch_to` for its owner: `t` owns this core's
+    // registers, so it is live (finalisation calls `forget`), and its area
+    // is 64-byte aligned TCB memory that only XSAVE64 and XRSTOR64 reach.
+    unsafe { xsave64(area(t)) };
+    here.store(0, Ordering::Relaxed);
+}
+
+/// Whether core `core`'s registers hold `t`'s x87 and SSE state: for the
+/// lock holder, which reads another core's owner only while that core
+/// cannot change it (M11).
+pub fn holds(core: usize, t: TcbRef) -> bool {
+    OWNER[core].load(Ordering::Relaxed) == t.get()
+}
+
 /// Drops ownership on every core whose registers `t` owns, without
 /// saving: `t` is being finalised, and the next XRSTOR64 loads every
 /// enabled component, so nothing of its state survives into another

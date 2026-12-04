@@ -1,8 +1,10 @@
 //! Kernel debug output on COM1, in a kernel built with `debug` only.
 //!
-//! There is one core, and kernel code runs with interrupts off except in the
-//! idle loop, which prints nothing, so the writer needs no lock. An NMI or
-//! machine-check panic can split a line; both end the run.
+//! Kernel code runs with interrupts off except in the idle loop, which
+//! prints nothing. From M11 every core prints, and each line goes out under
+//! the serial writer's print lock, so lines from two cores never
+//! interleave; a panic waits for the lock at most 10 ms, then prints
+//! anyway, since a core stopped by NMI may hold it.
 //!
 //! Without `debug`, COM1 belongs to the `uart` server and the kernel has
 //! no writer: `kprintln!` expands to `if false { let _ = format_args!(..); }`,
@@ -27,7 +29,5 @@ macro_rules! kprintln {
 
 #[cfg(feature = "debug")]
 pub fn print(args: core::fmt::Arguments<'_>) {
-    use core::fmt::Write;
-    // The serial writer never fails, so there is nothing to report.
-    let _ = crate::arch::serial::Writer.write_fmt(args);
+    crate::arch::serial::print(args);
 }

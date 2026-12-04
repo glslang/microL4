@@ -239,6 +239,14 @@ pub trait Hypercalls {
 
     /// This processor's VP index.
     fn vp_index(&mut self) -> u64;
+
+    /// Whether the invocation runs on core 0, the boot processor, whose
+    /// SynIC the kernel set up (M11, ADR 0030). `Eom` and `VpIndex` act on
+    /// the running processor, so on any other core they are refused, after
+    /// every earlier check. With one core it always does.
+    fn on_core_zero(&self) -> bool {
+        true
+    }
 }
 
 /// Decodes and performs the Hypervisor invocation `msg` of the capability
@@ -297,6 +305,10 @@ pub fn invoke<K: Threads + Hypercalls + ?Sized>(
             u64::from(k.signal_event(call))
         }
         label::EOM | label::VP_INDEX if !hv.may_manage() => {
+            return Err(SyscallError::IllegalOperation.into());
+        }
+        // M11: the SynIC is core 0's.
+        label::EOM | label::VP_INDEX if !k.on_core_zero() => {
             return Err(SyscallError::IllegalOperation.into());
         }
         label::EOM => {

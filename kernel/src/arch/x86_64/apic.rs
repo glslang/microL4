@@ -251,8 +251,8 @@ pub fn send_fixed(apic_id: u8, vector: u8) {
     send_ipi(a::icr_fixed(apic_id, vector));
 }
 
-/// Sends an NMI to the local APIC with ID `apic_id`.
-#[cfg(feature = "selftest")]
+/// Sends an NMI to the local APIC with ID `apic_id`: from M11 how a core
+/// ending the run stops the others.
 pub fn send_nmi(apic_id: u8) {
     send_ipi(a::icr_nmi(apic_id));
 }
