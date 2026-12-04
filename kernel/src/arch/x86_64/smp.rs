@@ -329,6 +329,10 @@ fn serve(me: usize) -> bool {
                 e.stalled.store(true, Ordering::Relaxed);
             }
         }
+        Some(RemoteCall::Sint(action)) => {
+            debug_assert_eq!(me, 0, "a SINT write served off core 0");
+            hyperv::sint_action(action);
+        }
         None => panic!("smp: core {me}: a remote call {words:#x?} that names nothing"),
     }
     e.serving.store(false, Ordering::Relaxed);

@@ -121,8 +121,8 @@ pub fn xapic_mode() {
 
 /// An AP's local APIC (M11, boot step 11), after [`xapic_mode`], printing
 /// nothing: every LVT masked, TPR 0, the SVR, stale vectors acknowledged,
-/// ESR cleared, the error LVT at `0xFE`, then LINT1 unmasked as NMI
-/// (`docs/design.md`, "Interrupts and IPIs"); LINT0 stays masked.
+/// ESR cleared and the error LVT at `0xFE`; LINT0 and LINT1 stay masked,
+/// as the BSP's do (`docs/design.md`, "Interrupts and IPIs").
 /// The AP entry checked [`integrated`] first.
 pub fn init_ap() {
     let version = Version(read(a::VERSION));
@@ -134,7 +134,6 @@ pub fn init_ap() {
     acknowledge_stale();
     read_esr();
     write(a::LVT_ERROR, a::LVT_ERROR_VALUE);
-    write(a::LVT_LINT1, LVT_LINT1_NMI);
 }
 
 /// Whether this core's local APIC is integrated, as every core's must be:
@@ -142,10 +141,6 @@ pub fn init_ap() {
 pub fn integrated() -> bool {
     Version(read(a::VERSION)).integrated()
 }
-
-/// LINT1 as NMI on an AP: delivery mode NMI (100b, bits 8-10), edge,
-/// active high, unmasked; the vector is ignored.
-const LVT_LINT1_NMI: u32 = 0b100 << 8;
 
 /// Writes EOI until no ISR bit is set, at most 256 times: the firmware may
 /// have left a vector in service, which would hold back every vector of its

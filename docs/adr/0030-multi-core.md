@@ -54,7 +54,9 @@ The rest of microL4 constrains the choice:
     state and FS/GS bases. It makes a `Running` thread whose system call or
     exception entry is waiting for the lock `Restart`, as seL4's
     `ipiStallCoreCallback` does, and sets that core's action to
-    `ChooseNew`.
+    `ChooseNew`;
+  - `Sint(action)`, to core 0 alone: a SINT write that `IRQControl_GetSint`
+    or a SINT's last handler's deletion makes on another core.
 
   Every TCB invocation stalls each TCB it names first, as do suspend and
   finalisation. The holder saves `t`'s FP state and bases from its own
@@ -75,7 +77,8 @@ The rest of microL4 constrains the choice:
   unloads it from every core that has it in CR3. PCID stays off.
 - **Interrupts.** Every I/O APIC pin, MSI, the HPET's FSB route and the
   SynIC stay on core 0. `Hypervisor_Eom` and `Hypervisor_VpIndex` are
-  `IllegalOperation` on any other core.
+  `IllegalOperation` on any other core; SINT writes go to core 0 by
+  remote call. Every AP masks LINT0 and LINT1, as the BSP does.
 - **BootInfo.** The 32-bit field `cores` sits at offset 464, taken from
   `reserved0`, which shrinks to 44 bytes. The version stays 1: a kernel
   before M11 wrote 0 there, and every M11 kernel writes at least 1.
