@@ -13,6 +13,7 @@
 //! kernel: selftest         # or: release, the kernel built without features
 //! exit: success            # or: failure, or timeout
 //! timeout: 60              # seconds; optional, at most 60
+//! smp: 4                   # (M11) processors, 1 to 8; optional, default 2
 //! qemu_args: -cpu qemu64   # optional; appended to the QEMU command line
 //! expect: microL4 kernel   # a substring of one serial line
 //! next: root: microL4      # the very next line must start with this
@@ -67,6 +68,11 @@
 //! what the guest does, so the steps after it match from the next line
 //! on; the lines that arrive while it runs are matched when it ends. The
 //! log records the port and each exchange as `xtask:` lines.
+//!
+//! From M11, `smp: <n>` gives the machine `n` processors (`-smp n`), from
+//! 1 to [`qemu::MAX_SMP`]; a scenario without it has
+//! [`qemu::DEFAULT_SMP`], so a second core idles and ticks beside every
+//! test. `qemu_args:` may not set the processors ([`qemu::refuse_smp`]).
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -158,6 +164,8 @@ pub struct Scenario {
     pub forbid: Vec<String>,
     /// (M9) The network device, if any.
     pub nic: Option<Nic>,
+    /// (M11) The machine's processors, QEMU's `-smp`.
+    pub smp: u8,
 }
 
 pub fn parse(name: &str, text: &str) -> Result<Scenario> {
@@ -169,6 +177,7 @@ pub fn parse(name: &str, text: &str) -> Result<Scenario> {
     let mut steps = Vec::new();
     let mut forbid = Vec::new();
     let mut nic = None;
+    let mut smp = None;
     // The first `udp_echo:`'s line, which needs a `nic:`.
     let mut udp_echo_line = None;
     for (n, raw) in text.lines().enumerate() {
@@ -203,7 +212,20 @@ pub fn parse(name: &str, text: &str) -> Result<Scenario> {
                 kernel = Kernel::parse(value)
                     .ok_or_else(|| err("kernel must be `selftest` or `release`"))?
             }
-            "qemu_args" => qemu_args.extend(value.split_whitespace().map(String::from)),
+            "qemu_args" => {
+                let args: Vec<String> = value.split_whitespace().map(String::from).collect();
+                qemu::refuse_smp(&args, &err("`qemu_args:`"))?;
+                qemu_args.extend(args);
+            }
+            "smp" if smp.is_some() => return Err(err("a second `smp:`").into()),
+            "smp" => {
+                smp = Some(qemu::parse_smp(value).ok_or_else(|| {
+                    err(&format!(
+                        "smp must be a number of processors from 1 to {}",
+                        qemu::MAX_SMP
+                    ))
+                })?);
+            }
             "qemu" => {
                 return Err(err("unknown key \"qemu\"; QEMU arguments go in `qemu_args:`").into());
             }
@@ -347,6 +369,7 @@ pub fn parse(name: &str, text: &str) -> Result<Scenario> {
         steps,
         forbid,
         nic,
+        smp: smp.unwrap_or(qemu::DEFAULT_SMP),
     })
 }
 
@@ -614,6 +637,26 @@ pub fn run_all(
     results.into_iter().map(|(_, o)| o).collect()
 }
 
+/// QEMU's command line for `sc`: the machine with `sc.smp` processors,
+/// booting `disk` on `ovmf`; COM1 on stdio and no display or monitor; then
+/// the QMP monitor's and the NIC's arguments, if any; and last the
+/// scenario's `qemu_args:`, which the parser has kept from setting the
+/// processors.
+fn command(
+    sc: &Scenario,
+    ovmf: &Path,
+    disk: &Path,
+    qmp_args: &[String],
+    nic_args: &[String],
+) -> std::process::Command {
+    let mut cmd = qemu::machine(ovmf, disk, sc.smp);
+    cmd.args(["-display", "none", "-serial", "stdio", "-monitor", "none"])
+        .args(qmp_args)
+        .args(nic_args)
+        .args(&sc.qemu_args);
+    cmd
+}
+
 /// Boots one scenario. Returns whether it passed and a printable report.
 fn run_one(
     sc: &Scenario,
@@ -651,11 +694,7 @@ fn run_one(
     };
     let nic_args = nic.map_or_else(Vec::new, |(nic, port)| qemu::nic_args(nic, port));
     let start = Instant::now();
-    let mut child = qemu::base_command(&disk)?
-        .args(["-display", "none", "-serial", "stdio", "-monitor", "none"])
-        .args(&qmp_args)
-        .args(&nic_args)
-        .args(&sc.qemu_args)
+    let mut child = command(sc, &qemu::ovmf()?, &disk, &qmp_args, &nic_args)
         .stdin(if sends { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1056,7 +1095,111 @@ expect: TEST PASS   # the kernel's success marker
                 steps: vec![expect("microL4 kernel"), expect("TEST PASS")],
                 forbid: vec![],
                 nic: None,
+                smp: 2,
             }
+        );
+    }
+
+    #[test]
+    fn parses_smp() {
+        // Without `smp:`, two processors.
+        assert_eq!(parse("x", HELLO).unwrap().smp, 2);
+        for (value, n) in [("1", 1), ("2", 2), ("4", 4), ("8", 8), ("4   # four", 4)] {
+            let s = parse("x", &format!("smp: {value}\n{HELLO}")).unwrap();
+            assert_eq!(s.smp, n, "{value:?}");
+            // It is not a step, and adds nothing to `qemu_args:`.
+            assert_eq!(s.steps, parse("x", HELLO).unwrap().steps);
+            assert!(s.qemu_args.is_empty());
+        }
+        // Anywhere in the file.
+        let s = parse("x", &format!("{HELLO}smp: 1\n")).unwrap();
+        assert_eq!(s.smp, 1);
+        for value in [
+            "0", "9", "16", "-1", "+2", "two", "0x2", "2.0", "2 4", "1-4", "  # none",
+        ] {
+            let e = parse("t", &format!("exit: success\nsmp: {value}\nexpect: x\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("t.scenario:2: smp must be a number of processors from 1 to 8"),
+                "{value:?} gave {e:?}"
+            );
+        }
+        let e = parse("t", "smp: 2\nexit: success\nsmp: 2\nexpect: x\n").unwrap_err();
+        assert!(
+            e.to_string().contains("t.scenario:3: a second `smp:`"),
+            "{e}"
+        );
+        // `qemu_args:` cannot set the processors behind `smp:`'s back.
+        for args in [
+            "-smp 4",
+            "-cpu qemu64 -smp 4",
+            "--smp 4",
+            "-machine smp.cpus=4",
+        ] {
+            let e = parse(
+                "t",
+                &format!("exit: success\nexpect: x\nqemu_args: {args}\n"),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                e.contains("t.scenario:3: `qemu_args:` may not set the processors")
+                    && e.contains("with `smp:`"),
+                "{args:?} gave {e:?}"
+            );
+        }
+        // Other arguments that only mention processors are fine.
+        let s = parse(
+            "t",
+            "exit: success\nexpect: x\nqemu_args: -cpu max,smap=on\n",
+        )
+        .unwrap();
+        assert_eq!(s.qemu_args, ["-cpu", "max,smap=on"]);
+    }
+
+    fn args_of(cmd: &std::process::Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The command line a scenario boots: the machine with its processors,
+    /// once, then COM1, the monitor's and the NIC's arguments, and the
+    /// scenario's own last.
+    #[test]
+    fn the_command_line_has_the_scenarios_processors() {
+        let ovmf = Path::new("/fw/OVMF.fd");
+        let disk = Path::new("/s/disk.img");
+        let machine = |n: u8| args_of(&qemu::machine(ovmf, disk, n));
+        let s = parse("x", HELLO).unwrap();
+        let got = args_of(&command(&s, ovmf, disk, &[], &[]));
+        let mut want = machine(2);
+        want.extend(["-display", "none", "-serial", "stdio", "-monitor", "none"].map(String::from));
+        assert_eq!(got, want);
+        assert_eq!(got[4..6], ["-smp", "2"]);
+
+        let s = parse(
+            "x",
+            &format!("smp: 4\nnic: virtio-net\nqemu_args: -global hpet.msi=on\n{HELLO}"),
+        )
+        .unwrap();
+        let qmp = ["-qmp".to_string(), "tcp:127.0.0.1:1".into()];
+        let nic = qemu::nic_args(Nic::VirtioNet, 40123);
+        let got = args_of(&command(&s, ovmf, disk, &qmp, &nic));
+        let mut want = machine(4);
+        want.extend(["-display", "none", "-serial", "stdio", "-monitor", "none"].map(String::from));
+        want.extend(qmp.iter().cloned());
+        want.extend(nic);
+        want.extend(["-global", "hpet.msi=on"].map(String::from));
+        assert_eq!(got, want);
+        assert_eq!(got.iter().filter(|a| *a == "-smp").count(), 1);
+        assert_eq!(got[4..6], ["-smp", "4"]);
+
+        let s = parse("x", &format!("smp: 1\n{HELLO}")).unwrap();
+        assert_eq!(
+            args_of(&command(&s, ovmf, disk, &[], &[]))[4..6],
+            ["-smp", "1"]
         );
     }
 
@@ -1634,8 +1777,8 @@ udp_echo: 1000
     /// `Test-L4Vhdx.ps1 -Scenario` follows the Hyper-V checks' scenarios,
     /// which are in this format: each must parse here, so a typo shows on
     /// the host. The script ignores QEMU's `kernel:`, `exit:`, `timeout:`,
-    /// `qemu_args:` and `nic:`, and reads `cmdline:` only for the guest's
-    /// `net.ip=`, which a `udp_echo:` sends to.
+    /// `qemu_args:`, `nic:` and `smp:`, and reads `cmdline:` only for the
+    /// guest's `net.ip=`, which a `udp_echo:` sends to.
     #[test]
     fn hyperv_scenarios_parse() {
         let all = load_dir(&crate::root().join("tools/hyperv")).unwrap();

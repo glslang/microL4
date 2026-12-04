@@ -30,7 +30,8 @@ commands:
   build             build the user crates, both kernels with the root task
                     embedded, and the loader
   image             build target/xtask/image/disk.img and disk.vhdx
-  run [--nic]       boot the image under OVMF, COM1 on stdio (Ctrl-A X quits);
+  run [--nic] [--smp <n>]
+                    boot the image under OVMF, COM1 on stdio (Ctrl-A X quits);
                     with --nic, a virtio-net NIC whose port 7 is UDP port
                     5555 on the host's loopback (nc -u 127.0.0.1 5555)
   test [names...] [--bless]
@@ -49,8 +50,8 @@ commands:
                     invocations each, the million), two at a time, logs in
                     target/xtask/scenarios/fuzz-<seed>/; no host tests
   clippy            clippy with -D warnings on every crate and target
-  gdb               boot under QEMU paused, with GDB attached
-  acpidump [-- <qemu args>]
+  gdb [--smp <n>]   boot under QEMU paused, with GDB attached
+  acpidump [--smp <n>] [-- <qemu args>]
                     boot QEMU with `acpidump test=hello` and write the ACPI
                     tables the loader dumps (default
                     target/xtask/acpidump/acpi.dump); with --from-log, read
@@ -63,6 +64,8 @@ options:
                     (image defaults to test=hello, run and gdb to none)
   --kernel <name>   the kernel image, run and gdb boot: selftest (the
                     default), or release, built without features
+  --smp <n>         the processors run, gdb and acpidump give the machine,
+                    1 to 8 (default 2); a scenario sets them with smp:
   --seeds <a>-<b>   the seeds fuzz runs
   --count <n>       invocations a fuzz seed makes
   --out <file>      where acpidump writes the dump
@@ -78,13 +81,27 @@ struct Options {
     from_log: Option<PathBuf>,
     bless: bool,
     nic: bool,
+    /// (M11) `--smp`: the processors `run`, `gdb` and `acpidump` boot with.
+    smp: Option<u8>,
     seeds: Option<(u64, u64)>,
     count: Option<u64>,
     rest: Vec<String>,
 }
 
+impl Options {
+    /// The processors the machine gets: `--smp`, or two.
+    fn smp(&self) -> u8 {
+        self.smp.unwrap_or(qemu::DEFAULT_SMP)
+    }
+}
+
 fn parse_args() -> Result<Options> {
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+/// Parses the command and options, the program's name left out.
+fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Options> {
+    let mut args = args.into_iter();
     let mut opts = Options {
         command: args.next().unwrap_or_else(|| "help".into()),
         release: false,
@@ -94,6 +111,7 @@ fn parse_args() -> Result<Options> {
         from_log: None,
         bless: false,
         nic: false,
+        smp: None,
         seeds: None,
         count: None,
         rest: Vec::new(),
@@ -113,6 +131,15 @@ fn parse_args() -> Result<Options> {
             }
             "--bless" => opts.bless = true,
             "--nic" => opts.nic = true,
+            "--smp" => {
+                let v = args.next().ok_or("--smp needs a number")?;
+                opts.smp = Some(qemu::parse_smp(&v).ok_or_else(|| {
+                    format!(
+                        "--smp {v:?}: not a number of processors from 1 to {}",
+                        qemu::MAX_SMP
+                    )
+                })?);
+            }
             "--seeds" => {
                 let v = args.next().ok_or("--seeds needs <a>-<b>")?;
                 let (a, b) = v.split_once('-').unwrap_or((&v, &v));
@@ -148,12 +175,7 @@ fn dispatch(opts: &Options) -> Result<ExitCode> {
         compile::Profile::Dev
     };
     let kernel = opts.kernel;
-    if opts.bless && opts.command != "test" {
-        return Err("--bless is only for `test`".into());
-    }
-    if opts.nic && opts.command != "run" {
-        return Err("--nic is only for `run`; a scenario asks for one with `nic:`".into());
-    }
+    check_options(opts)?;
     match opts.command.as_str() {
         "build" => {
             let art = compile::build(profile, &[Kernel::Selftest, Kernel::Release])?;
@@ -203,13 +225,13 @@ fn dispatch(opts: &Options) -> Result<ExitCode> {
                 );
             }
             extra.extend(opts.rest.iter().cloned());
-            return qemu::run_interactive(&disk, &extra);
+            return qemu::run_interactive(&disk, opts.smp(), &extra);
         }
         "gdb" => {
             let art = compile::build(profile, &[kernel])?;
             let dir = xtask_dir().join("gdb");
             let disk = image::build_disk(&dir, &art, kernel, opts.cmdline.as_deref())?;
-            return qemu::run_gdb(&disk, art.kernel(kernel)?, &dir);
+            return qemu::run_gdb(&disk, opts.smp(), art.kernel(kernel)?, &dir);
         }
         "test" => return test(profile, &opts.rest, opts.bless),
         "fuzz" => {
@@ -221,6 +243,7 @@ fn dispatch(opts: &Options) -> Result<ExitCode> {
                 profile,
                 opts.from_log.as_deref(),
                 opts.out.as_deref(),
+                opts.smp(),
                 &opts.rest,
             );
         }
@@ -229,6 +252,32 @@ fn dispatch(opts: &Options) -> Result<ExitCode> {
         other => return Err(format!("unknown command {other:?}\n\n{USAGE}").into()),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Refuses an option the command does not take, and QEMU arguments that
+/// would set the processors behind `--smp`'s back.
+fn check_options(opts: &Options) -> Result<()> {
+    let command = opts.command.as_str();
+    if opts.bless && command != "test" {
+        return Err("--bless is only for `test`".into());
+    }
+    if opts.nic && command != "run" {
+        return Err("--nic is only for `run`; a scenario asks for one with `nic:`".into());
+    }
+    if opts.smp.is_some() && !matches!(command, "run" | "gdb" | "acpidump") {
+        return Err(
+            "--smp is only for `run`, `gdb` and `acpidump`; a scenario sets its processors \
+             with `smp:`"
+                .into(),
+        );
+    }
+    if opts.smp.is_some() && opts.from_log.is_some() {
+        return Err("--from-log boots nothing, so it takes no --smp".into());
+    }
+    if matches!(command, "run" | "acpidump") {
+        qemu::refuse_smp(&opts.rest, &format!("`{command}`'s QEMU arguments"))?;
+    }
+    Ok(())
 }
 
 fn test(profile: compile::Profile, only: &[String], bless: bool) -> Result<ExitCode> {
@@ -450,6 +499,93 @@ mod fuzz_tests {
             );
             assert_eq!(s.forbid, ["KERNEL PANIC", "TEST FAIL"]);
             assert_eq!(s.steps.len(), 3);
+            assert_eq!(s.smp, qemu::DEFAULT_SMP);
+        }
+    }
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options> {
+        parse_args_from(args.iter().map(|a| a.to_string()))
+    }
+
+    /// Parses and checks `args` as `dispatch` would, returning the error.
+    fn refused(args: &[&str]) -> String {
+        match parse(args).and_then(|o| check_options(&o)) {
+            Ok(()) => panic!("{args:?} was accepted"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn smp_defaults_to_two() {
+        for command in ["run", "gdb", "acpidump"] {
+            let o = parse(&[command]).unwrap();
+            assert_eq!((o.smp, o.smp()), (None, 2), "{command}");
+            check_options(&o).unwrap();
+        }
+    }
+
+    #[test]
+    fn run_gdb_and_acpidump_take_smp() {
+        for command in ["run", "gdb", "acpidump"] {
+            for (value, n) in [("1", 1), ("2", 2), ("4", 4), ("8", 8)] {
+                let o = parse(&[command, "--smp", value]).unwrap();
+                assert_eq!((o.smp, o.smp()), (Some(n), n), "{command} --smp {value}");
+                check_options(&o).unwrap();
+            }
+        }
+        let o = parse(&["run", "--nic", "--smp", "4", "--kernel", "release"]).unwrap();
+        assert_eq!((o.nic, o.smp(), o.kernel), (true, 4, Kernel::Release));
+        check_options(&o).unwrap();
+        let o = parse(&["acpidump", "--smp", "1", "--", "-machine", "hpet=off"]).unwrap();
+        assert_eq!(o.smp(), 1);
+        assert_eq!(o.rest, ["-machine", "hpet=off"]);
+        check_options(&o).unwrap();
+    }
+
+    #[test]
+    fn bad_smp_options_are_refused() {
+        for value in ["0", "9", "-1", "two", "0x2", ""] {
+            let e = parse(&["run", "--smp", value]).err().unwrap().to_string();
+            assert_eq!(
+                e,
+                format!("--smp {value:?}: not a number of processors from 1 to 8"),
+                "{value:?}"
+            );
+        }
+        let e = parse(&["run", "--smp"]).err().unwrap().to_string();
+        assert_eq!(e, "--smp needs a number");
+        for command in ["test", "build", "image", "fuzz", "clippy"] {
+            let e = refused(&[command, "--smp", "4"]);
+            assert!(
+                e.starts_with("--smp is only for `run`, `gdb` and `acpidump`"),
+                "{e}"
+            );
+        }
+        assert_eq!(
+            refused(&["acpidump", "--from-log", "com1.log", "--smp", "2"]),
+            "--from-log boots nothing, so it takes no --smp"
+        );
+        // QEMU arguments cannot set the processors behind `--smp`'s back.
+        for (command, args) in [
+            ("run", &["--", "-smp", "4"][..]),
+            ("run", &["--smp", "2", "--", "-smp", "4"]),
+            ("acpidump", &["--", "-machine", "smp.cpus=4"]),
+            ("acpidump", &["--", "--smp", "4"]),
+        ] {
+            let mut all = vec![command];
+            all.extend(args);
+            let e = refused(&all);
+            assert!(
+                e.starts_with(&format!(
+                    "`{command}`'s QEMU arguments may not set the processors"
+                )),
+                "{all:?} gave {e:?}"
+            );
         }
     }
 }

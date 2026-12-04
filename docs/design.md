@@ -4286,7 +4286,10 @@ check), hand-made edge cases and a random-bytes proptest, all under Miri. The
 q35 dumps show an ACPI 2.0 RSDP (revision 2) with an XSDT, one processor,
 the local APIC at `0xfee00000`, one I/O APIC at `0xfec00000` with GSI base 0,
 the HPET at `0xfed00000`, and one ECAM range at `0xe0000000` for buses 0 to
-255; `hpet=off` removes the HPET table.
+255; `hpet=off` removes the HPET table. They came from QEMU's default of one
+processor. From M11 `cargo xtask acpidump` boots with `--smp`'s count, 2
+unless given, and names it in the dump's first line; `--smp 1` makes those
+dumps again.
 
 ### What user space gets, and kernel devices
 
@@ -5454,9 +5457,10 @@ fault of root or of `watch`, which have no handler and print nothing.
 
 ### The harness
 
-Five new scenario directives and values in M7, `screendump:` in M8, and
-`nic:` and `udp_echo:` in M9 (`xtask/src/scenario.rs`); a scenario without
-them runs exactly as before.
+Five new scenario directives and values in M7, `screendump:` in M8, `nic:`
+and `udp_echo:` in M9, and `smp:` in M11 (`xtask/src/scenario.rs`); a
+scenario without the M7 to M9 ones runs exactly as before, and from M11 one
+without `smp:` has two processors.
 
 | Directive | Meaning |
 | --- | --- |
@@ -5468,6 +5472,7 @@ them runs exactly as before.
 | `screendump: <name>` | (M8) right after an `expect:` or `next:` (a parse error otherwise): once that step has matched, and before any later `send:` is written, xtask takes the screen through QEMU's QMP `screendump`, and when the boot has ended compares it pixel for pixel with `tests/qemu/golden/<name>.png`. QEMU connects to a loopback port xtask listens on (`-qmp tcp:127.0.0.1:<port>`), and such a scenario boots with `-parallel none`, so that a machine without a display device fails rather than giving the parallel port's text console. The screen stays beside `serial.log` as `<name>.png`; a mismatch fails the scenario, saying how many pixels differ and in what box, or that the sizes differ, and adds `<name>.diff.png`, the golden at a quarter of its brightness with each differing pixel magenta. `cargo xtask test <scenario> --bless` (only `test` takes `--bless`) writes a screen that differs, or has no golden, as the golden, but only in a run that passed everything else, and never over a golden whose `Source` text is `microL4 host render`: it leaves that one as it is and the scenario fails, saying the golden is the host's (host test `bless_leaves_a_host_render_golden_as_it_is`). Besides `--bless`, only xtask's host test `tui_screendumps_are_the_host_render` writes a golden, with `MICROL4_BLESS=1`: the `tui` scenario's, which the host draws ([The screendump goldens](#golden-tests)); nothing else writes one. A name is lowercase letters, digits, `-` and `_`, used by one scenario only, and every file in `tests/qemu/golden/` must be a screendump some scenario takes (host test `repo_goldens_are_used_and_read`). Goldens are PNG, palette-indexed at 256 colours or fewer, with QEMU's version as their `Source` text, or `microL4 host render` for the host's, which a mismatch names when it differs. The comparison is exact, with no tolerance or mask: the guest must keep the screen still from the line the screendump follows until it is taken, say by waiting for a `send:` after it, and so cannot blink a cursor. `screendump` takes q35's std VGA, which OVMF sets to 1280x800 from its EDID (`-vga std -global VGA.xres=640 -global VGA.yres=480` gives 640x480); OVMF's own text is drawn as its lines reach COM1, so a screendump before the loader runs can catch it part drawn |
 | `nic: virtio-net` | (M9) the machine gets a `virtio-net-pci` on QEMU's user networking, with a free loopback UDP port forwarded to the guest's port 7, in place of the default NIC; `cargo xtask run --nic` does the same with port 5555 ([The harness: `nic:` and `udp_echo:`](#the-harness-nic-and-udp_echo)) |
 | `udp_echo: <count>` | (M9) right after an `expect:` or `next:`, in a scenario with `nic:`: once that step has matched, xtask sends `count` datagrams through the forwarded port, at most 8 unanswered, and checks every echo, listening 500 ms past the last; like a `send:`, the steps after it match from the next line on ([The harness: `nic:` and `udp_echo:`](#the-harness-nic-and-udp_echo)) |
+| `smp: <n>` | (M11) the machine gets `n` processors, QEMU's `-smp n`, from 1 to 8, `MAX_CORES`; another value, or a second `smp:`, is a parse error. A scenario without it has 2, so a second core idles and ticks beside every test ([Multi-core (M11)](#multi-core-m11), "Code and tests"). `qemu::base_command()` puts `-smp` right after `-cpu`, so every boot has it. `qemu_args:` may not set the processors: `-smp`, `--smp` or an `smp.` property (`-machine smp.cpus=4`) there is a parse error, so a run had the count its scenario names. `cargo xtask run`, `gdb` and `acpidump` take `--smp <n>`, with the same range and default, and refuse the same QEMU arguments after `--`; every other command refuses `--smp`. Until the kernel starts the other processors, OVMF keeps them parked, and every earlier scenario passes with two; `acpi` says `smp: 2` and expects `2 processors` in the MADT line. Host tests: `parses_smp`, `the_command_line_has_the_scenarios_processors`, `the_machine_has_its_processors`, `parses_processor_counts`, `other_arguments_may_not_set_the_processors` and `option_tests` |
 
 **Timing.** A `send:` must have an `expect:` above it (a parse error
 otherwise): until the guest's uart has started, OVMF reads COM1, where a key

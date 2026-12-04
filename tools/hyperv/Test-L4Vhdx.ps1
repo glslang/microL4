@@ -30,8 +30,9 @@ missing or a bad echo fails the run. Nothing reads the pipe while the
 datagrams go, and net may print its gateway line meanwhile, so run a
 udp_echo: scenario with -Raw, which copies COM1's bytes off the pipe as
 they come. The scenario's
-kernel:, exit:, timeout:, qemu_args: and nic: are QEMU's and are ignored,
-and so is cmdline: but for net.ip=: the VHDX carries its own command line.
+kernel:, exit:, timeout:, qemu_args:, nic: and smp: are QEMU's and are
+ignored (the VM's processors are its own), and so is cmdline: but for
+net.ip=: the VHDX carries its own command line.
 
 Unlike `cargo xtask test`, which ends the boot at a next: that fails, the
 script records the failure and goes on from the next step that is not a
@@ -157,8 +158,9 @@ function Read-L4Scenario([string] $Path) {
         if ($key -eq 'cmdline') {
             # The VHDX has its own; a udp_echo: takes its net.ip= from this.
             $cmdline = $value
-        } elseif ($key -in 'kernel', 'exit', 'timeout', 'qemu_args', 'nic') {
-            # QEMU's: the VHDX has its own kernel, and the VM its adapter.
+        } elseif ($key -in 'kernel', 'exit', 'timeout', 'qemu_args', 'nic', 'smp') {
+            # QEMU's: the VHDX has its own kernel, and the VM its adapter
+            # and processors.
         } elseif ($value -eq '' -and $key -in 'expect', 'next', 'send', 'forbid', 'screendump') {
             throw "${Path}:${n}: empty $key line"
         } elseif ($key -eq 'expect') {

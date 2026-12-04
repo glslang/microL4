@@ -28,7 +28,7 @@ pub fn version() -> Result<String> {
 
 /// OVMF firmware: `$OVMF_FD` if set, else the first distribution path that
 /// exists.
-fn ovmf() -> Result<PathBuf> {
+pub fn ovmf() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("OVMF_FD") {
         return Ok(p.into());
     }
@@ -39,24 +39,65 @@ fn ovmf() -> Result<PathBuf> {
         .ok_or_else(|| "OVMF.fd not found; install ovmf, run tools/setup.sh, or set OVMF_FD".into())
 }
 
-/// The machine every boot uses: q35, 256 MiB, OVMF, the disk, and the
-/// isa-debug-exit device the kernel's test exits rely on. Display, serial and
-/// monitor are left to the caller.
+/// The processors a boot gets unless a scenario's `smp:` or the `--smp`
+/// option says otherwise (M11): a second core idles and ticks beside every
+/// test.
+pub const DEFAULT_SMP: u8 = 2;
+/// The most processors `smp:` and `--smp` give: the kernel's `MAX_CORES`.
+pub const MAX_SMP: u8 = 8;
+
+/// A processor count for `smp:` or `--smp`: a decimal number from 1 to
+/// [`MAX_SMP`], digits only.
+pub fn parse_smp(value: &str) -> Option<u8> {
+    Some(value)
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse().ok())
+        .filter(|n| (1..=MAX_SMP).contains(n))
+}
+
+/// Refuses QEMU arguments that would set the processors: `-smp`, `--smp`,
+/// or a `smp.` property (`-machine smp.cpus=4`). `smp:` and `--smp` alone
+/// set them, so the count a run had is the one its scenario or command
+/// line names. `whose` says where the arguments came from.
+pub fn refuse_smp(args: &[String], whose: &str) -> std::result::Result<(), String> {
+    match args
+        .iter()
+        .find(|a| matches!(a.as_str(), "-smp" | "--smp") || a.contains("smp."))
+    {
+        Some(a) => Err(format!(
+            "{whose} may not set the processors ({a:?}): a scenario sets them with `smp:`, \
+             and `run`, `gdb` and `acpidump` with `--smp <n>`"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The machine every boot uses: q35, `smp` processors, 256 MiB, OVMF, the
+/// disk, and the isa-debug-exit device the kernel's test exits rely on.
+/// Display, serial and monitor are left to the caller.
 ///
 /// The CPU is `max` without LA57: QEMU's default `qemu64` lacks SMEP, SMAP
 /// and XSAVE, which the kernel requires (`docs/design.md`, CPU features),
 /// and the loader refuses 5-level paging. A later `-cpu` argument, such as a
-/// scenario's `qemu_args:`, overrides it.
-pub fn base_command(disk: &Path) -> Result<Command> {
+/// scenario's `qemu_args:`, overrides it; one that sets the processors is
+/// refused ([`refuse_smp`]).
+pub fn base_command(disk: &Path, smp: u8) -> Result<Command> {
+    Ok(machine(&ovmf()?, disk, smp))
+}
+
+/// [`base_command`] with the firmware given, for the host tests.
+pub fn machine(ovmf: &Path, disk: &Path, smp: u8) -> Command {
     let mut cmd = Command::new(QEMU);
-    cmd.args(["-machine", "q35", "-cpu", "max,la57=off", "-m", "256M"])
-        .arg("-no-reboot")
+    cmd.args(["-machine", "q35", "-cpu", "max,la57=off"])
+        .arg("-smp")
+        .arg(smp.to_string())
+        .args(["-m", "256M", "-no-reboot"])
         .arg("-bios")
-        .arg(ovmf()?)
+        .arg(ovmf)
         .arg("-drive")
         .arg(format!("format=raw,file={}", disk.display()))
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
-    Ok(cmd)
+    cmd
 }
 
 /// A scenario's `nic:` (from M9): the network device the machine gets.
@@ -140,9 +181,12 @@ pub fn describe_exit(code: Option<i32>) -> String {
 }
 
 /// `cargo xtask run`: COM1 and the QEMU monitor share the terminal.
-pub fn run_interactive(disk: &Path, extra: &[String]) -> Result<ExitCode> {
-    println!("booting {}; Ctrl-A X quits QEMU", rel(disk));
-    let status = base_command(disk)?.arg("-nographic").args(extra).status()?;
+pub fn run_interactive(disk: &Path, smp: u8, extra: &[String]) -> Result<ExitCode> {
+    println!("booting {} with -smp {smp}; Ctrl-A X quits QEMU", rel(disk));
+    let status = base_command(disk, smp)?
+        .arg("-nographic")
+        .args(extra)
+        .status()?;
     println!("\n{}", describe_exit(status.code()));
     Ok(if status.code() == Some(GUEST_SUCCESS) {
         ExitCode::SUCCESS
@@ -153,15 +197,16 @@ pub fn run_interactive(disk: &Path, extra: &[String]) -> Result<ExitCode> {
 
 /// `cargo xtask gdb`: QEMU waits for GDB on port 1234 before the firmware
 /// runs; COM1 goes to a log file so GDB keeps the terminal.
-pub fn run_gdb(disk: &Path, kernel: &Path, dir: &Path) -> Result<ExitCode> {
+pub fn run_gdb(disk: &Path, smp: u8, kernel: &Path, dir: &Path) -> Result<ExitCode> {
     let serial_log = dir.join("serial.log");
-    let mut qemu = base_command(disk)?
+    let mut qemu = base_command(disk, smp)?
         .args(["-s", "-S", "-display", "none", "-monitor", "none"])
         .arg("-serial")
         .arg(format!("file:{}", serial_log.display()))
         .stdin(Stdio::null())
         .spawn()?;
     println!("COM1 is logged to {}", rel(&serial_log));
+    println!("-smp {smp}: GDB sees each processor as a thread (`info threads`)");
     println!("the kernel runs at its link address; try `hbreak kernel::kmain` then `continue`");
     let status = Command::new("gdb")
         .arg("-q")
@@ -445,6 +490,85 @@ mod tests {
                 "virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56,romfile=",
             ]
         );
+    }
+
+    /// The arguments of a command, as strings.
+    fn args_of(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn the_machine_has_its_processors() {
+        let cmd = machine(Path::new("/fw/OVMF.fd"), Path::new("/d/disk.img"), 2);
+        assert_eq!(cmd.get_program(), QEMU);
+        assert_eq!(
+            args_of(&cmd),
+            [
+                "-machine",
+                "q35",
+                "-cpu",
+                "max,la57=off",
+                "-smp",
+                "2",
+                "-m",
+                "256M",
+                "-no-reboot",
+                "-bios",
+                "/fw/OVMF.fd",
+                "-drive",
+                "format=raw,file=/d/disk.img",
+                "-device",
+                "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            ]
+        );
+        for n in [1, 4, MAX_SMP] {
+            let args = args_of(&machine(Path::new("o"), Path::new("d"), n));
+            let at: Vec<usize> = (0..args.len()).filter(|&i| args[i] == "-smp").collect();
+            assert_eq!(at.len(), 1, "{args:?}");
+            assert_eq!(args[at[0] + 1], n.to_string());
+        }
+    }
+
+    #[test]
+    fn parses_processor_counts() {
+        assert_eq!(DEFAULT_SMP, 2);
+        for (text, n) in [("1", 1), ("2", 2), ("4", 4), ("8", 8), ("08", 8)] {
+            assert_eq!(parse_smp(text), Some(n), "{text:?}");
+        }
+        for bad in [
+            "", "0", "9", "16", "256", "-1", "+2", " 2", "2 ", "two", "0x2", "2.0", "1e1",
+        ] {
+            assert_eq!(parse_smp(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn other_arguments_may_not_set_the_processors() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(refuse_smp(&[], "x"), Ok(()));
+        assert_eq!(
+            refuse_smp(&args(&["-cpu", "qemu64", "-global", "hpet.msi=on"]), "x"),
+            Ok(())
+        );
+        for (bad, arg) in [
+            (&["-smp", "4"][..], "-smp"),
+            (&["-vga", "none", "--smp", "4"], "--smp"),
+            (&["-machine", "smp.cpus=4"], "smp.cpus=4"),
+            (&["-machine", "q35,smp.sockets=2"], "q35,smp.sockets=2"),
+        ] {
+            let e = refuse_smp(&args(bad), "t.scenario:3: `qemu_args:`").unwrap_err();
+            assert_eq!(
+                e,
+                format!(
+                    "t.scenario:3: `qemu_args:` may not set the processors ({arg:?}): a \
+                     scenario sets them with `smp:`, and `run`, `gdb` and `acpidump` with \
+                     `--smp <n>`"
+                ),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
