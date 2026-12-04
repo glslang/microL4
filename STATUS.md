@@ -1,5 +1,5 @@
 # Status
-Current milestone: M11 · Multi-core (started 2026-12-04; PLAN.md, "M11 · Multi-core", the owner's choice among the stretch goals): every core runs user threads under one big kernel lock, as seL4 does. Started with the design note; nothing built yet. M10 · Red team is done (PR #11, merged 2026-12-03), its three accepted findings hardened since (PR #12, merged 2026-12-04).
+Current milestone: M11 · Multi-core (started 2026-12-04; PLAN.md, "M11 · Multi-core", the owner's choice among the stretch goals): every core runs user threads under one big kernel lock, as seL4 does. Built and passing on QEMU (PR #13): every done-when clause but the last, including `cargo xtask fuzz --smp 4`'s million invocations over four cores. The fresh reviewer's and the red team's findings are fixed; the reviewer's re-check is pending. Then the done-when's last clause, the owner's Hyper-V check on a four-processor VM (CI's `microl4-vhdx-m11-check`; `tools/hyperv/README.md`, "At the M11 check"). M10 · Red team is done (PR #11, merged 2026-12-03), its three accepted findings hardened since (PR #12, merged 2026-12-04).
 
 ## Done
 - [x] M0 · Bootstrap and tooling (PR #1, merged 2026-10-29)
@@ -71,16 +71,21 @@ Current milestone: M11 · Multi-core (started 2026-12-04; PLAN.md, "M11 · Multi
 - [x] Merge PR #11 (2026-12-03).
 - [x] The follow-ups the red team proposed: R23's, R24's and R25's hardening (Done).
 - [x] Merge the follow-ups' PR (PR #12, merged 2026-12-04).
-- [ ] M11 design note: a "Multi-core" section in `docs/design.md` (start-up, per-CPU state, the big lock, remote calls, per-core scheduling and affinity, TLB shootdown, FP state and bases, interrupts), the sections it changes, `docs/abi.md` (`TCB_SetAffinity`, BootInfo's cores) and its ADRs; a fresh spec check against seL4's SMP sources.
-- [ ] M11 `core/`: the per-core scheduler with affinity and reschedule requests, the remote-call protocol, the MADT's processors, `TCB_SetAffinity`'s decoding; the model learns affinity.
-- [ ] M11 kernel: the trampoline and INIT-SIPI-SIPI, each core's GDT, TSS, stacks, per-CPU area and timer; the big lock, remote calls (stall, translation flush, FP save) and reschedule IPIs.
-- [ ] M11 user side and harness: `TCB_SetAffinity` in `libsys`, the root task's multi-core tests, a per-scenario CPU count in xtask, and the done-when scenarios under `-smp 4`.
-- [ ] M11 close: `cargo xtask test`, a red-team pass on the new code, a fresh reviewer, STATUS, PR; then the owner's Hyper-V check on a four-processor VM.
+- [x] M11 design note: a "Multi-core" section in `docs/design.md` (start-up, per-CPU state, the big lock, remote calls, per-core scheduling and affinity, TLB shootdown, FP state and bases, interrupts), the sections it changes, `docs/abi.md` (`TCB_SetAffinity`, BootInfo's cores) and its ADRs; a fresh spec check against seL4's SMP sources.
+- [x] M11 `core/`: the per-core scheduler with affinity and reschedule requests, the remote-call protocol, the MADT's processors, `TCB_SetAffinity`'s decoding; the model learns affinity.
+- [x] M11 kernel: the trampoline and INIT-SIPI-SIPI, each core's GDT, TSS, stacks, per-CPU area and timer; the big lock, remote calls (stall, translation flush, FP save) and reschedule IPIs.
+- [x] M11 user side and harness: `TCB_SetAffinity` in `libsys`, the root task's multi-core tests, a per-scenario CPU count in xtask, and the done-when scenarios under `-smp 4`.
+- [ ] M11 close: `cargo xtask test`, the million and a red-team pass are done (see Last session), the fresh reviewer's findings fixed; left: the reviewer's re-check and sign-off, then the PR's final state.
+- [ ] The owner's M11 Hyper-V check: CI's `microl4-vhdx-m11-check` (`tools/hyperv/README.md`, "At the M11 check"): `m11-smp` on a four-processor VM is M11's last done-when clause; the `smp-*` runs show the rest on real cores.
 - [ ] Optional: the owner's M10 Hyper-V check, CI's `microl4-vhdx-m10-check` (nine images; `tools/hyperv/README.md`, "At M10", says what each settles). Open until it runs: the 12 SMAP-stopped `retfq` and `iretq` probes and `int1` from ring 3 (`redteam-exceptions`, `-entry`); the M5 `mov ss` fix on the M10 tree (`redteam-movss`); deferred single steps before a fault, a device vector and `sysenter`; stale translations and paging-structure caches on a real TLB (`redteam-tlb`, `-paging`); I2 with Hyper-V's servers (`-paging-servers`); A19 and M18 on the real hypervisor (`-hyperv`); R6, T2 and the stretches on a real tick, and R2's cancel loops at up to 2^18 waiters on the release kernel (`-sched`, `-sched-release`), which decide whether the cancel loops need a dying-marker loop. Whether Hyper-V's APIC refuses MSI vectors 0 to 15 or sets ISR for one on `0xFF` cannot be tested there: no device sends an MSI but the host.
 - [x] After M10, PLAN.md lists only stretch goals; the owner chose the first, multi-core, as M11 (2026-12-04).
 - [ ] The COM1 loss, if it matters: a longer or faster flood than 32 lines, and the first burst-15 normal run, which was not uploaded.
 
 ## Open issues
+- **M11, never run on real cores:** every SMP test so far ran under TCG, which keeps no TLB across a CR3 write or `invlpg` and runs a vCPU as a host thread; the owner's M11 Hyper-V check is the first run on real processors.
+- **M11, a core that never answers a remote call** hangs the holder for good on the release kernel, then every core waiting for the lock; a debug kernel panics after ten seconds. Only an AP stopped by an MSI with INIT, NMI or a fatal vector reaches it, which R3 already trusts drivers not to send (the threat model's R3 row).
+- **M11, more than eight processors:** boot step 11 tries only the first seven APs in MADT order (`Madt::aps`), so one that fails among them leaves an eighth untried. No target has more than four.
+- **M11, `DebugDumpScheduler`** (debug kernels only) prints the saved registers of a thread current on another core, which are stale until it next enters the kernel.
 - **R24's stub test on Hyper-V:** the error-code stubs now read the local APIC's ISR on every `#PF`, `#GP` and the rest of 8 and 10 to 14, which may exit to the hypervisor where the APIC is not virtualized (from memory); not measured. Its MSI path cannot be exercised there (no device sends an MSI but the host); every ordinary fault in the M10 check's images runs the test.
 - **Never run anywhere:** the x2APIC-to-xAPIC handover. Both firmwares hand over in xAPIC mode, so only a host test covers it.
 - **From memory, never exercised:** the VP assist page's privilege gate (`AccessIntrCtrlRegs`, as KVM does) and the time-unhalted timer's enable bit 8. Both read as off on Hyper-V, so they were never written.
@@ -141,13 +146,13 @@ Current milestone: M11 · Multi-core (started 2026-12-04; PLAN.md, "M11 · Multi
 - **Sources for M9's claims:** the TLFS, FreeBSD's `vmbus` and `hn` and the virtio specification were fetched (GitHub raw); what is still from memory is labelled so (Linux's retry rules, QEMU's queueing of frames, Hyper-V's guest message buffers).
 
 ## Decisions this milestone
-- **The threat model first, then nine briefs** (PLAN.md's), written by a designer from the design's invariant tables and checked by a fresh agent against seL4; no tenth brief (root's parsing of what servers send it went to brief 7).
-- **The owner's Hyper-V runs are not part of M10's done-when:** briefs 4, 5, 8 and 9 built one CI artifact, `microl4-vhdx-m10-check`, and what it settles stays open here until it runs.
-- **Each brief fixes its own findings** in its worktree (the proof committed first, then the fix with its regression test); a fresh reviewer and a re-check cover every fix at the end.
-- **Acceptance:** a finding only a driver trusted with the machine reaches through its device is accepted by construction under R3 (R23, R24); a low finding only the host reaches is accepted (R25); every acceptance keeps its proof as a test of the accepted behaviour. All three were hardened after the milestone, as the write-ups proposed, and their tests now assert the hardening.
-- **The fuzzer's million** is ten seeds of 100,000 ring-3 invocations under `cargo xtask fuzz`, plus a release-kernel seed, a release-profile seed and a million host steps; a failure replays by rerunning its seed's prefix (`fuzz.seed=<s> fuzz.trace_from=<n>`), not from a checkpoint.
-- **Red-team scenarios stay `tests/qemu/redteam-*.scenario`;** PLAN.md's `tests/qemu/redteam/` was not adopted.
-- **History stays linear:** every brief's commits were cherry-picked onto the session branch, conflicts in shared files (root's test list, the threat model's rows, CI's image list) resolved by keeping both sides.
+- **Scope** (the owner's choice, 2026-12-04): seL4's model. INIT-SIPI-SIPI through a trampoline in free low pages, one fair ticket lock taken on every kernel entry, remote calls on IPI `0xF0` (`Flush`, `Unload`, `Stall` and `Sint`), per-core ready queues and a reschedule IPI on `0xF1`, threads pinned by `TCB_SetAffinity` (`0x2E`) with no load balancing ([ADR 0030](docs/adr/0030-multi-core.md)).
+- **Every interrupt stays on core 0**, the SynIC with them; a SINT write from another core goes to core 0 by remote call, and `Eom` and `VpIndex` refuse there.
+- **Every scenario runs with two processors unless it says `smp:`,** so every earlier test runs beside a second core that idles and ticks. xtask runs scenarios only while their processors fit the host's, so an `smp: 4` scenario runs alone on a four-CPU host: beside another QEMU its lock holder lost its CPU and timed out.
+- **An AP's tick in its idle loop takes no lock** (the fresh review's finding 1): it only EOIs and counts, since a thread made runnable for an idle core always brings a reschedule IPI; otherwise every idle core made the holder's preemption points fire a hundred times a second.
+- **Start-up stops at the first AP that times out,** silent or stuck (the red team's finding): a silent one may still start from a pending STARTUP IPI and would take the next processor's number and stack. Its block stays, and it halts at `go`; `smp-late` fails without the rule.
+- **The million** is `cargo xtask fuzz --smp 4`: twenty seeds of four worlds, one a core, at 12,500 invocations each, so each boot takes about 40 s of the 60. A kind's coverage is judged over the four worlds, and `TCB_SetAffinity`'s only past 16 kernel replies, since a world alone misses a kind about one boot in twenty.
+- **The red-team pass** was one reader over the new code, on the ground of M10's briefs 2, 4 and 5 (stalls against revoke and delete, shootdown against retype, per-core stacks, GS and IST), rather than a new set of briefs; its one real finding is fixed with a test.
 
 ## Hyper-V checks
 - **M0 VHDX** (7c4609f, 2026-10-29): boots with Secure Boot off; hello and `TEST PASS` on COM1 through the named pipe.
@@ -188,9 +193,34 @@ Current milestone: M11 · Multi-core (started 2026-12-04; PLAN.md, "M11 · Multi
 
 - **M10** (CI's `microl4-vhdx-m10-check`, nine images): not yet run; optional (see Next).
 
+- **M11** (CI's `microl4-vhdx-m11-check`): not yet run; `m11-smp` on a four-processor VM is the done-when's last clause (see Next).
+
 ## Last session
-2026-12-03: M10's follow-ups, in the same session as M6 to M10 (PR #11 merged by rebase; the session branch restarted from `main`).
-- **R23, R24, R25** hardened as their write-ups proposed, each committed with its regression test, which fails with the change disabled (the vectors' ISR test switched off, the quiet stop switched off); then the docs. R24's stub was checked in the release kernel's disassembly: the ISR and EOI at their absolute addresses (`[-0x1fff00]`, `[-0x1fff50]`), the MSI path leaving by `iretq`.
-- **Checks:** `cargo fmt --all --check`, `cargo xtask clippy` and `cargo +1.100 xtask clippy` clean; `cargo xtask test`: 1,557 host tests, the source and disassembly checks and 79 of 79 scenarios passed; Miri on `l4core`'s `apic` tests (22) clean.
-- **Fresh review** of the three follow-ups: sign off after fixes. The code for R23 to R25 is right: no real exception can find its own ISR bit set; an MSI on those vectors never reaches the frame-reading path; the boot order is right (IDT, the device window, then `lapic_ready()` last in `apic::init`); once the channel is gone `netvsc` touches only the frame queues. It disabled each follow-up and saw its tests fail, and found none passing vacuously. One must-fix, all else docs: a stale design invariant ("an MSI on 8 or 10 to 14 is misread"); the "no ring-0 trap returns" passages and the `clac`/`cld` rows, which now note the stubs' early return; R25's limit (`netvsc` notices only a failed `SignalEvent`, and may make none, as before); this STATUS; and two nits taken (K15's caveat for an MSI taken as another exception, R3's; root's Hyper-V check now refuses a `gone` count). All fixed; the session's worker restarted once while the review ran (its report kept).
-- **Next:** merge the follow-ups' PR (merged 2026-12-04 as PR #12), then M11 · Multi-core.
+2026-12-04: M11 · Multi-core, in the same session as M10's follow-ups.
+- **Built** (PR #13, ten commits from 1bb226e):
+  - The design note's "Multi-core (M11)" section, [ADR 0030](docs/adr/0030-multi-core.md) and `abi.md`'s changes: `TCB_SetAffinity` `0x2E`, BootInfo's `cores` at 464, and vectors `0xF0` and `0xF1`.
+  - In `core/`: per-core schedulers with affinity, reschedule requests and `stall_current`; the remote calls' encoding and their target rules (`flush_targets`, `unload_targets`, `stall_target`); the MADT's processors; the trampoline's plan; and ICR encoders. The model learns affinity and the stall's restart.
+  - In the kernel: boot step 11 and per-core GDT, TSS, IST stacks, per-CPU area, MSRs, FP and local APIC timer; the ticket lock and remote calls; `Stall`, which saves registers, FP state and bases; the shootdown and `Unload`; reschedule IPIs; panics across cores, by NMI.
+  - In user space: libsys's `tcb_set_affinity`; root's `smp-parallel`, `-ipc`, `-shootdown`, `-stall` and `-fpu`; the four-world fuzzer `smp-fuzz`.
+  - In xtask: `smp:`, `--smp` and the processor budget.
+  - The M11 Hyper-V check: `m11-smp.scenario`, `Test-L4Vhdx.ps1`'s `smp:`, and the CI artifact.
+- **Checks:**
+  - `cargo fmt --all --check` and `cargo xtask clippy` are clean.
+  - `cargo xtask test` on the final kernel: 1,659 host tests, the source and disassembly checks, and 87 of 87 scenarios.
+  - `retype` and `redteam-races` five times each, as the reviewer asked: all passed.
+  - `cargo xtask fuzz --smp 4`: 20 of 20 seeds, 1,000,000 invocations over four cores, no kernel panic. Its first run failed four seeds, on the fuzzer's own coverage checks only, which are now judged over the four worlds.
+- **Fresh review:** no sign-off at first, and no blocking concurrency defect. Its findings are fixed:
+  - idle AP ticks take no lock;
+  - the debug remote-call limit is ten seconds;
+  - the target rules moved to `core/` with tests;
+  - ADR 0030 is accepted, with 116 KiB of stacks per core;
+  - R3's row notes MSIs aimed at an AP;
+  - `smp.scenario` now has `forbid: KERNEL PANIC`.
+  It asked for every earlier scenario to pass, for the million, and for `retype` and `redteam-races` to be repeated.
+- **Red team** (one reader, kernel and `core/`):
+  - No user-triggerable panic, deadlock, use-after-free, stale translation or state leak.
+  - One boot-time race, fixed: a silent AP could start late on the next AP's number and stack. `test=smp-late` (`smp: 3`) fails without the fix ("StaticCell initialised twice").
+  - Two comments fixed; the rest are under Open issues.
+  - It also proposed a test for a PML4 deleted under a thread on another core. `redteam-paging` now does this, and with the `Unload` switched off it fails a new debug assertion ("a core still has the dying PML4 loaded").
+- **CI:** an M9 xtask test raced `udp.rs`'s tests for a loopback port and lost once; it now checks only what it promises. Codex found nothing.
+- **Next:** the reviewer's re-check and sign-off; then the owner's M11 Hyper-V check (Next); then tick M11.
