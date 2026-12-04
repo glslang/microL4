@@ -890,7 +890,8 @@ explains the behaviour.
 | Size | 2^11 = 2048 bytes, `TCB_BITS` = 11, aligned to its size |
 | Why | five 32-byte capability slots at offset 0, a 192-byte register frame, at most 256 bytes of scheduling and IPC state, and a 1024-byte XSAVE reserve at offset 1024 (576 used). the slots, the frame and the used XSAVE area (928 bytes) would fit 1 KiB, but not with the scheduling and IPC state as well, so 2 KiB; the layout is internal to the kernel apart from the slots at offset 0 |
 
-After `Untyped_Retype`, a TCB is `Inactive` with priority 0, MCP 0, every
+After `Untyped_Retype`, a TCB is `Inactive` with priority 0, MCP 0, from M11
+the affinity of the core whose thread retyped it, every
 register 0 except `rflags` = `0x202`, the initial FP state below, empty CSpace,
 VSpace and IPC buffer slots, `fault_ep` = 0 and no bound notification. Its
 first return to user mode is through `iretq`.
@@ -967,7 +968,7 @@ which drop the reply). A TCB capability has no rights bits. Message
 words are MR0 and up; extra capabilities come from `caps_or_badges`. These
 rules apply to all of them:
 
-- A label in `0x2E` to `0x3F` returns `IllegalOperation`.
+- A label in `0x2F` to `0x3F` returns `IllegalOperation`.
 - Missing message words or extra capabilities return `TruncatedMessage`.
 - A flag bit not defined below returns `InvalidArgument` with detail 0 (the
   argument index of the flags word).
@@ -990,7 +991,8 @@ rules apply to all of them:
 | `0x2B` | `TCB_BindNotification` |
 | `0x2C` | `TCB_UnbindNotification` |
 | `0x2D` | `TCB_SetTLSBase` |
-| `0x2E` to `0x3F` | reserved |
+| `0x2E` | `TCB_SetAffinity` (M11) |
+| `0x2F` to `0x3F` | reserved |
 
 #### `0x20` `TCB_ReadRegisters`
 
@@ -1189,6 +1191,33 @@ No arguments. Errors: `IllegalOperation` (no notification is bound).
 
 Works on any TCB, the caller included (seL4 too); on the caller it takes
 effect before the call returns. Errors: `TruncatedMessage`.
+
+#### `0x2E` `TCB_SetAffinity`
+
+M11 ([ADR 0030](adr/0030-multi-core.md)).
+
+| MR | Name | Meaning |
+| --- | --- | --- |
+| 0 | `core` | the core the thread runs on from now: 0 to BootInfo's `cores` - 1 |
+
+The thread is stalled first if another core holds it, and its FP state and
+FS/GS bases are saved into its TCB from whichever core holds them, then it
+is moved: it leaves its old core's ready queue and, if it is runnable:
+
+- on the caller, it joins the tail of the new core's queue, and the
+  caller's old core chooses another thread before the call returns; the
+  reply waits for the caller on its new core. Moving the caller to the core
+  it is on is a yield;
+- on another thread, it is made runnable on the new core as a woken thread
+  is: if the new core is the caller's, it runs at once if it outranks the
+  caller, and otherwise joins the tail; on another core it joins the tail,
+  and that core reschedules if it outranks the thread running there or
+  nothing runs there.
+
+A new TCB's core is the one whose thread retyped it; the root task's is 0.
+The kernel compares the whole 64-bit word with `cores` before narrowing it.
+
+Errors: `TruncatedMessage`; `RangeError` 0 to `cores` - 1.
 
 ### Fault messages
 
@@ -1550,7 +1579,9 @@ interface](design.md#hyper-v-interface), explains the behaviour.
 | `0x00`-`0x1F` | CPU exceptions; only `#BP` (3) has DPL 3; 9, 15, 17 and 20 to 31 panic from either ring; `#DB` on IST4 |
 | `0x20`-`0x2F` | 8259 PIC, remapped and masked; spurious if delivered, EOI only when the vector's ISR bit is set |
 | `0x30`-`0xEF` | device vectors; IRQ number `irq` = vector - `0x30`, 0-191 |
-| `0xF0`-`0xFC` | reserved |
+| `0xF0` | remote call between cores (M11), EOI'd |
+| `0xF1` | reschedule between cores (M11), EOI'd |
+| `0xF2`-`0xFC` | reserved |
 | `0xFD` | local APIC timer |
 | `0xFE` | local APIC error |
 | `0xFF` | local APIC spurious |
@@ -1855,7 +1886,8 @@ Result: MR0 the hypervisor's `HV_STATUS` (the table above). The kernel passes
 
 Writes 0 to the SynIC EOM register (MSR `0x4000_0084`), so the hypervisor
 delivers the next queued message. No registers, no result. `IllegalOperation`
-on a restricted capability. The hypervisor delivers only into an empty slot,
+on a restricted capability, and from M11 on a core other than 0, whose
+SynIC the kernel does not set up ([ADR 0030](adr/0030-multi-core.md)). The hypervisor delivers only into an empty slot,
 and with nothing queued the write does nothing, so invoke it after emptying
 the slot, as [SynIC frames](#synic-frames) says; the next message may be in
 the slot when it returns.
@@ -1863,7 +1895,9 @@ the slot when it returns.
 #### `0x83` `Hypervisor_VpIndex`
 
 Result: MR0 this processor's VP index (MSR `0x4000_0002`). No registers.
-`IllegalOperation` on a restricted capability.
+`IllegalOperation` on a restricted capability, and from M11 on a core other
+than 0: the SynIC, and so every VMBus channel, is core 0's. Both refusals
+off core 0 come after every check the invocation made before M11.
 
 Labels `0x84`-`0x8F` are reserved.
 
@@ -2075,7 +2109,8 @@ physical. Slot regions are `SlotRegion { start: u64, end: u64 }`: slots
 | 196 | `phys_addr_bits` | u32 | the CPU's physical address width; no untyped reaches `2^phys_addr_bits` |
 | 200 | `cmdline_len` | u64 | bytes used in `cmdline`, at most 256 |
 | 208 | `cmdline` | [u8; 256] | the handoff's command line, copied unchanged |
-| 464 | `reserved0` | [u8; 48] | 0 |
+| 464 | `cores` | u32 | the number of cores running, at least 1 (M11, [ADR 0030](adr/0030-multi-core.md)); core 0 is the boot processor, on which the root task starts |
+| 468 | `reserved0` | [u8; 44] | 0 |
 | 512 | `interrupts` | `InterruptInfo`, 256 bytes | defined field by field, with offsets, in [BootInfo fields for interrupts and Hyper-V](#bootinfo-fields-for-interrupts-and-hyper-v): the MCFG ECAM ranges and the I/O APIC and ISA override facts user space needs. Unused bytes are 0 |
 | 768 | `reserved1` | [u8; 256] | 0 |
 | 1024 | `untyped_list` | [`UntypedDesc`; 448] | `untyped_list[i]` describes slot `untyped.start + i`; entries from `untyped.end - untyped.start` on are 0 |
@@ -2136,7 +2171,7 @@ Present only in kernels built with the `debug` feature (`docs/design.md`,
 | --- | --- | --- | --- | --- |
 | 16 | `DebugPutChar` | byte in bits 0 to 7; other bits ignored | writes the byte to COM1, `\n` as `\r\n` | all preserved except `rcx`, `r11` |
 | 17 | `DebugHalt` | status | prints `DEBUG HALT <status> from TCB <address>`, then ends the run: under QEMU through `isa-debug-exit`, success for status 0 and failure otherwise; elsewhere the machine halts | does not return |
-| 18 | `DebugDumpScheduler` | ignored | prints one line per TCB: kernel address, state, priority, the address it resumes at, and `*` for the caller | all preserved except `rcx`, `r11` |
+| 18 | `DebugDumpScheduler` | ignored | prints one line per TCB: kernel address, state, priority, the address it resumes at, from M11 its core, and `*` for the caller | all preserved except `rcx`, `r11` |
 | 19 to 31 | reserved | | `UnknownSyscall` fault | |
 
 ## Boot handoff (loader to kernel)
@@ -2294,8 +2329,9 @@ Endpoints and notifications have no labels: their `label` is user data.
 | `0x2B` | `TCB_BindNotification` | `0x81` | `Hypervisor_SignalEvent` (M9) |
 | `0x2C` | `TCB_UnbindNotification` | `0x82` | `Hypervisor_Eom` (M9) |
 | `0x2D` | `TCB_SetTLSBase` | `0x83` | `Hypervisor_VpIndex` (M9) |
+| `0x2E` | `TCB_SetAffinity` (M11) | | |
 
-Reserved: `0x02` to `0x0F` (Untyped), `0x19` to `0x1F` (CNode), `0x2E` to
+Reserved: `0x02` to `0x0F` (Untyped), `0x19` to `0x1F` (CNode), `0x2F` to
 `0x3F` (TCB), `0x46` to `0x4F` (paging structures; a PML4 has no
 invocations), `0x54` to `0x5F` (Frame), `0x64` to `0x67` (IRQControl),
 `0x6B` to `0x6F` (IRQHandler), `0x77` to `0x7F` (I/O ports), `0x84` to
