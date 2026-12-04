@@ -974,7 +974,7 @@ fn record_smp_test_start() {
 /// nothing to run and idles again.
 #[cfg(feature = "selftest")]
 fn smp_test_calls() {
-    const LOCK_WAIT_US: u64 = 100_000;
+    const LOCK_WAIT_US: u64 = 1_000_000;
     let mut aps = CoreMask::first(cores());
     aps.clear(0);
     let calls = [

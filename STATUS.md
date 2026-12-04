@@ -198,7 +198,7 @@ Current milestone: M11 · Multi-core (started 2026-12-04; PLAN.md, "M11 · Multi
 
 ## Last session
 2026-12-04: M11 · Multi-core, in the same session as M10's follow-ups.
-- **Built** (PR #13, 19 commits from 1bb226e):
+- **Built** (PR #13, 20 commits from 1bb226e):
   - The design note's "Multi-core (M11)" section, [ADR 0030](docs/adr/0030-multi-core.md) and `abi.md`'s changes: `TCB_SetAffinity` `0x2E`, BootInfo's `cores` at 464, and vectors `0xF0` and `0xF1`.
   - In `core/`: per-core schedulers with affinity, reschedule requests and `stall_current`; the remote calls' encoding and their target rules (`flush_targets`, `unload_targets`, `stall_target`); the MADT's processors; the trampoline's plan; and ICR encoders. The model learns affinity and the stall's restart.
   - In the kernel: boot step 11 and per-core GDT, TSS, IST stacks, per-CPU area, MSRs, FP and local APIC timer; the ticket lock and remote calls; `Stall`, which saves registers, FP state and bases; the shootdown and `Unload`; reschedule IPIs; panics across cores, by NMI.
@@ -207,7 +207,7 @@ Current milestone: M11 · Multi-core (started 2026-12-04; PLAN.md, "M11 · Multi
   - The M11 Hyper-V check: `m11-smp.scenario`, `Test-L4Vhdx.ps1`'s `smp:`, and the CI artifact.
 - **Checks:**
   - `cargo fmt --all --check` and `cargo xtask clippy` are clean.
-  - `cargo xtask test` on the final kernel: 1,659 host tests, the source and disassembly checks, and 87 of 87 scenarios.
+  - `cargo xtask test` on the re-check's fixes (e7bf0bf): 1,659 host tests, the source and disassembly checks, and 87 of 87 scenarios; then `smp` and `smp-late` again with the lock wait at one second.
   - `retype` and `redteam-races` five times each, as the reviewer asked: all passed.
   - `cargo xtask fuzz --smp 4`: 20 of 20 seeds, 1,000,000 invocations over four cores, no kernel panic, on 40c47af's kernel (the fix round's) and before it on b1dc213's. Its first run failed four seeds, on the fuzzer's own coverage checks only, which are now judged over the four worlds.
 - **Fresh review:** no sign-off at first, and no blocking concurrency defect. Its findings are fixed:
@@ -225,7 +225,7 @@ Current milestone: M11 · Multi-core (started 2026-12-04; PLAN.md, "M11 · Multi
   - It also proposed a test for a PML4 deleted under a thread on another core. `redteam-paging` now does this, and with the `Unload` switched off it fails a new debug assertion ("a core still has the dying PML4 loaded").
 - **Re-check:** signed off once the million on 40c47af's kernel passed; nothing in the kernel blocked. Its two test findings are fixed:
   - `test=smp-late` could start its AP twice by timing alone (a first run that reached `gdt::init_core` before the INIT, then a second from the STARTUP IPI after it) and panic. The forced AP now gets no STARTUP IPI before its INIT, so it starts once.
-  - Since idle AP ticks took no lock, `test=smp` never had an AP serve a call in the lock's spin loop. It now sends half its calls while the APs idle and half after a reschedule IPI has each waiting for the lock, and requires exactly 1,500 of each per AP. With the spin loop's serving switched off it now panics at the ten-second limit; the old test passed.
+  - Since idle AP ticks took no lock, `test=smp` never had an AP serve a call in the lock's spin loop. It now sends half its calls while the APs idle and half after a reschedule IPI has each waiting for the lock, and requires exactly 1,500 of each per AP, allowing the APs a second to reach the lock (the re-check's nit: 100 ms could fail on a slow host). With the spin loop's serving switched off it now panics at the ten-second limit; the old test passed.
   Its optional third finding is under Open issues.
 - **CI:** an M9 xtask test raced `udp.rs`'s tests for a loopback port and lost once; it now checks only what it promises. Codex found nothing.
 - **Next:** the owner's M11 Hyper-V check (Next); then tick M11.
