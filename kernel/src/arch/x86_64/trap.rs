@@ -448,7 +448,8 @@ fn idle_unlocked() -> ! {
 /// preempted; otherwise the scheduler runs, and a thread the interrupt
 /// woke, or one preempted in a system call, goes on. The remote-call IPI
 /// serves its call without the lock and idles again (M11): an idle core
-/// runs no thread, so no stall takes one.
+/// runs no thread, so no stall takes one. An AP's timer tick only counts
+/// and idles again, also without the lock (`irq::idle_tick`).
 extern "C" fn interrupt_from_idle(vector: u64) -> ! {
     #[cfg(feature = "selftest")]
     let (rsp, rflags) = (selftest::rsp(), selftest::rflags());
@@ -467,6 +468,10 @@ extern "C" fn interrupt_from_idle(vector: u64) -> ! {
                 resume()
             }
         }
+        idle_unlocked()
+    }
+    // An AP's tick needs no lock when it is idle (M11).
+    if irq::idle_tick(vector) {
         idle_unlocked()
     }
     smp::lock();

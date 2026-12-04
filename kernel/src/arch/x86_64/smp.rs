@@ -250,13 +250,15 @@ static ENTRIES: [Entry; MAX_CORES] = [const {
 }; MAX_CORES];
 
 /// How long the holder waits for a remote call before a debug build
-/// panics: one second.
-const REMOTE_CALL_LIMIT_US: u64 = 1_000_000;
+/// panics: ten seconds, so a host that deschedules a virtual processor
+/// for a while does not panic the guest, well inside a boot's 60.
+const REMOTE_CALL_LIMIT_US: u64 = 10_000_000;
 
 /// Sends `call` to `targets`, other cores that run, and waits until each
 /// has served it (`docs/design.md`, "Remote calls"). The lock holder only,
 /// one call at a time; nothing when `targets` is empty. Debug builds panic
-/// after a second of waiting, naming the cores that did not answer.
+/// after [`REMOTE_CALL_LIMIT_US`] of waiting, naming the cores that did not
+/// answer.
 pub fn remote_call(call: RemoteCall, targets: CoreMask) {
     if targets.is_empty() {
         return;
@@ -287,7 +289,7 @@ pub fn remote_call(call: RemoteCall, targets: CoreMask) {
         }
         if cfg!(debug_assertions) && cpu::rdtsc().wrapping_sub(start) > limit {
             panic!(
-                "smp: core {me}: cores {} did not serve \"{call}\" in one second",
+                "smp: core {me}: cores {} did not serve \"{call}\" in ten seconds",
                 CoreMask::from_bits(left)
             );
         }
@@ -588,6 +590,24 @@ fn trampoline_code() -> Code<'static> {
 /// replaces it: each AP waits for it, then takes the lock and schedules.
 static GO: AtomicBool = AtomicBool::new(false);
 
+/// `test=smp-late` (M11): boot step 11 gives up on the first AP at once,
+/// as if it never set `started`, and after its INIT sends it the STARTUP
+/// IPI a real INIT may leave pending, so that it starts late.
+#[cfg(feature = "selftest")]
+static LATE_TEST: AtomicBool = AtomicBool::new(false);
+
+/// APs that set `started` after the BSP gave up on them, and halted at
+/// `go` (`ap_start`), for `test=smp-late`.
+#[cfg(feature = "selftest")]
+static LATE_HALTS: AtomicU64 = AtomicU64::new(0);
+
+/// Makes boot step 11 start the first AP late, for `test=smp-late`.
+/// Before [`start_cores`].
+#[cfg(feature = "selftest")]
+pub fn late_start_test() {
+    LATE_TEST.store(true, Ordering::Relaxed);
+}
+
 /// Lets the APs run (`docs/design.md`, "Start-up", step 7). The BSP holds
 /// the lock, so each AP waits for it until the BSP first idles or leaves
 /// for ring 3.
@@ -698,7 +718,11 @@ pub fn start_cores(map: &[MemoryRegion], avoid: &[Span]) -> u32 {
 
     let field = |offset: usize| phys_to_virt(t.phys(offset));
     let mut cores = 1;
-    for p in madt.aps(bsp) {
+    // Whether a processor sent INIT may still run the trampoline: one that
+    // never set `started` may yet start from a SIPI the INIT left pending,
+    // and one that did may have begun on its core's tables.
+    let mut late = false;
+    for (i, p) in madt.aps(bsp).enumerate() {
         let start = ApStart {
             kernel_pml4,
             entry: ap_entry as *const () as u64,
@@ -724,7 +748,14 @@ pub fn start_cores(map: &[MemoryRegion], avoid: &[Span]) -> u32 {
         delay(200);
         apic::send_ipi(sipi);
         let set = |offset: usize| flag(field(offset)).load(Ordering::Acquire) != 0;
-        let outcome = if !wait_for(100_000, || set(trampoline::STARTED)) {
+        #[cfg(feature = "selftest")]
+        let forced = i == 0 && LATE_TEST.load(Ordering::Relaxed);
+        #[cfg(not(feature = "selftest"))]
+        let forced = {
+            let _ = i;
+            false
+        };
+        let outcome = if forced || !wait_for(100_000, || set(trampoline::STARTED)) {
             Started::Silent
         } else if !wait_for(100_000, || {
             set(trampoline::READY) || set(trampoline::FAILED)
@@ -742,8 +773,12 @@ pub fn start_cores(map: &[MemoryRegion], avoid: &[Span]) -> u32 {
                 cores += 1;
                 continue;
             }
+            Started::Silent if forced => kprintln!(
+                "smp: test: APIC ID {} given up on at once: INIT, no core, and no more processors",
+                p.apic_id
+            ),
             Started::Silent => kprintln!(
-                "smp: APIC ID {} did not start in 100 ms: INIT, no core",
+                "smp: APIC ID {} did not start in 100 ms: INIT, no core, and no more processors",
                 p.apic_id
             ),
             Started::Failed => kprintln!(
@@ -756,16 +791,30 @@ pub fn start_cores(map: &[MemoryRegion], avoid: &[Span]) -> u32 {
             ),
         }
         apic::send_ipi(a::icr_init(p.apic_id));
-        if matches!(outcome, Started::Stuck) {
-            // It may have claimed core `cores`' tables; the number is not
-            // given again.
+        if forced {
+            // The STARTUP IPI a real INIT may leave pending, once the INIT
+            // has parked the AP in wait-for-SIPI.
+            delay(10_000);
+            apic::send_ipi(sipi);
+            kprintln!(
+                "smp: test: APIC ID {} sent a STARTUP IPI after its INIT",
+                p.apic_id
+            );
+        }
+        if matches!(outcome, Started::Silent | Started::Stuck) {
+            // It may run the trampoline yet, with this block, or have
+            // begun on core `cores`' tables: the number is not given
+            // again, and the block stays its own. If it starts, it finds
+            // its number past the cores at `go` and halts (`ap_start`).
+            late = true;
             break;
         }
     }
-    // SAFETY: as above: the four pages are the trampoline's, and no AP
-    // touches them any more: each set `ready` or `failed`, or was sent
-    // INIT.
-    unsafe { ptr::write_bytes(field(0) as *mut u8, 0, trampoline::SIZE as usize) };
+    if !late {
+        // SAFETY: as above: the four pages are the trampoline's, and no
+        // AP touches them any more: each set `ready` or `failed`.
+        unsafe { ptr::write_bytes(field(0) as *mut u8, 0, trampoline::SIZE as usize) };
+    }
     CORES.store(cores, Ordering::Relaxed);
     kprintln!(
         "smp: {cores} cores running; the MADT lists {} enabled processors",
@@ -816,6 +865,13 @@ extern "C" fn ap_start(block: u64) -> ! {
     while !GO.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
+    if core >= cores() {
+        // A processor that set `started` after the BSP gave up on it: its
+        // number is no core's (`start_cores`).
+        #[cfg(feature = "selftest")]
+        LATE_HALTS.fetch_add(1, Ordering::Release);
+        super::halt()
+    }
     lock();
     // Its queues are empty: it idles.
     super::thread::exit_to_scheduled()
@@ -840,6 +896,43 @@ pub fn test_smp() -> ! {
     record_smp_test_start();
     super::irq::set_tick_hook(smp_test_tick);
     super::idle()
+}
+
+/// `test=smp-late` (M11; the red team's late AP): boot step 11 gave up on
+/// the first AP at once, as on one that never set `started`, sent it INIT
+/// and then a STARTUP IPI, as a pending one would start it late
+/// ([`late_start_test`]). No processor got a number after it, so the
+/// machine has one core; the late AP ran on its own block, found at `go`
+/// that its number is past the cores, and halted. Core 0 checks that after
+/// 50 of its ticks.
+#[cfg(feature = "selftest")]
+pub fn test_smp_late() -> ! {
+    let n = cores();
+    kprintln!("smp-late: {n} cores; the first AP was given up on, then started");
+    if n != 1 {
+        kprintln!("TEST FAIL: {n} cores running, not 1");
+        super::exit(super::ExitCode::Failure)
+    }
+    SMP_TEST_START[0].store(super::irq::ticks(0), Ordering::Relaxed);
+    super::irq::set_tick_hook(smp_late_tick);
+    super::idle()
+}
+
+/// `test=smp-late`'s tick hook, on core 0.
+#[cfg(feature = "selftest")]
+fn smp_late_tick(n: u64) {
+    const WAIT: u64 = 50;
+    if n < SMP_TEST_START[0].load(Ordering::Relaxed) + WAIT {
+        return;
+    }
+    let late = LATE_HALTS.load(Ordering::Acquire);
+    kprintln!("smp-late: {late} late AP halted at go, its number past the cores");
+    if late == 1 {
+        kprintln!("TEST PASS");
+        super::exit(super::ExitCode::Success)
+    }
+    kprintln!("TEST FAIL: {late} late APs halted, not 1");
+    super::exit(super::ExitCode::Failure)
 }
 
 /// The remote calls `test=smp` sends every AP: enough that the APs' timers

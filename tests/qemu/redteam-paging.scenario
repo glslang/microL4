@@ -39,6 +39,7 @@ expect: redteam: paging: Map, Remap and execute never widen a capability's right
 expect: redteam: paging: a device frame maps only uncached or write-combining
 expect: redteam: paging: a thread whose VSpace was revoked faults on its first fetch
 expect: redteam: paging: the loaded PML4 deleted under two threads: the kernel survived
+expect: redteam: paging: the PML4 deleted under a thread running on core 1: it faults on its next fetch
 expect: TEST PASS
 expect: DEBUG HALT 0 from TCB
 forbid: TEST FAIL

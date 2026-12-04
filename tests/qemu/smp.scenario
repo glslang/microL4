@@ -11,6 +11,7 @@
 cmdline: test=smp
 smp: 4
 exit: success
+forbid: KERNEL PANIC
 expect: microL4 kernel
 expect: smp: trampoline at
 expect: smp: core 1: APIC ID 1 ready

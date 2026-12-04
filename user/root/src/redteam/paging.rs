@@ -27,7 +27,9 @@
 //!    Map, Remap or execute; RAM and device frames' cache types.
 //! 6. **The VSpace slot** (attack 7, M10): `TCB_Configure` with a
 //!    non-PML4; a thread whose VSpace is revoked under it; a thread that
-//!    deletes the PML4 it and another thread run in.
+//!    deletes the PML4 it and another thread run in; and from M11 a PML4
+//!    deleted from core 0 while a thread runs in it on core 1, which the
+//!    kernel's remote `Unload` must take off that core first.
 //!
 //! QEMU's TCG keeps no TLB or paging-structure cache across a CR3 write or
 //! `invlpg`, so parts 1 and 2 cannot fail there; `microl4-vhdx-m10-check`
@@ -40,7 +42,8 @@ use core::ptr;
 use libsys::bootinfo::{CAP_INIT_CNODE, CAP_INIT_TCB, CAP_INIT_VSPACE};
 use libsys::invoke::{
     Slot, cnode_copy, cnode_delete, cnode_mint, cnode_move, cnode_mutate, cnode_revoke,
-    cnode_rotate, invoke, tcb_configure, tcb_read_registers, tcb_set_priority, untyped_retype,
+    cnode_rotate, invoke, tcb_configure, tcb_read_registers, tcb_set_affinity, tcb_set_priority,
+    untyped_retype,
 };
 use libsys::vspace::frame_get_address;
 use libsys::{
@@ -107,6 +110,7 @@ const B_BADGE: u64 = 0xB1;
 const T1_BADGE: u64 = 0xC1;
 const TA_BADGE: u64 = 0xC2;
 const TB_BADGE: u64 = 0xC3;
+const TC_BADGE: u64 = 0xC4;
 
 // The threads' code, in one section that `code_space` maps.
 // `rt_pg_touch(addr, op, value)`: op 0 reads the word at `addr`, op 1
@@ -429,7 +433,7 @@ pub fn run(bi: &BootInfo) -> ! {
     aliases(&t, &mut objects, &plan, pdpt, pd, pts + 2);
     relocation(&t, &mut objects);
     ranges_and_rights(&t, &mut objects, bi);
-    vspace_slot(&t, &mut objects, &plan, pdpt);
+    vspace_slot(&t, &mut objects, &plan, pdpt, libsys::smp::cores(bi));
     println!("TEST PASS");
     libsys::debug_halt(0)
 }
@@ -1040,8 +1044,9 @@ fn ranges_and_rights(t: &Ctx, objects: &mut ObjectAlloc<'_>, bi: &BootInfo) {
     }
 }
 
-/// Part 6. `pdpt` is a mapped PDPT, to name as a VSpace.
-fn vspace_slot(t: &Ctx, objects: &mut ObjectAlloc<'_>, plan: &Plan, pdpt: CPtr) {
+/// Part 6. `pdpt` is a mapped PDPT, to name as a VSpace; `cores` is
+/// BootInfo's.
+fn vspace_slot(t: &Ctx, objects: &mut ObjectAlloc<'_>, plan: &Plan, pdpt: CPtr, cores: u32) {
     let ipc = t.ipc;
     // TCB_Configure with anything but a PML4 as the VSpace.
     let tcb = new(ipc, objects, ObjectType::Tcb, 0, 1);
@@ -1115,4 +1120,47 @@ fn vspace_slot(t: &Ctx, objects: &mut ObjectAlloc<'_>, plan: &Plan, pdpt: CPtr) 
     // A tick may have cut the revoke short: finish it.
     cnode_revoke(root(ut)).unwrap_or_else(|e| fail!("finishing the revoke: {e}"));
     println!("redteam: paging: the loaded PML4 deleted under two threads: the kernel survived");
+    // M11: thread C spins in V3 on core 1 while the root task, on core 0,
+    // deletes V3's PML4: first C's TCB's copy of the capability (a revoke
+    // of the root task's), so that the root task's is the last, then that.
+    // V3's tables stay mapped, so core 1 still has the PML4 loaded when it
+    // is finalised, unless one of C's ticks came between the two calls;
+    // the kernel must make core 1 load another (a remote Unload) before
+    // the PML4's memory can go, which a debug kernel asserts. C then
+    // faults on its next fetch, on core 1.
+    if cores < 2 {
+        println!("redteam: paging: one core: no PML4 deleted under another core");
+        return;
+    }
+    let ut = new(ipc, objects, ObjectType::Untyped, 16, 1);
+    let v3 = code_space(ipc, objects, plan, Some(ut));
+    let tc = thread(ipc, objects, t.ep, TC_BADGE, v3, 100);
+    tcb_set_affinity(tc.tcb, 1).unwrap_or_else(|e| fail!("C's core: {e}"));
+    start(ipc, tc.tcb, addr(rt_pg_spin), 0, [0; 3]);
+    // Long enough for core 1 to take C into ring 3: many of its ticks.
+    let begin = libsys::rdtsc();
+    while libsys::rdtsc().wrapping_sub(begin) < 200_000_000 {
+        core::hint::spin_loop();
+    }
+    cnode_revoke(root(v3))
+        .and_then(|()| cnode_delete(root(v3)))
+        .unwrap_or_else(|e| fail!("deleting V3's PML4: {e}"));
+    let r = recv(t.ep);
+    let (label, ip, fault_addr, fsr) = (r.msg.info.label(), r.msg.mr[0], r.msg.mr[1], r.msg.mr[3]);
+    let spin = addr(rt_pg_spin)..addr(rt_pg_end);
+    if r.badge != TC_BADGE
+        || label != VM_FAULT
+        || !spin.contains(&ip)
+        || fault_addr != ip
+        || fsr & PF_FETCH == 0
+    {
+        fail!(
+            "redteam: paging: after V3's revoke, badge {:#x} gave fault {label} at {ip:#x} ({fault_addr:#x}, {fsr:#x}), not C's fetch fault",
+            r.badge
+        );
+    }
+    cnode_revoke(root(ut)).unwrap_or_else(|e| fail!("revoking V3's untyped: {e}"));
+    println!(
+        "redteam: paging: the PML4 deleted under a thread running on core 1: it faults on its next fetch (fsr {fsr:#x})"
+    );
 }

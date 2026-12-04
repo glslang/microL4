@@ -77,7 +77,7 @@ pub use redteam_vectors::{test_redteam_vector, test_redteam_vectors};
 #[cfg(feature = "selftest")]
 pub use ring3::test_ring3;
 #[cfg(feature = "selftest")]
-pub use smp::test_smp;
+pub use smp::{late_start_test, test_smp, test_smp_late};
 #[cfg(feature = "selftest")]
 pub use timer::start_ticks_test;
 #[cfg(feature = "selftest")]
