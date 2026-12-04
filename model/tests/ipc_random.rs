@@ -19,6 +19,17 @@
 //! rest: every slot a thread names is chosen from its own CSpace, and
 //! transfers between the two CSpaces show which one each lookup uses.
 //!
+//! From M11, three worlds of five have 2 to 4 cores, each thread on a
+//! random one; the rest have one, as before. A thread acts on its own core,
+//! so every wake-up of a thread of another core, every stall and every
+//! `TCB_SetAffinity` (in range, out of range, or without its word) is
+//! compared with the model, and with it which cores are marked for a
+//! reschedule IPI. A core takes its IPI, or schedules after a stall, when
+//! a `Schedule` step names it, or when no core runs a thread. A TCB
+//! invocation names, half the time, a thread that another core runs, and
+//! a step's stall finds that core in the thread's own entry about one
+//! time in three.
+//!
 //! 20,000 cases of up to 60 steps by default, about 14 seconds natively;
 //! `PROPTEST_CASES` overrides the count. Failures persist in
 //! `ipc_random.regressions` next to this file, which git ignores: a minimal
@@ -27,9 +38,9 @@
 //! prints what the generated sequences exercise.
 
 use l4core::cap::Rights;
-use l4model::ipc::{Dir, Info, MCap, NState, State, label, sysno, word};
+use l4model::ipc::{Dir, Info, MCap, NState, SchedAction, State, label, sysno, word};
 use l4model::ipc_harness::{
-    Action, BAD_CPTR, Config, Entry, NTFNS, ROOT_SLOTS, THREADS, World, second, slot,
+    Action, BAD_CPTR, Config, Entry, MAX_CORES, NTFNS, ROOT_SLOTS, THREADS, World, second, slot,
 };
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
@@ -135,6 +146,16 @@ enum CancelSlot {
     Any(u8),
 }
 
+/// The core a `TCB_SetAffinity` names (M11).
+#[derive(Clone, Copy, Debug)]
+enum AffCore {
+    /// Core `n` modulo the number of cores.
+    In(u8),
+    /// The number of cores plus this: out of range, up to the top of the
+    /// word.
+    Out(u64),
+}
+
 /// A message: label, length, MR0 to MR3, a seed for the buffer words, and
 /// the capabilities it names.
 #[derive(Clone, Copy, Debug)]
@@ -200,6 +221,15 @@ enum Op {
         target: u8,
         label: u64,
     },
+    /// `TCB_SetAffinity` (M11) with `len` message words (0 or 1) of a
+    /// thread that another core runs, the actor itself, or any.
+    SetAffinity {
+        who: Who,
+        kind: Kind,
+        target: u8,
+        core: AffCore,
+        len: u8,
+    },
     /// `TCB_BindNotification` with `extra` extra capabilities (0 or 1).
     Bind {
         who: Who,
@@ -240,7 +270,15 @@ enum Op {
         slot: u8,
         label: u64,
     },
-    Tick,
+    /// A tick on core `k` modulo the number of cores.
+    Tick {
+        k: u8,
+    },
+    /// A core takes its reschedule IPI, or schedules after a stall: one
+    /// that must, if any, else core `k` modulo the number of cores.
+    Schedule {
+        k: u8,
+    },
     Interrupt {
         n: u8,
         badge: u64,
@@ -283,6 +321,29 @@ fn who(w: &World, who: Who) -> Option<usize> {
                 .collect();
             pick(&holders, n as u64).or_else(|| pick(&eligible, n as u64))
         }
+    }
+}
+
+/// The cores that have a reschedule to do: marked for an IPI, or with a
+/// choice to make after a stall.
+fn pending(w: &World) -> Vec<usize> {
+    (0..w.m.cores.len())
+        .filter(|&k| w.m.marked.contains(&k) || w.m.cores[k].action != SchedAction::ResumeCurrent)
+        .collect()
+}
+
+/// The thread a TCB invocation by `t` names: for an even `n`, one that
+/// another core runs, if any, so that the invocation stalls it; else
+/// thread `n` modulo [`THREADS`].
+fn tcb_target(w: &World, t: usize, n: u8) -> usize {
+    let here = w.m.threads[t].affinity;
+    let remote: Vec<usize> = (0..w.m.cores.len())
+        .filter(|&k| k != here)
+        .filter_map(|k| w.m.cores[k].current)
+        .collect();
+    match pick(&remote, n as u64 / 2) {
+        Some(r) if n.is_multiple_of(2) => r,
+        _ => n as usize % THREADS,
     }
 }
 
@@ -507,6 +568,7 @@ fn sys(
             mrs,
         }),
         words,
+        stall_restart: false,
     }
 }
 
@@ -553,8 +615,17 @@ fn message(w: &World, t: usize, rdi: u64, msg: &Msg, recv: RecvSlot) -> (u64, Ve
 /// Resolves `op` against the world as it is.
 fn resolve(w: &World, op: &Op) -> Action {
     let alive: Vec<usize> = (0..THREADS).filter(|&t| w.m.threads[t].alive).collect();
+    let cores = w.m.cores.len();
     let actor = match *op {
-        Op::Tick => return Action::Tick,
+        Op::Tick { k } => {
+            return Action::Tick {
+                k: k as usize % cores,
+            };
+        }
+        Op::Schedule { k } => {
+            let k = pick(&pending(w), k as u64).unwrap_or(k as usize % cores);
+            return Action::Schedule { k };
+        }
         Op::Interrupt { n, badge } => {
             return Action::Interrupt {
                 n: n as usize % NTFNS,
@@ -577,7 +648,7 @@ fn resolve(w: &World, op: &Op) -> Action {
                 })
                 .collect();
             let Some(t) = pick(&queued, n as u64).or_else(|| pick(&alive, n as u64)) else {
-                return Action::Tick;
+                return Action::Tick { k: 0 };
             };
             let ep = match w.m.threads[t].state {
                 State::BlockedOnSend { ep, .. } => Some(ep),
@@ -597,6 +668,7 @@ fn resolve(w: &World, op: &Op) -> Action {
         | Op::Unknown { who, .. }
         | Op::Exception { who, .. }
         | Op::Thread { who, .. }
+        | Op::SetAffinity { who, .. }
         | Op::Bind { who, .. }
         | Op::Unbind { who, .. }
         | Op::Delete { who, .. }
@@ -605,14 +677,22 @@ fn resolve(w: &World, op: &Op) -> Action {
         | Op::Invoke { who, .. } => who,
     };
     let Some(t) = who(w, actor) else {
-        // Every thread is stopped: one outside the world resumes one.
         let n = match actor {
             Who::Current => 0,
             Who::Nth(n) | Who::Holder(n) => n,
         };
+        // No core runs a thread: one with a choice to make takes it; if
+        // none has, every thread is stopped, and one outside the world
+        // resumes one.
+        let choosing: Vec<usize> = (0..cores)
+            .filter(|&k| w.m.cores[k].action != SchedAction::ResumeCurrent)
+            .collect();
+        if let Some(k) = pick(&choosing, n as u64) {
+            return Action::Schedule { k };
+        }
         return match pick(&alive, n as u64) {
             Some(t) => Action::ExternalResume { t },
-            None => Action::Tick,
+            None => Action::Tick { k: 0 },
         };
     };
     // Every `CPtr` the actor sets resolves in its CSpace.
@@ -656,11 +736,7 @@ fn resolve(w: &World, op: &Op) -> Action {
             sys(t, sysno::REPLY_RECV, rdi, rsi, Some(msg.mrs), words)
         }
         Op::Yield { .. } => sys(t, sysno::YIELD, 0, 0, None, Vec::new()),
-        Op::Again { .. } => Action::Syscall {
-            t,
-            entry: None,
-            words: Vec::new(),
-        },
+        Op::Again { .. } => Action::again(t),
         Op::Unknown { number, .. } => sys(t, number, 0, 0, None, Vec::new()),
         Op::Exception {
             vector, error, cr2, ..
@@ -676,13 +752,37 @@ fn resolve(w: &World, op: &Op) -> Action {
             label,
             ..
         } => {
-            let rdi = slot::TCB + (target as u64 % THREADS as u64);
+            let rdi = slot::TCB + tcb_target(w, t, target) as u64;
             sys(
                 t,
                 kind.number(),
                 rdi,
                 invocation(label, 0),
                 None,
+                Vec::new(),
+            )
+        }
+        Op::SetAffinity {
+            kind,
+            target,
+            core,
+            len,
+            ..
+        } => {
+            let y = match target % 3 {
+                0 => t,
+                _ => tcb_target(w, t, target / 3),
+            };
+            let core = match core {
+                AffCore::In(n) => n as u64 % cores as u64,
+                AffCore::Out(x) => cores as u64 + x,
+            };
+            sys(
+                t,
+                kind.number(),
+                slot::TCB + y as u64,
+                invocation(label::TCB_SET_AFFINITY, len),
+                Some([core, 0, 0, 0]),
                 Vec::new(),
             )
         }
@@ -718,7 +818,7 @@ fn resolve(w: &World, op: &Op) -> Action {
             )
         }
         Op::Unbind { kind, target, .. } => {
-            let rdi = slot::TCB + (target as u64 % THREADS as u64);
+            let rdi = slot::TCB + tcb_target(w, t, target) as u64;
             let rsi = invocation(label::TCB_UNBIND_NOTIFICATION, 0);
             sys(t, kind.number(), rdi, rsi, None, Vec::new())
         }
@@ -845,7 +945,9 @@ fn resolve(w: &World, op: &Op) -> Action {
                 Vec::new(),
             )
         }
-        Op::Tick | Op::Interrupt { .. } | Op::Rewrite { .. } => unreachable!(),
+        Op::Tick { .. } | Op::Schedule { .. } | Op::Interrupt { .. } | Op::Rewrite { .. } => {
+            unreachable!()
+        }
     }
 }
 
@@ -964,6 +1066,11 @@ fn op() -> impl Strategy<Value = Op> {
               prop_oneof![3 => Just(label::TCB_SUSPEND), 3 => Just(label::TCB_RESUME),
                           1 => Just(0x2F), 1 => Just(0x11)])
             .prop_map(|(who, kind, target, label)| Op::Thread { who, kind, target, label }),
+        3 => (who_s(), kind_s(), any::<u8>(),
+              prop_oneof![6 => any::<u8>().prop_map(AffCore::In),
+                          2 => prop::sample::select(&[0u64, 1, 1 << 32, u64::MAX - 8][..]).prop_map(AffCore::Out)],
+              prop_oneof![8 => Just(1u8), 1 => Just(0u8)])
+            .prop_map(|(who, kind, target, core, len)| Op::SetAffinity { who, kind, target, core, len }),
         3 => (who_s(), kind_s(), any::<u8>(), prop_oneof![5 => any::<u8>().prop_map(Target::Ntfn), 1 => target_s()],
               prop_oneof![6 => Just(1u8), 1 => Just(0u8)])
             .prop_map(|(who, kind, target, ntfn, extra)| Op::Bind { who, kind, target, ntfn, extra }),
@@ -985,7 +1092,8 @@ fn op() -> impl Strategy<Value = Op> {
             .prop_map(|(who, kind, slot, len, depth)| Op::Cancel { who, kind, slot, len, depth }),
         1 => (who_s(), kind_s(), any::<u8>(), prop::sample::select(&ILLEGAL_LABELS[..]))
             .prop_map(|(who, kind, slot, label)| Op::Invoke { who, kind, slot, label }),
-        2 => Just(Op::Tick),
+        2 => any::<u8>().prop_map(|k| Op::Tick { k }),
+        3 => any::<u8>().prop_map(|k| Op::Schedule { k }),
         2 => (any::<u8>(), badge_s()).prop_map(|(n, badge)| Op::Interrupt { n, badge }),
         2 => (any::<u8>(), [extra_s(), extra_s(), extra_s()], recv_slot_s())
             .prop_map(|(n, extras, recv)| Op::Rewrite { n, extras, recv }),
@@ -1018,8 +1126,9 @@ const FAULT_EPS: [u64; 12] = [
     BAD_CPTR,
 ];
 
-/// A world's configuration: priorities, fault endpoints, and which threads,
-/// if any, have the second CNode as their CSpace root.
+/// A world's configuration: priorities, fault endpoints, which threads,
+/// if any, have the second CNode as their CSpace root, and the cores with
+/// each thread's.
 fn config() -> impl Strategy<Value = Config> {
     let base = prop_oneof![
         1 => Just(Config::default()),
@@ -1036,10 +1145,23 @@ fn config() -> impl Strategy<Value = Config> {
         1 => Just([false; THREADS]),
         2 => prop::array::uniform6(prop::bool::weighted(0.4)),
     ];
-    (base, second).prop_map(|(cfg, second_cspace)| Config {
+    let cores = prop_oneof![
+        2 => Just((1usize, [0usize; THREADS])),
+        3 => (2..=MAX_CORES, prop::array::uniform6(0..MAX_CORES))
+            .prop_map(|(cores, affinity)| (cores, affinity.map(|k| k % cores))),
+    ];
+    (base, second, cores).prop_map(|(cfg, second_cspace, (cores, affinity))| Config {
         second_cspace,
+        cores,
+        affinity,
         ..cfg
     })
+}
+
+/// One step: the operation, its preemption schedule, and whether a stall
+/// it makes finds the other core in the stalled thread's entry.
+fn steps() -> impl Strategy<Value = Vec<(Op, Vec<u8>, bool)>> {
+    prop::collection::vec((op(), schedule(), prop::bool::weighted(0.3)), 1..=60)
 }
 
 fn cases() -> u32 {
@@ -1049,9 +1171,12 @@ fn cases() -> u32 {
         .unwrap_or(20_000)
 }
 
-fn run(w: &mut World, ops: &[(Op, Vec<u8>)]) -> Result<(), String> {
-    for (op, schedule) in ops {
-        let a = resolve(w, op);
+fn run(w: &mut World, ops: &[(Op, Vec<u8>, bool)]) -> Result<(), String> {
+    for (op, schedule, restart) in ops {
+        let mut a = resolve(w, op);
+        if *restart {
+            a = a.stalling_an_entry();
+        }
         w.apply(&a, schedule)?;
         w.clear_events();
     }
@@ -1069,7 +1194,7 @@ fn coverage_report() {
     use std::collections::BTreeMap;
 
     let mut runner = TestRunner::deterministic();
-    let strategy = (config(), prop::collection::vec((op(), schedule()), 1..=60));
+    let strategy = (config(), steps());
     let mut tally: BTreeMap<String, u64> = BTreeMap::new();
     let (mut steps, mut preemptions, mut deaths) = (0, 0, 0);
     let mut stats: BTreeMap<String, u64> = BTreeMap::new();
@@ -1116,7 +1241,7 @@ proptest! {
     #[test]
     fn random_ipc_sequences_match_the_model(
         cfg in config(),
-        ops in prop::collection::vec((op(), schedule()), 1..=60),
+        ops in steps(),
     ) {
         let mut w = World::new(&cfg);
         run(&mut w, &ops).map_err(TestCaseError::fail)?;

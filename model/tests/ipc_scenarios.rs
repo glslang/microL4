@@ -6,7 +6,7 @@
 use l4core::error::LookupFailure;
 use l4core::regs::Fault;
 use l4core::syscall::Outcome;
-use l4model::ipc::{Buffer, Info, MCap, NState, State, sysno, word};
+use l4model::ipc::{Buffer, Info, MCap, NState, SchedAction, State, label, sysno, word};
 use l4model::ipc_harness::{
     Action, BAD_CPTR, Config, NO_BUFFER_THREAD, RO_THREAD, RW, THREADS, World, info, second, slot,
 };
@@ -66,7 +66,7 @@ fn call_and_reply() {
     );
     assert_eq!(state(&w, 0), State::BlockedOnReply);
     // The receiver runs at once: the tie rule.
-    assert_eq!(w.m.current, Some(1));
+    assert_eq!(w.m.cores[0].current, Some(1));
     let r = w.m.threads[1].regs;
     assert_eq!(
         r.rdi, 0x11,
@@ -91,7 +91,7 @@ fn call_and_reply() {
         "registers past the length keep the caller's"
     );
     // Reply does not switch: the replier goes on.
-    assert_eq!(w.m.current, Some(1));
+    assert_eq!(w.m.cores[0].current, Some(1));
 }
 
 #[test]
@@ -99,7 +99,7 @@ fn reply_recv_serves_the_next_caller_and_runs_the_last_one() {
     let mut w = world();
     step(&mut w, Action::recv(1, EP0));
     step(&mut w, Action::call(0, EP0, 1, 1, [100, 0, 0, 0]));
-    assert_eq!(w.m.current, Some(1));
+    assert_eq!(w.m.cores[0].current, Some(1));
     // Thread 2 calls while the server holds thread 0's reply.
     step(&mut w, Action::call(2, EP0, 2, 1, [200, 0, 0, 0]));
     assert_eq!(state(&w, 2), blocked_send(0, 0, true));
@@ -111,11 +111,11 @@ fn reply_recv_serves_the_next_caller_and_runs_the_last_one() {
     assert_eq!(w.m.threads[1].caller, MCap::Reply { to: 2, grant: true });
     assert_eq!(mrs(&w, 1)[0], 200);
     // The server still runs, since it did not block.
-    assert_eq!(w.m.current, Some(1));
+    assert_eq!(w.m.cores[0].current, Some(1));
     step(&mut w, Action::reply_recv(1, EP0, 0, 1, [201, 0, 0, 0]));
     assert_eq!(state(&w, 1), State::BlockedOnReceive { ep: 0, grant: true });
     // The server blocked, so the caller it answered runs at once.
-    assert_eq!(w.m.current, Some(2));
+    assert_eq!(w.m.cores[0].current, Some(2));
     assert_eq!(mrs(&w, 2)[0], 201);
 }
 
@@ -375,6 +375,7 @@ fn nb_variants_fail_quietly() {
                 mrs: Some([9, 8, 7, 6]),
             }),
             words: Vec::new(),
+            stall_restart: false,
         },
     );
     let r = w.m.threads[0].regs;
@@ -780,7 +781,7 @@ fn deleting_an_endpoint_restarts_every_queued_thread_in_order() {
         assert_eq!(state(&w, t), State::Restart);
     }
     // Woken in queue order, behind thread 5, which was ready before.
-    assert_eq!(w.m.queues[&100], [5, 0, 1, 3]);
+    assert_eq!(w.m.cores[0].queues[&100], [5, 0, 1, 3]);
     // Restarted, the call finds an empty slot.
     step(&mut w, Action::again(1));
     assert_eq!(w.m.threads[1].regs.rsi, info(2, 1));
@@ -814,7 +815,7 @@ fn a_thread_deleting_its_own_tcb_gets_no_reply() {
         step_preempted(&mut w, Action::delete(1, true, slot::TCB + 1), schedule);
         assert!(!w.m.threads[1].alive);
         assert_eq!(state(&w, 2), State::BlockedOnReply);
-        assert_ne!(w.m.current, Some(1));
+        assert_ne!(w.m.cores[0].current, Some(1));
     }
 }
 
@@ -921,29 +922,33 @@ fn a_woken_thread_of_higher_priority_runs_at_once() {
         ..Config::default()
     };
     let mut w = World::new(&cfg);
-    assert_eq!(w.m.current, Some(2));
+    assert_eq!(w.m.cores[0].current, Some(2));
     step(&mut w, Action::recv(2, EP0));
-    assert_eq!(w.m.current, Some(0), "the first at the next priority");
+    assert_eq!(
+        w.m.cores[0].current,
+        Some(0),
+        "the first at the next priority"
+    );
     step(&mut w, Action::send(0, EP0, 0, 0, [0; 4]));
-    assert_eq!(w.m.current, Some(2));
+    assert_eq!(w.m.cores[0].current, Some(2));
     // A lower-priority wake-up waits its turn.
     step(&mut w, Action::recv(2, EP1));
     step(&mut w, Action::recv(0, EP0));
     step(&mut w, Action::send(1, EP1, 0, 0, [0; 4]));
-    assert_eq!(w.m.current, Some(2));
+    assert_eq!(w.m.cores[0].current, Some(2));
     step(&mut w, Action::send(2, EP0, 0, 0, [0; 4]));
-    assert_eq!(w.m.current, Some(2));
+    assert_eq!(w.m.cores[0].current, Some(2));
 }
 
 #[test]
 fn yield_and_tick_rotate_the_queue() {
     let mut w = world();
     step(&mut w, Action::yield_now(0));
-    assert_eq!(w.m.current, Some(1));
-    step(&mut w, Action::Tick);
-    assert_eq!(w.m.current, Some(2));
+    assert_eq!(w.m.cores[0].current, Some(1));
+    step(&mut w, Action::Tick { k: 0 });
+    assert_eq!(w.m.cores[0].current, Some(2));
     step(&mut w, Action::recv(2, EP0));
-    assert_eq!(w.m.current, Some(3));
+    assert_eq!(w.m.cores[0].current, Some(3));
 }
 
 #[test]
@@ -952,10 +957,10 @@ fn when_every_thread_stops_the_idle_thread_runs() {
     for t in 0..6 {
         step(&mut w, Action::recv(t, EP2));
     }
-    assert_eq!(w.m.current, None);
-    step(&mut w, Action::Tick);
+    assert_eq!(w.m.cores[0].current, None);
+    step(&mut w, Action::Tick { k: 0 });
     step(&mut w, Action::ExternalResume { t: 4 });
-    assert_eq!(w.m.current, Some(4));
+    assert_eq!(w.m.cores[0].current, Some(4));
     assert_eq!(w.m.endpoints[2].queue, [0, 1, 2, 3, 5]);
 }
 
@@ -1313,7 +1318,7 @@ fn deleting_a_notification_restarts_several_waiters_in_queue_order() {
         assert_eq!(state(&w, t), State::Restart);
     }
     // Made runnable in queue order, behind the threads already ready.
-    let woken: Vec<usize> = w.m.queues[&100]
+    let woken: Vec<usize> = w.m.cores[0].queues[&100]
         .iter()
         .copied()
         .filter(|t| [1, 2, 3].contains(t))
@@ -1816,7 +1821,11 @@ fn cancel_badged_sends_releases_that_badge_in_order() {
     for t in [0, 1, 5] {
         assert_eq!(state(&w, t), State::Restart);
     }
-    assert_eq!(w.m.queues[&100], [0, 1, 5], "released in queue order");
+    assert_eq!(
+        w.m.cores[0].queues[&100],
+        [0, 1, 5],
+        "released in queue order"
+    );
 }
 
 #[test]
@@ -1855,4 +1864,326 @@ fn a_received_call_keeps_waiting_for_its_reply() {
     );
     assert_eq!(state(&w, 0), State::BlockedOnReply);
     assert_eq!(w.m.threads[1].caller, MCap::Reply { to: 0, grant: true });
+}
+
+// ---------------------------------------------------------------------------
+// Multi-core (M11): wake-ups across cores, stalls and TCB_SetAffinity
+// ---------------------------------------------------------------------------
+
+/// Two cores: threads 0, 2 and 4 on core 0, threads 1, 3 and 5 on core 1.
+fn two_cores(prios: [u8; THREADS]) -> World {
+    World::new(&Config {
+        prios,
+        ..Config::smp(2, [0, 1, 0, 1, 0, 1])
+    })
+}
+
+/// The cores marked for a reschedule IPI.
+fn marked(w: &World) -> Vec<usize> {
+    w.m.marked.iter().copied().collect()
+}
+
+#[test]
+fn a_call_to_a_server_on_another_core_queues_it_there_and_the_reply_comes_back() {
+    let mut w = two_cores([100; THREADS]);
+    assert_eq!(
+        (w.m.cores[0].current, w.m.cores[1].current),
+        (Some(0), Some(1))
+    );
+    step(&mut w, Action::recv(1, EP0));
+    assert_eq!(w.m.cores[1].current, Some(3), "core 1 chose anew");
+    assert_eq!(w.m.cores[0].current, Some(0), "core 0 is left alone");
+    step(&mut w, Action::call(0, EP0, 7, 1, [70, 0, 0, 0]));
+    assert_eq!(state(&w, 0), State::BlockedOnReply);
+    assert_eq!(state(&w, 1), State::Running);
+    assert_eq!((w.m.threads[1].regs.rsi, mrs(&w, 1)[0]), (info(7, 1), 70));
+    // The server joins the tail of core 1's queue. It does not outrank
+    // core 1's thread, so core 1 is neither told nor marked.
+    assert_eq!(w.m.cores[1].queues[&100], [5, 1]);
+    assert_eq!(
+        (w.m.cores[1].current, w.m.cores[1].action),
+        (Some(3), SchedAction::ResumeCurrent)
+    );
+    assert!(marked(&w).is_empty());
+    // The caller blocked, so core 0 chose anew, among its own threads.
+    assert_eq!(w.m.cores[0].current, Some(2));
+    assert_eq!(w.m.cores[0].queues[&100], [4]);
+
+    // The reply goes back across the cores: the caller joins the tail of
+    // core 0's queue, and the replier goes on.
+    step(&mut w, Action::reply(1, 8, 1, [80, 0, 0, 0]));
+    assert_eq!(state(&w, 0), State::Running);
+    assert_eq!((w.m.threads[0].regs.rsi, mrs(&w, 0)[0]), (info(8, 1), 80));
+    assert_eq!(w.m.cores[0].queues[&100], [4, 0]);
+    assert_eq!(w.m.cores[0].current, Some(2));
+    assert_eq!(w.m.cores[1].current, Some(1));
+    assert!(marked(&w).is_empty());
+}
+
+#[test]
+fn a_wake_up_that_outranks_another_cores_thread_marks_that_core() {
+    let mut w = two_cores([200, 200, 100, 100, 100, 100]);
+    step(&mut w, Action::recv(1, EP0));
+    assert_eq!(w.m.cores[1].current, Some(3));
+    step(&mut w, Action::call(0, EP0, 0, 0, [0; 4]));
+    // The server outranks thread 3: core 1 chooses anew once it takes the
+    // reschedule IPI, and runs thread 3 until then.
+    assert_eq!(w.m.cores[1].queues[&200], [1]);
+    assert_eq!(
+        (w.m.cores[1].current, w.m.cores[1].action),
+        (Some(3), SchedAction::ChooseNew)
+    );
+    assert_eq!(marked(&w), [1]);
+    assert_eq!(w.m.cores[0].current, Some(2));
+    step(&mut w, Action::Schedule { k: 1 });
+    assert_eq!(w.m.cores[1].current, Some(1));
+    assert_eq!(w.m.cores[1].queues[&100], [3, 5], "thread 3 went first");
+    assert!(marked(&w).is_empty());
+
+    // The reply outranks core 0's thread too.
+    step(&mut w, Action::reply(1, 0, 0, [0; 4]));
+    assert_eq!(
+        (w.m.cores[0].current, w.m.cores[0].action),
+        (Some(2), SchedAction::ChooseNew)
+    );
+    assert_eq!(marked(&w), [0]);
+    assert_eq!(w.m.cores[1].current, Some(1), "a reply does not switch");
+    step(&mut w, Action::Schedule { k: 0 });
+    assert_eq!(w.m.cores[0].current, Some(0));
+    assert_eq!(w.m.cores[0].queues[&100], [2, 4]);
+}
+
+#[test]
+fn a_call_to_a_server_on_an_idle_core_marks_it() {
+    let mut w = World::new(&Config::smp(2, [0, 1, 0, 0, 0, 0]));
+    step(&mut w, Action::recv(1, EP0));
+    assert_eq!(w.m.cores[1].current, None, "core 1 is idle");
+    step(&mut w, Action::call(0, EP0, 0, 0, [0; 4]));
+    assert_eq!(w.m.cores[1].queues[&100], [1]);
+    assert_eq!(w.m.cores[1].action, SchedAction::ChooseNew);
+    assert_eq!(marked(&w), [1]);
+    step(&mut w, Action::Schedule { k: 1 });
+    assert_eq!(w.m.cores[1].current, Some(1));
+    assert!(w.m.cores[1].queues.is_empty());
+}
+
+#[test]
+fn a_signal_wakes_a_waiter_on_another_core() {
+    let mut w = two_cores([100, 150, 100, 100, 100, 100]);
+    step(&mut w, Action::recv(1, N0));
+    assert_eq!(w.m.cores[1].current, Some(3));
+    step(&mut w, Action::send(0, slot::N0_BADGED, 0, 0, [0; 4]));
+    assert_eq!(state(&w, 1), State::Running);
+    assert_eq!(w.m.threads[1].regs.rdi, 0x100);
+    assert_eq!(w.m.cores[1].queues[&150], [1]);
+    assert_eq!(w.m.cores[1].action, SchedAction::ChooseNew);
+    assert_eq!(marked(&w), [1]);
+    assert_eq!(w.m.cores[0].current, Some(0), "the signaller goes on");
+    step(&mut w, Action::Schedule { k: 1 });
+    assert_eq!(w.m.cores[1].current, Some(1));
+    assert_eq!(w.m.cores[1].queues[&100], [3, 5]);
+}
+
+#[test]
+fn an_interrupt_on_core_0_wakes_a_waiter_on_an_idle_core() {
+    let mut w = World::new(&Config::smp(2, [0, 1, 0, 0, 0, 0]));
+    step(&mut w, Action::recv(1, N2));
+    assert_eq!(w.m.cores[1].current, None);
+    step(&mut w, Action::Interrupt { n: 2, badge: 0x8 });
+    assert_eq!(state(&w, 1), State::Running);
+    assert_eq!(w.m.threads[1].regs.rdi, 0x8);
+    assert_eq!(w.m.cores[1].queues[&100], [1]);
+    assert_eq!(w.m.cores[1].action, SchedAction::ChooseNew);
+    assert_eq!(marked(&w), [1]);
+    assert_eq!(w.m.cores[0].current, Some(0));
+    step(&mut w, Action::Schedule { k: 1 });
+    assert_eq!(w.m.cores[1].current, Some(1));
+}
+
+#[test]
+fn set_affinity_stalls_a_thread_another_core_runs_then_moves_it() {
+    let cfg = Config {
+        prios: [100, 150, 100, 100, 100, 100],
+        ..Config::smp(3, [0, 1, 0, 1, 0, 1])
+    };
+    let mut w = World::new(&cfg);
+    assert_eq!(w.m.cores[2].current, None, "core 2 has no thread");
+    step(&mut w, Action::nbrecv(1, EP1));
+    let after = w.m.threads[1].regs.next_ip;
+
+    // Core 1 runs thread 1 in ring 3 when core 0 moves it to core 2.
+    step(&mut w, Action::set_affinity(0, true, 1, 2));
+    assert_eq!(w.m.threads[0].regs.rsi, 0);
+    assert_eq!(w.m.threads[1].affinity, 2);
+    assert_eq!(state(&w, 1), State::Running);
+    // Core 1 gave it up and chooses anew once it holds the lock; core 2,
+    // idle, is marked.
+    assert_eq!(
+        (w.m.cores[1].current, w.m.cores[1].action),
+        (None, SchedAction::ChooseNew)
+    );
+    assert_eq!(w.m.cores[1].queues[&100], [3, 5]);
+    assert_eq!(w.m.cores[2].queues[&150], [1]);
+    assert_eq!(w.m.cores[2].action, SchedAction::ChooseNew);
+    assert_eq!(marked(&w), [2]);
+    assert_eq!(w.m.cores[0].current, Some(0));
+    step(&mut w, Action::Schedule { k: 1 });
+    assert_eq!(w.m.cores[1].current, Some(3));
+    step(&mut w, Action::Schedule { k: 2 });
+    assert_eq!(w.m.cores[2].current, Some(1));
+    assert_eq!(
+        w.m.threads[1].regs.next_ip, after,
+        "it goes on after its system call"
+    );
+
+    // Now core 2 waits for the lock in thread 1's own entry when core 0
+    // moves it back to core 1: the entry is given up, and thread 1 runs
+    // its system call again there.
+    step(&mut w, Action::nbrecv(1, EP1));
+    let at = w.m.threads[1].regs.fault_ip;
+    step(
+        &mut w,
+        Action::set_affinity(0, true, 1, 1).stalling_an_entry(),
+    );
+    assert_eq!(state(&w, 1), State::Restart);
+    assert_eq!(w.m.threads[1].affinity, 1);
+    assert_eq!(
+        (w.m.cores[2].current, w.m.cores[2].action),
+        (None, SchedAction::ChooseNew)
+    );
+    assert!(w.m.cores[2].queues.is_empty());
+    assert_eq!(w.m.cores[1].queues[&150], [1]);
+    assert_eq!(marked(&w), [1], "it outranks thread 3");
+    step(&mut w, Action::Schedule { k: 2 });
+    assert_eq!(w.m.cores[2].current, None);
+    step(&mut w, Action::Schedule { k: 1 });
+    assert_eq!(w.m.cores[1].current, Some(1));
+    assert_eq!(state(&w, 1), State::Running);
+    assert_eq!(w.m.threads[1].regs.next_ip, at, "the same system call");
+    assert_eq!(w.m.cores[1].queues[&100], [3, 5]);
+}
+
+#[test]
+fn set_affinity_on_the_caller_moves_it_after_its_reply() {
+    let mut w = two_cores([150, 100, 100, 100, 100, 100]);
+    step(&mut w, Action::set_affinity(0, true, 0, 1));
+    assert_eq!(w.m.threads[0].affinity, 1);
+    assert_eq!((state(&w, 0), w.m.threads[0].regs.rsi), (State::Running, 0));
+    // Core 0 chose another of its threads; the caller waits on core 1,
+    // which it outranks.
+    assert_eq!(w.m.cores[0].current, Some(2));
+    assert_eq!(w.m.cores[1].queues[&150], [0]);
+    assert_eq!(
+        (w.m.cores[1].current, w.m.cores[1].action),
+        (Some(1), SchedAction::ChooseNew)
+    );
+    assert_eq!(marked(&w), [1]);
+    step(&mut w, Action::Schedule { k: 1 });
+    assert_eq!(w.m.cores[1].current, Some(0));
+    assert_eq!(w.m.cores[1].queues[&100], [1, 3, 5]);
+    // Its own core again: the caller goes to the tail of its queue and,
+    // still the highest there, runs on.
+    step(&mut w, Action::set_affinity(0, true, 0, 1));
+    assert_eq!(w.m.cores[1].current, Some(0));
+    assert!(marked(&w).is_empty());
+}
+
+#[test]
+fn set_affinity_to_the_callers_own_core_yields() {
+    let mut w = two_cores([100; THREADS]);
+    step(&mut w, Action::set_affinity(0, true, 0, 0));
+    assert_eq!(w.m.threads[0].regs.rsi, 0);
+    assert_eq!(w.m.cores[0].current, Some(2));
+    assert_eq!(w.m.cores[0].queues[&100], [4, 0]);
+    // To another core, at the priority of that core's thread: the caller
+    // joins the tail there, and that core is not marked.
+    step(&mut w, Action::set_affinity(2, false, 2, 1));
+    assert_eq!(w.m.cores[0].current, Some(4));
+    assert_eq!(w.m.cores[1].queues[&100], [3, 5, 2]);
+    assert_eq!(w.m.cores[1].current, Some(1));
+    assert!(marked(&w).is_empty());
+    // It runs there once core 1's scheduler may run it.
+    step(&mut w, Action::nbrecv(2, EP1));
+    assert_eq!(w.m.cores[1].current, Some(2));
+}
+
+#[test]
+fn suspending_a_thread_another_core_runs_stalls_it_first() {
+    for given_up in [false, true] {
+        let mut w = two_cores([100; THREADS]);
+        step(&mut w, Action::nbrecv(1, EP1));
+        let r = w.m.threads[1].regs;
+        let mut suspend = Action::suspend(0, true, 1);
+        if given_up {
+            suspend = suspend.stalling_an_entry();
+        }
+        step(&mut w, suspend);
+        assert_eq!(state(&w, 1), State::Inactive);
+        assert_eq!(w.m.threads[0].regs.rsi, 0);
+        assert_eq!(
+            (w.m.cores[1].current, w.m.cores[1].action),
+            (None, SchedAction::ChooseNew),
+            "given up: {given_up}"
+        );
+        assert_eq!(w.m.cores[1].queues[&100], [3, 5]);
+        assert!(marked(&w).is_empty());
+        // A thread stopped in ring 3 resumes after its system call; one
+        // whose entry was given up runs it again.
+        let resume_at = if given_up { r.fault_ip } else { r.next_ip };
+        assert_eq!(w.m.threads[1].regs.fault_ip, resume_at);
+        step(&mut w, Action::Schedule { k: 1 });
+        assert_eq!(w.m.cores[1].current, Some(3));
+        step(&mut w, Action::resume(0, true, 1));
+        assert_eq!(state(&w, 1), State::Restart);
+        assert_eq!(w.m.cores[1].queues[&100], [5, 1]);
+        step(&mut w, Action::yield_now(3));
+        step(&mut w, Action::yield_now(5));
+        assert_eq!(w.m.cores[1].current, Some(1));
+        assert_eq!(w.m.threads[1].regs.next_ip, resume_at);
+    }
+}
+
+#[test]
+fn set_affinity_checks_the_core_before_it_stalls() {
+    let mut w = two_cores([100; THREADS]);
+    // Even with core 1 waiting in thread 1's entry, a decode error stalls
+    // nothing.
+    for core in [2, 1 << 32, u64::MAX] {
+        step(
+            &mut w,
+            Action::set_affinity(0, true, 1, core).stalling_an_entry(),
+        );
+        assert_eq!(w.m.threads[0].regs.rsi, info(4, 2), "core {core:#x}");
+        assert_eq!(mrs(&w, 0)[..2], [0, 1]);
+        assert_eq!(state(&w, 1), State::Running);
+        assert_eq!(w.m.threads[1].affinity, 1);
+        assert_eq!(
+            (w.m.cores[1].current, w.m.cores[1].action),
+            (Some(1), SchedAction::ResumeCurrent)
+        );
+    }
+    // Without MR0.
+    step(
+        &mut w,
+        Action::sys(
+            0,
+            sysno::CALL,
+            slot::TCB + 1,
+            info(label::TCB_SET_AFFINITY, 0),
+            Some([0; 4]),
+        ),
+    );
+    assert_eq!(w.m.threads[0].regs.rsi, info(7, 0));
+    assert_eq!(w.m.cores[1].current, Some(1));
+
+    // One core: only core 0 exists.
+    let mut w = world();
+    step(&mut w, Action::set_affinity(0, true, 1, 1));
+    assert_eq!(w.m.threads[0].regs.rsi, info(4, 2));
+    assert_eq!(mrs(&w, 0)[..2], [0, 0]);
+    // Core 0 itself is a move to the tail of the queue.
+    step(&mut w, Action::set_affinity(0, true, 1, 0));
+    assert_eq!(w.m.threads[0].regs.rsi, 0);
+    assert_eq!(w.m.cores[0].current, Some(0));
+    assert_eq!(w.m.cores[0].queues[&100], [2, 3, 4, 5, 1]);
 }

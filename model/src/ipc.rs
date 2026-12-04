@@ -20,13 +20,23 @@
 //! - **CNodes** are vectors of [`MCap`]; capabilities name objects by
 //!   index. A capability is final when no other slot, a TCB's included,
 //!   names its object.
-//! - **The scheduler** is a map from priority to a `VecDeque`, the action
-//!   and the current thread, with the rules of "Scheduler action and
-//!   decision" and seL4's `scheduleTCB`.
+//! - **The scheduler** is, for each core ([`Core`]), a map from priority to
+//!   a `VecDeque`, the action and the current thread, with the rules of
+//!   "Scheduler action and decision" and seL4's `scheduleTCB`. From M11
+//!   (`docs/design.md`, "Multi-core (M11)": "Per-core scheduling and
+//!   affinity" and "Stall"; `docs/abi.md`, `TCB_SetAffinity`) every thread
+//!   has an affinity, the core it is queued and current on; the model
+//!   keeps the core whose entry the step is ([`Model::here`]) and the cores
+//!   marked for a reschedule IPI ([`Model::marked`]). A thread woken for
+//!   another core joins the tail of that core's queue and marks the core
+//!   if it outranks the core's current thread or the core is idle; a TCB
+//!   invocation, a suspend or a TCB's destruction first stalls its thread
+//!   if another core runs it; `TCB_SetAffinity` moves a thread.
 //!
 //! A system call runs to completion in one step, preemption included: the
 //! harness restarts the kernel's preempted calls until they finish, and
-//! compares the end state with the model's.
+//! compares the end state with the model's. The cores take turns: a step
+//! is one kernel entry, on one core, with the lock held throughout.
 //!
 //! A capability moves by IPC as "Capability transfer" says: the copy in
 //! the receive slot is the capability as it is, which is what `derive`
@@ -35,7 +45,7 @@
 //! derivation tree: IPC reads only finality, and no derivation in the
 //! world nears `MAX_DERIVATION_DEPTH`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use l4core::cap::Rights;
 use l4core::error::{LookupFailure, SyscallError};
@@ -96,6 +106,8 @@ pub mod label {
     pub const TCB_RESUME: u64 = 0x2A;
     pub const TCB_BIND_NOTIFICATION: u64 = 0x2B;
     pub const TCB_UNBIND_NOTIFICATION: u64 = 0x2C;
+    /// M11.
+    pub const TCB_SET_AFFINITY: u64 = 0x2E;
 }
 
 /// A `MessageInfo` word, field by field (`docs/abi.md`, "MessageInfo").
@@ -253,6 +265,9 @@ pub struct Thread {
     pub caller: MCap,
     /// The bound notification.
     pub bound: Option<NtfnId>,
+    /// From M11, the core the thread runs on: it is queued only in that
+    /// core's queues and current only there. Below the number of cores.
+    pub affinity: usize,
 }
 
 /// What the threads queued on an endpoint wait to do.
@@ -303,6 +318,36 @@ pub enum SchedAction {
     SwitchTo(Tid),
 }
 
+/// One core's scheduler (`docs/design.md`, "Per-core scheduling and
+/// affinity"): its ready queues, its action and its current thread, each
+/// as "Scheduling" describes the one core's. Only the core in a kernel
+/// entry has a `SwitchTo`; another core's action is `ResumeCurrent`, or
+/// `ChooseNew` after a wake-up that marked it or a stall.
+#[derive(Clone, Debug)]
+pub struct Core {
+    /// The non-empty ready queues, by priority.
+    pub queues: BTreeMap<u8, VecDeque<Tid>>,
+    pub action: SchedAction,
+    /// `None` while the core's idle thread runs.
+    pub current: Option<Tid>,
+}
+
+impl Core {
+    /// A core with no thread: idle, its queues empty, `ResumeCurrent`.
+    pub fn idle() -> Core {
+        Core {
+            queues: BTreeMap::new(),
+            action: SchedAction::ResumeCurrent,
+            current: None,
+        }
+    }
+
+    /// The highest priority with a queued thread.
+    pub fn highest(&self) -> Option<u8> {
+        self.queues.keys().next_back().copied()
+    }
+}
+
 /// What a kernel entry returns: done, or a fault that found no handler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -343,6 +388,17 @@ pub struct Stats {
     pub saved: u64,
     pub badged_sends_cancelled: u64,
     pub signals_cancelled: u64,
+    /// M11: threads made runnable for another core.
+    pub remote_wakes: u64,
+    /// Cores marked for a reschedule IPI.
+    pub reschedule_ipis: u64,
+    /// Threads another core gave up for a stall, and of those the ones
+    /// whose abandoned entry made them `Restart`.
+    pub stalls: u64,
+    pub stall_restarts: u64,
+    /// `TCB_SetAffinity`s performed, and of those the ones on the caller.
+    pub moves: u64,
+    pub moved_callers: u64,
 }
 
 /// The whole IPC world.
@@ -352,11 +408,21 @@ pub struct Model {
     pub endpoints: Vec<Endpoint>,
     pub ntfns: Vec<Ntfn>,
     pub cnodes: Vec<CNode>,
-    /// The non-empty ready queues, by priority.
-    pub queues: BTreeMap<u8, VecDeque<Tid>>,
-    pub action: SchedAction,
-    /// `None` while the idle thread runs.
-    pub current: Option<Tid>,
+    /// Each core's scheduler, core 0 first; one with one core.
+    pub cores: Vec<Core>,
+    /// The core whose kernel entry the step is, which holds the kernel lock
+    /// throughout: the harness sets it before each step. [`Model::schedule`],
+    /// [`Model::tick`] and `Yield` act on its scheduler, and a wake-up for
+    /// it follows "Scheduler action and decision".
+    pub here: usize,
+    /// The cores marked for a reschedule IPI (`0xF1`) that have not taken
+    /// it yet ("A thread made runnable for another core").
+    pub marked: BTreeSet<usize>,
+    /// What a stall finds the core that runs its thread doing, which the
+    /// harness sets for each step: in a system call or exception entry of
+    /// that thread, waiting for the lock, which the stall gives up (`true`),
+    /// or not (`false`: the thread was in ring 3).
+    pub stall_restart: bool,
     pub stats: Stats,
 }
 
@@ -714,82 +780,129 @@ impl Model {
     }
 
     // -----------------------------------------------------------------------
-    // The scheduler (`docs/design.md`, "Scheduling")
+    // The scheduler (`docs/design.md`, "Scheduling"; from M11, "Per-core
+    // scheduling and affinity" and "Stall")
     // -----------------------------------------------------------------------
 
-    fn queued(&self, t: Tid) -> bool {
-        self.queues
-            .get(&self.threads[t].prio)
-            .is_some_and(|q| q.contains(&t))
+    /// The core that runs `t` now, if any.
+    pub fn running_on(&self, t: Tid) -> Option<usize> {
+        self.cores.iter().position(|c| c.current == Some(t))
     }
 
+    /// Whether `t` is in a ready queue, of any core.
+    fn queued(&self, t: Tid) -> bool {
+        self.cores
+            .iter()
+            .any(|c| c.queues.values().any(|q| q.contains(&t)))
+    }
+
+    /// `t` joins the tail of its priority's queue on its affinity's core.
     fn append(&mut self, t: Tid) {
         assert!(!self.queued(t), "queueing a queued thread");
-        let p = self.threads[t].prio;
-        self.queues.entry(p).or_default().push_back(t);
+        let (k, p) = (self.threads[t].affinity, self.threads[t].prio);
+        self.cores[k].queues.entry(p).or_default().push_back(t);
     }
 
+    /// `t` goes to the head of its priority's queue on its affinity's core.
     fn push_head(&mut self, t: Tid) {
         assert!(!self.queued(t), "queueing a queued thread");
-        let p = self.threads[t].prio;
-        self.queues.entry(p).or_default().push_front(t);
+        let (k, p) = (self.threads[t].affinity, self.threads[t].prio);
+        self.cores[k].queues.entry(p).or_default().push_front(t);
     }
 
+    /// `t` leaves whichever ready queue holds it.
     fn dequeue(&mut self, t: Tid) {
-        let p = self.threads[t].prio;
-        if let Some(q) = self.queues.get_mut(&p) {
-            q.retain(|&x| x != t);
-            if q.is_empty() {
-                self.queues.remove(&p);
-            }
+        for c in &mut self.cores {
+            c.queues.retain(|_, q| {
+                q.retain(|&x| x != t);
+                !q.is_empty()
+            });
         }
     }
 
-    /// The highest priority with a queued thread.
-    pub fn highest(&self) -> Option<u8> {
-        self.queues.keys().next_back().copied()
+    /// The scheduler of the core in the kernel entry.
+    fn this_core(&mut self) -> &mut Core {
+        &mut self.cores[self.here]
     }
 
-    /// `reschedule()`: a pending `SwitchTo` target joins its queue's tail;
-    /// the action becomes `ChooseNew`.
+    /// `reschedule()` on this core: a pending `SwitchTo` target joins its
+    /// queue's tail; the action becomes `ChooseNew`.
     fn reschedule(&mut self) {
-        if let SchedAction::SwitchTo(t) = self.action {
+        if let SchedAction::SwitchTo(t) = self.this_core().action {
             self.append(t);
         }
-        self.action = SchedAction::ChooseNew;
+        self.this_core().action = SchedAction::ChooseNew;
     }
 
-    /// `make_runnable(t)`: `ResumeCurrent` becomes `SwitchTo(t)`; otherwise
-    /// `reschedule()` runs and `t` joins its queue's tail. IPC wakes only
-    /// blocked threads, which are neither current, pending nor queued.
+    /// `make_runnable(t)`. For a thread of this core: `ResumeCurrent`
+    /// becomes `SwitchTo(t)`; otherwise `reschedule()` runs and `t` joins
+    /// its queue's tail. For a thread of another core (M11): `t` joins the
+    /// tail of that core's queue, with [`Model::remote_wake`]'s rule. IPC
+    /// wakes only blocked threads, which are neither current on any core,
+    /// pending nor queued.
     fn make_runnable(&mut self, t: Tid) {
         assert!(self.threads[t].state.runnable());
         assert!(
-            self.current != Some(t) && self.action != SchedAction::SwitchTo(t) && !self.queued(t),
+            self.running_on(t).is_none()
+                && self.this_core().action != SchedAction::SwitchTo(t)
+                && !self.queued(t),
             "waking thread {t}, which is current, pending or queued"
         );
-        if self.action == SchedAction::ResumeCurrent {
-            self.action = SchedAction::SwitchTo(t);
+        let k = self.threads[t].affinity;
+        if k != self.here {
+            self.append(t);
+            self.remote_wake(k, t);
+        } else if self.cores[k].action == SchedAction::ResumeCurrent {
+            self.cores[k].action = SchedAction::SwitchTo(t);
         } else {
             self.reschedule();
             self.append(t);
         }
     }
 
+    /// Thread `t` joined the tail of the queue of core `k`, another core
+    /// (`docs/design.md`, "Per-core scheduling and affinity", "A thread
+    /// made runnable for another core"): if
+    /// its priority is above the priority of `k`'s current thread, or `k`
+    /// is idle, `k`'s action becomes `ChooseNew` and `k` is marked for a
+    /// reschedule IPI. Otherwise `k` is left alone.
+    fn remote_wake(&mut self, k: usize, t: Tid) {
+        debug_assert_ne!(k, self.here);
+        self.stats.remote_wakes += 1;
+        let prio = self.threads[t].prio;
+        let outranks = match self.cores[k].current {
+            None => true,
+            Some(c) => prio > self.threads[c].prio,
+        };
+        if outranks {
+            self.cores[k].action = SchedAction::ChooseNew;
+            self.marked.insert(k);
+            self.stats.reschedule_ipis += 1;
+        }
+    }
+
     /// Sets `t`'s state. A thread that stops being runnable leaves its
     /// ready queue, and a `SwitchTo` naming it becomes `ChooseNew`, as does
     /// `ResumeCurrent` when it is the current thread (seL4 `setThreadState`
-    /// and `scheduleTCB`).
+    /// and `scheduleTCB`). Only this core's current thread can stop: one
+    /// that another core runs is stalled first ([`Model::stall`]).
     fn set_state(&mut self, t: Tid, s: State) {
         self.threads[t].state = s;
         if s.runnable() {
             return;
         }
+        let here = self.here;
+        assert!(
+            self.running_on(t).is_none_or(|k| k == here),
+            "stopping thread {t}, which core {:?} runs",
+            self.running_on(t)
+        );
         self.dequeue(t);
-        if self.action == SchedAction::SwitchTo(t)
-            || (self.current == Some(t) && self.action == SchedAction::ResumeCurrent)
+        let c = self.this_core();
+        if c.action == SchedAction::SwitchTo(t)
+            || (c.current == Some(t) && c.action == SchedAction::ResumeCurrent)
         {
-            self.action = SchedAction::ChooseNew;
+            c.action = SchedAction::ChooseNew;
         }
     }
 
@@ -806,37 +919,49 @@ impl Model {
         }
     }
 
-    /// `schedule()` at the end of a kernel entry, then the chosen thread's
-    /// activation. Unless `ResumeCurrent` with a runnable current thread
-    /// (or idle):
+    /// `schedule()` at the end of a kernel entry on this core, then the
+    /// chosen thread's activation. A current thread that moved itself to
+    /// another core (`TCB_SetAffinity`) is no longer this core's: it
+    /// waits in its new core's queue. Unless `ResumeCurrent` with a
+    /// runnable current thread of this core (or idle):
     ///
     /// 1. a runnable, unqueued current thread goes to the head of its
     ///    queue;
     /// 2. a `SwitchTo(c)` runs if its priority is above the highest queued
-    ///    one, or equal to it and the current thread is no longer runnable;
-    ///    otherwise it joins its queue's tail;
+    ///    one, or equal to it and the current thread is no longer runnable
+    ///    here; otherwise it joins its queue's tail;
     /// 3. failing that, the head of the highest queue runs, or idle.
     pub fn schedule(&mut self) -> Option<Tid> {
-        let current_runnable = self
-            .current
-            .is_some_and(|c| self.threads[c].state.runnable());
-        if self.action == SchedAction::ResumeCurrent && (self.current.is_none() || current_runnable)
+        let k = self.here;
+        let current = self.cores[k].current;
+        let moved = current.filter(|&c| self.threads[c].affinity != k);
+        if let Some(c) = moved {
+            assert!(
+                self.queued(c) || !self.threads[c].state.runnable(),
+                "thread {c} moved to core {} but is not queued there",
+                self.threads[c].affinity
+            );
+        }
+        let current_runnable =
+            moved.is_none() && current.is_some_and(|c| self.threads[c].state.runnable());
+        if self.cores[k].action == SchedAction::ResumeCurrent
+            && (current.is_none() || current_runnable)
         {
-            if let Some(c) = self.current {
+            if let Some(c) = current {
                 self.activate(c);
             }
-            return self.current;
+            return current;
         }
-        if let Some(c) = self.current
+        if let Some(c) = current
             && current_runnable
             && !self.queued(c)
         {
             self.push_head(c);
         }
         let mut next = None;
-        if let SchedAction::SwitchTo(c) = self.action {
+        if let SchedAction::SwitchTo(c) = self.cores[k].action {
             let p = self.threads[c].prio;
-            let wins = match self.highest() {
+            let wins = match self.cores[k].highest() {
                 None => true,
                 Some(h) => p > h || (p == h && !current_runnable),
             };
@@ -847,22 +972,25 @@ impl Model {
             }
         }
         if next.is_none() {
-            next = self.highest().map(|p| self.queues[&p][0]);
+            next = self.cores[k].highest().map(|p| self.cores[k].queues[&p][0]);
         }
         if let Some(n) = next {
             self.dequeue(n);
             self.activate(n);
         }
-        self.current = next;
-        self.action = SchedAction::ResumeCurrent;
+        self.cores[k].current = next;
+        self.cores[k].action = SchedAction::ResumeCurrent;
         next
     }
 
-    /// A timer tick: the current thread's slice shrinks; at its end it is
-    /// refilled to one tick and the thread joins its queue's tail with a
-    /// `reschedule()`. Only a runnable current thread is charged.
+    /// A timer tick on this core: its current thread's slice shrinks; at
+    /// its end it is refilled to one tick and the thread joins its queue's
+    /// tail with a `reschedule()`. Only a runnable current thread is
+    /// charged.
     pub fn tick(&mut self) {
-        let Some(c) = self.current else { return };
+        let Some(c) = self.this_core().current else {
+            return;
+        };
         if !self.threads[c].state.runnable() {
             return;
         }
@@ -875,48 +1003,115 @@ impl Model {
         }
     }
 
-    /// `Yield`: the current thread joins its queue's tail with the slice it
-    /// has left, and `reschedule()` runs.
+    /// `Yield`: this core's current thread joins its queue's tail with the
+    /// slice it has left, and `reschedule()` runs.
     fn yield_now(&mut self) {
-        let Some(c) = self.current else { return };
+        let Some(c) = self.this_core().current else {
+            return;
+        };
         self.dequeue(c);
         self.append(c);
         self.reschedule();
     }
 
-    /// The threads the scheduler may run now: the runnable ones at the
-    /// highest runnable priority, the current thread included.
+    /// The threads the schedulers may run now, core by core: each core's
+    /// current thread, then the runnable ones queued there at its priority.
+    /// A core with no current thread runs none of them until it schedules.
     pub fn eligible(&self) -> Vec<Tid> {
-        let Some(c) = self.current else {
-            return Vec::new();
-        };
-        let p = self.threads[c].prio;
-        let mut v = vec![c];
-        if let Some(q) = self.queues.get(&p) {
-            v.extend(q.iter().copied());
+        let mut v = Vec::new();
+        for core in &self.cores {
+            let Some(c) = core.current else {
+                continue;
+            };
+            v.push(c);
+            if let Some(q) = core.queues.get(&self.threads[c].prio) {
+                v.extend(q.iter().copied());
+            }
         }
         v
     }
 
-    /// Makes `t`, which [`Model::eligible`] lists, the current thread, as
-    /// if the scheduler had chosen it: a runnable current thread joins its
-    /// queue's tail. A harness step, not a kernel operation.
+    /// Makes `t`, which [`Model::eligible`] lists, the current thread of
+    /// its core, as if that core's scheduler had chosen it: a runnable
+    /// current thread there joins its queue's tail. A harness step, not a
+    /// kernel operation; it runs on `t`'s core, which the harness made
+    /// [`Model::here`].
     pub fn run(&mut self, t: Tid) {
-        if self.current == Some(t) {
+        let k = self.threads[t].affinity;
+        assert_eq!(k, self.here, "running thread {t} of core {k} on another");
+        if self.cores[k].current == Some(t) {
             return;
         }
         assert!(
             self.eligible().contains(&t),
             "running thread {t}, which may not run"
         );
-        if let Some(c) = self.current
+        if let Some(c) = self.cores[k].current
             && self.threads[c].state.runnable()
         {
             self.append(c);
         }
         self.dequeue(t);
-        self.current = Some(t);
+        self.cores[k].current = Some(t);
         self.activate(t);
+    }
+
+    /// `Stall(t)` (M11; `docs/design.md`, "Stall"): before a TCB invocation,
+    /// a suspend or a TCB's destruction touches `t`, a core other than this
+    /// one that runs it gives it up. If [`Model::stall_restart`], that core
+    /// was waiting for the lock in `t`'s own entry, which is given up, and
+    /// a `Running` `t` becomes `Restart`, to run its instruction at
+    /// `fault_ip` again. `t` goes to the head of its queue; the core runs no
+    /// thread and, once it holds the lock, chooses anew. Nothing happens if
+    /// no other core runs `t`.
+    fn stall(&mut self, t: Tid) {
+        let here = self.here;
+        let Some(k) = self.running_on(t).filter(|&k| k != here) else {
+            return;
+        };
+        self.stats.stalls += 1;
+        if self.stall_restart && self.threads[t].state == State::Running {
+            self.threads[t].state = State::Restart;
+            self.stats.stall_restarts += 1;
+        }
+        self.cores[k].current = None;
+        self.cores[k].action = SchedAction::ChooseNew;
+        if self.threads[t].state.runnable() {
+            self.push_head(t);
+        }
+    }
+
+    /// `TCB_SetAffinity` performed on `t`, stalled already (M11;
+    /// `docs/design.md`, "Per-core scheduling and affinity"; `docs/abi.md`,
+    /// `TCB_SetAffinity`): `t` leaves its old core's queue and takes core
+    /// `k`. If it is runnable, it joins `k`'s queue:
+    ///
+    /// - the caller, this core's current thread, at the tail, with
+    ///   [`Model::remote_wake`]'s rule if `k` is another core; then this
+    ///   core chooses anew;
+    /// - any other thread as a wake-up for core `k` does
+    ///   ([`Model::make_runnable`]).
+    fn set_affinity(&mut self, t: Tid, k: usize) {
+        assert!(k < self.cores.len(), "core {k} out of range");
+        self.stats.moves += 1;
+        self.dequeue(t);
+        if self.this_core().action == SchedAction::SwitchTo(t) {
+            self.this_core().action = SchedAction::ChooseNew;
+        }
+        self.threads[t].affinity = k;
+        if !self.threads[t].state.runnable() {
+            return;
+        }
+        if self.cores[self.here].current == Some(t) {
+            self.stats.moved_callers += 1;
+            self.append(t);
+            if k != self.here {
+                self.remote_wake(k, t);
+            }
+            self.reschedule();
+        } else {
+            self.make_runnable(t);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -926,7 +1121,9 @@ impl Model {
 
     /// The current thread's system call, from its saved registers.
     pub fn syscall(&mut self) -> Outcome {
-        let t = self.current.expect("a thread makes the system call");
+        let t = self.cores[self.here]
+            .current
+            .expect("a thread makes the system call");
         assert_eq!(self.threads[t].state, State::Running);
         match self.threads[t].regs.rdx {
             sysno::CALL => self.invocation(t, true, true),
@@ -952,7 +1149,9 @@ impl Model {
 
     /// A ring-3 exception of the current thread.
     pub fn exception(&mut self, vector: u8, error: u64, cr2: u64) -> Outcome {
-        let t = self.current.expect("a thread takes the exception");
+        let t = self.cores[self.here]
+            .current
+            .expect("a thread takes the exception");
         let f = exception_fault(vector, error, cr2).expect("a user fault vector");
         self.fault(t, f)
     }
@@ -1422,8 +1621,8 @@ impl Model {
     /// 0 names. Errors in order: `TruncatedMessage` without an extra
     /// capability; `IllegalOperation` if `y` is bound, if the capability is
     /// not a notification with Read, if the notification is bound or has
-    /// waiters. An `Active` notification's signal reaches a `y` in an
-    /// endpoint receive at once.
+    /// waiters. Then `y` is stalled, and an `Active` notification's signal
+    /// reaches a `y` in an endpoint receive at once.
     fn bind(&mut self, y: Tid, extra: &[CSlot]) -> Result<u64, SyscallError> {
         let Some(&slot) = extra.first() else {
             return Err(SyscallError::TruncatedMessage);
@@ -1438,6 +1637,7 @@ impl Model {
         if self.ntfns[n].bound.is_some() || !self.ntfns[n].queue.is_empty() {
             return Err(SyscallError::IllegalOperation);
         }
+        self.stall(y);
         self.threads[y].bound = Some(n);
         self.ntfns[n].bound = Some(y);
         self.stats.binds += 1;
@@ -1635,10 +1835,13 @@ impl Model {
     /// A kernel object invocation by `t`, with the extra capabilities the
     /// send-time lookup found. A label outside the type's rows is
     /// `IllegalOperation`; the model performs `TCB_Suspend`, `TCB_Resume`,
-    /// `TCB_BindNotification`, `TCB_UnbindNotification`, `CNode_Delete`,
-    /// `CNode_CancelBadgedSends` and `CNode_SaveCaller`, and panics on any
-    /// other label inside a type's rows, which the harness never sends.
-    /// Returns the result length.
+    /// `TCB_BindNotification`, `TCB_UnbindNotification`,
+    /// `TCB_SetAffinity`, `CNode_Delete`, `CNode_CancelBadgedSends` and
+    /// `CNode_SaveCaller`, and panics on any other label inside a type's
+    /// rows, which the harness never sends. A TCB invocation whose
+    /// arguments pass its checks stalls its thread first (M11;
+    /// `docs/design.md`, "Stall": seL4 stalls in `decodeTCBInvocation`,
+    /// after the checks). Returns the result length.
     fn invoke(
         &mut self,
         t: Tid,
@@ -1664,6 +1867,7 @@ impl Model {
                     Ok(0)
                 }
                 label::TCB_RESUME => {
+                    self.stall(y);
                     self.resume(y);
                     Ok(0)
                 }
@@ -1672,11 +1876,29 @@ impl Model {
                     if self.threads[y].bound.is_none() {
                         return Err(SyscallError::IllegalOperation);
                     }
+                    self.stall(y);
                     self.unbind(y);
                     self.stats.unbinds += 1;
                     Ok(0)
                 }
-                0x20..=0x2E => unmodeled("TCB"),
+                label::TCB_SET_AFFINITY => {
+                    // `docs/abi.md`, `TCB_SetAffinity`: MR0, the whole
+                    // word, from 0 to the number of cores - 1.
+                    let Some(&core) = mrs.first() else {
+                        return Err(SyscallError::TruncatedMessage);
+                    };
+                    let cores = self.cores.len() as u64;
+                    if core >= cores {
+                        return Err(SyscallError::RangeError {
+                            min: 0,
+                            max: cores - 1,
+                        });
+                    }
+                    self.stall(y);
+                    self.set_affinity(y, core as usize);
+                    Ok(0)
+                }
+                0x20..=0x2D => unmodeled("TCB"),
                 _ => Err(SyscallError::IllegalOperation),
             },
             MCap::CNode { .. } => match label {
@@ -1806,10 +2028,11 @@ impl Model {
     }
 
     /// Deleting a TCB's last capability (`docs/design.md`, "Suspend, Resume
-    /// and deletion"): unbind, suspend, then delete its slots; a reply
-    /// capability in its caller slot is lost, and its caller stays
+    /// and deletion"): stall, unbind, suspend, then delete its slots; a
+    /// reply capability in its caller slot is lost, and its caller stays
     /// `BlockedOnReply`.
     fn destroy(&mut self, t: Tid) {
+        self.stall(t);
         self.unbind(t);
         self.suspend(t);
         let th = &mut self.threads[t];
@@ -1819,9 +2042,10 @@ impl Model {
         th.alive = false;
     }
 
-    /// `TCB_Suspend`: cancel the thread's IPC; a `Running` thread's
-    /// `fault_ip` moves to `next_ip`; `Inactive`.
+    /// `TCB_Suspend`: stall the thread, cancel its IPC; a `Running`
+    /// thread's `fault_ip` moves to `next_ip`; `Inactive`.
     pub fn suspend(&mut self, t: Tid) {
+        self.stall(t);
         self.cancel_ipc(t);
         if self.threads[t].state == State::Running {
             let regs = &mut self.threads[t].regs;
@@ -1892,7 +2116,8 @@ impl Model {
     /// word only when `Active`, bindings are one to one, only a bound
     /// thread waits on its notification and none receives on an endpoint
     /// while it is `Active`, the ready queues hold exactly the runnable
-    /// threads but the current one, and dead threads are named by nothing.
+    /// threads but the current ones, dead threads are named by nothing,
+    /// and the per-core rules of `check_cores`.
     pub fn check(&self) -> Result<(), String> {
         for (i, n) in self.ntfns.iter().enumerate() {
             if (n.state == NState::Waiting) != !n.queue.is_empty() {
@@ -1992,9 +2217,12 @@ impl Model {
                 replies.push(to);
             }
             let queued = self.queued(i);
-            let should = th.state.runnable() && self.current != Some(i);
+            let should = th.state.runnable() && self.running_on(i).is_none();
             if queued != should {
                 return Err(format!("thread {i} {:?} queued {queued}", th.state));
+            }
+            if th.affinity >= self.cores.len() {
+                return Err(format!("thread {i} has affinity {}", th.affinity));
             }
         }
         for c in &self.cnodes {
@@ -2020,16 +2248,83 @@ impl Model {
                 return Err(format!("two reply capabilities to thread {to}"));
             }
         }
-        if let Some(c) = self.current
-            && !self.threads[c].alive
-        {
-            return Err(format!("dead thread {c} is current"));
+        self.check_cores()
+    }
+
+    /// The per-core invariants of `docs/design.md`, "Per-core scheduling
+    /// and affinity", between kernel entries, as the model states them:
+    ///
+    /// - a current thread is alive, runnable, of that core's affinity and
+    ///   current on no other core;
+    /// - every queued thread is alive, runnable, queued once, in its
+    ///   affinity's queue of its priority;
+    /// - the core that ends its entry has the action `ResumeCurrent`;
+    ///   another core has it too, or `ChooseNew` if it is marked for a
+    ///   reschedule IPI or has no current thread (a stall gave it up);
+    /// - with `ResumeCurrent`, no queued thread outranks the current one,
+    ///   and an idle core has no queued thread;
+    /// - only existing cores are marked.
+    fn check_cores(&self) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        for (k, core) in self.cores.iter().enumerate() {
+            if let Some(c) = core.current {
+                let th = &self.threads[c];
+                if !th.alive || !th.state.runnable() || th.affinity != k {
+                    return Err(format!(
+                        "thread {c} is current on core {k}: alive {}, {:?}, affinity {}",
+                        th.alive, th.state, th.affinity
+                    ));
+                }
+                if !seen.insert(c) {
+                    return Err(format!("thread {c} is current on two cores"));
+                }
+            }
+            for (&p, q) in &core.queues {
+                if q.is_empty() {
+                    return Err(format!("core {k} keeps an empty queue {p}"));
+                }
+                for &t in q {
+                    let th = &self.threads[t];
+                    if !th.alive || !th.state.runnable() || th.affinity != k || th.prio != p {
+                        return Err(format!(
+                            "thread {t} in queue {p} of core {k}: alive {}, {:?}, affinity {}, priority {}",
+                            th.alive, th.state, th.affinity, th.prio
+                        ));
+                    }
+                    if !seen.insert(t) {
+                        return Err(format!("thread {t} is queued twice, or queued and current"));
+                    }
+                }
+            }
+            let resting = match core.action {
+                SchedAction::ResumeCurrent => true,
+                SchedAction::ChooseNew
+                    if k != self.here && (self.marked.contains(&k) || core.current.is_none()) =>
+                {
+                    false
+                }
+                a => {
+                    return Err(format!(
+                        "core {k}'s action is {a:?} at the end of an entry on core {}",
+                        self.here
+                    ));
+                }
+            };
+            if resting {
+                let current = core.current.map(|c| self.threads[c].prio);
+                match (current, core.highest()) {
+                    (Some(c), Some(h)) if h > c => {
+                        return Err(format!("core {k} runs priority {c} while {h} is queued"));
+                    }
+                    (None, Some(h)) => {
+                        return Err(format!("core {k} is idle while {h} is queued"));
+                    }
+                    _ => {}
+                }
+            }
         }
-        if self.action != SchedAction::ResumeCurrent {
-            return Err(format!(
-                "the action is {:?} at the end of an entry",
-                self.action
-            ));
+        if let Some(&k) = self.marked.iter().find(|&&k| k >= self.cores.len()) {
+            return Err(format!("core {k} is marked but does not exist"));
         }
         Ok(())
     }
