@@ -8512,7 +8512,11 @@ before step 10 starts the root task. The steps run in the order 6, 9, 7,
    3. It waits up to 100 ms, by the TSC, for the AP to set `started`, then
       up to 100 ms more for `ready` or `failed`. On a timeout or `failed`,
       it reports the processor, sends it INIT again, which parks it in
-      wait-for-SIPI, gives it no number, and goes on to the next.
+      wait-for-SIPI, and gives it no number. After `failed`, or no
+      `started`, it goes on to the next processor with the same number: an
+      AP's checks that can fail all come before it touches its core's
+      state. An AP that set `started` but neither flag may have begun on
+      that core's tables, so the BSP starts no more processors.
 
    This is Intel's MP start-up sequence (SDM vol. 3, "MP Initialization";
    the timings are from memory). seL4's `start_cpu`
@@ -8528,16 +8532,17 @@ before step 10 starts the root task. The steps run in the order 6, 9, 7,
      load reaches it.
    - It writes EFER whole, with LME and NXE set (the kernel half uses NX),
      then CR0 whole, with PE, PG, WP, NE and ET set and CD and NW clear,
-     which INIT leaves set.
+     which INIT leaves set. MP waits for the FP set-up of step 5.
    - It far-jumps to the 64-bit code segment, loads RSP with the stack top
-     from the data block, and jumps through the copied kernel half to the
-     kernel's AP entry in the upper half.
+     from the data block, zeroes FS and GS, and jumps through the copied
+     kernel half to the kernel's AP entry in the upper half.
    - The AP entry loads the kernel PML4, which may be anywhere in physical
      memory now that the load is 64-bit. The identity map is never used
      again.
 5. **The AP entry** (`ap_start`, in `kernel/src/arch/x86_64/smp.rs`)
-   compares its local APIC ID with the data block's and halts if they
-   differ, so a processor that starts late never takes another's block.
+   puts its local APIC in xAPIC mode, so that it can read its ID, then
+   compares the ID with the data block's and halts if they differ, so a
+   processor that starts late never takes another's block.
    It sets `started`. Then it runs the per-core part of steps 2 to 5 on
    itself:
    - The CPU check. An AP must have every feature the BSP checked; one that
@@ -8548,9 +8553,9 @@ before step 10 starts the root task. The steps run in the order 6, 9, 7,
    - The BSP's PAT, then CR4.SMEP, SMAP, PGE and UMIP.
    - Hyper-V's per-processor leftovers turned off.
    - Its local APIC, in xAPIC mode, left through the disabled state if the
-     firmware put it in x2APIC mode, as the BSP's is: LINT0 masked, LINT1
-     as NMI, the error and spurious vectors, and the timer at 100 Hz with
-     the BSP's calibrated count.
+     firmware put it in x2APIC mode, as the BSP's is: every LVT masked,
+     LINT0 and LINT1 included, as the BSP's are; the error and spurious
+     vectors; and the timer at 100 Hz with the BSP's calibrated count.
 
    Then it sets `ready`.
 6. **Waiting.** The BSP waits for `ready` or `failed` before it starts the
@@ -8592,7 +8597,9 @@ the BSP's APIC ID.
 Rust finds its core's number through GS (`gs:[core]`), which every ring-0
 path holds except the IST handlers (NMI, `#DF`, `#MC`, `#DB`). Those can
 interrupt ring 3, where GS is the user's, so they find the number from the
-local APIC ID instead. Every core's TSS has no I/O permission bitmap, as
+stack they run on, which lies in one core's set of stacks
+(`gdt::core_by_stack`), as does the panic path. The stack needs no
+device read and cannot be wrong while the local APIC is. Every core's TSS has no I/O permission bitmap, as
 the BSP's has none.
 
 Each core has its own idle thread, which is the kernel's, as before. A core
@@ -8678,6 +8685,7 @@ does the same.
 | `Flush(f)` | every other core whose loaded VSpace is a user PML4 | applies `f`: `invlpg`, or a CR3 reload ([Translations](#translations)) |
 | `Unload(pml4)` | every other core whose loaded VSpace is `pml4` | loads the kernel PML4 and records it |
 | `Stall(t)` | the core where `t` is current, or whose registers hold `t`'s FP state or FS/GS bases | makes itself hold nothing of `t` ([Stall](#stall)) |
+| `Sint(action)` | core 0, from a holder on another core | performs the SINT write of `IRQControl_GetSint` or of the last SINT handler's deletion on its own SynIC, the only one the kernel sets up ([Interrupts and IPIs](#interrupts-and-ipis)) |
 
 ### Stall
 
@@ -8823,7 +8831,11 @@ does.
 - **Routing.** As before M11, everything is routed to the BSP:
   - the I/O APICs send every pin to the BSP's APIC ID;
   - MSIs (`IRQControl_GetMSI`) and the HPET's FSB route are addressed to it;
-  - the SynIC (SIMP, SIEFP, SINT 2) is set up on the BSP only.
+  - the SynIC (SIMP, SIEFP, SINT 2) is set up on the BSP only. A SINT
+    write on behalf of another core, `IRQControl_GetSint`'s or the one the
+    deletion of a SINT's last handler makes, goes to core 0 as the remote
+    call `Sint`, and the holder waits for it, so both invocations work
+    from any core.
 
   The BSP's APIC ID is stored at boot rather than read from the running
   core. Device interrupts are always taken on core 0, and they wake their
@@ -8840,33 +8852,41 @@ does.
   at the holder is always stale: only the holder sends one, and never to
   itself. A pending reschedule IPI does preempt, as a device interrupt
   would: a higher-priority thread is waiting for this core.
-- **The APs' local APICs.** Every AP masks LINT0, takes LINT1 as NMI, and
-  sets its error and spurious vectors as the BSP does.
+- **The APs' local APICs.** Every AP masks every LVT, LINT0 and LINT1
+  included, and sets its error and spurious vectors, as the BSP does.
 
 ### Panics and the debug output
 
-- A panic on any core first sets `PANICKING` with a swap. A core that
-  finds it already set, a second panic or an NMI, halts at once without
-  printing. The first then sends an NMI (delivery mode NMI) to each other
-  started core by its APIC ID, never by shorthand, so no processor the
-  kernel did not start gets one. It then prints and ends the run as
-  before.
+- A core that ends the run, by a panic or by `arch::exit` (`DebugHalt`,
+  a self-test's end), first claims `STOPPING` with a swap. Another core
+  that finds it claimed, by a panic of its own, an NMI, `#DF` or `#MC`,
+  halts at once without printing; a second panic on the claiming core
+  ends the run with `Failure`, as the M3 re-entry guard did. The claiming
+  core then sends an NMI (delivery mode NMI) to each other started core
+  by its APIC ID, never by shorthand, so no processor the kernel did not
+  start gets one. It then prints and ends the run as before. A fatal
+  exception from ring 3 panics before it takes the lock.
 - Kernel output takes a spin lock of its own around each line, so lines
-  from two cores never interleave. A panic waits at most 10 ms for it, by
-  the TSC, then prints anyway. `DebugPutChar` takes it per character, so
-  two threads' characters can still interleave.
-- `DebugHalt` ends the run from any core. Outside QEMU it halts the other
-  started cores by NMI first, as a panic does. `DebugDumpScheduler` prints
-  every core's queues.
+  from two cores never interleave. Once the run is ending, every print
+  waits at most 10 ms for it, by the TSC, then prints anyway.
+  `DebugPutChar` takes it per character, so two threads' characters can
+  still interleave.
+- `DebugHalt` ends the run from any core. `DebugDumpScheduler` adds each
+  TCB's core, its affinity, to its line.
+- The self-test hooks (the resume hook, the idle IRQ loop and counts, the
+  tick hook) run on core 0 only. In the selftest kernel, an `0xF0` taken
+  on core 0 while a resume hook is installed takes the lock and runs the
+  hook, which `test=redteam-vectors` needs.
 
 ### User memory
 
 On one core no user code ran while the kernel did. Now a thread on another
 core may write a frame while the kernel reads it. The kernel reads each IPC
-buffer word once, as an atomic 64-bit load, and acts on the value it read:
-it looks up a capability pointer from that value and never reads it again.
-Its writes are atomic 64-bit stores. A racing user gets one value or the
-other, and no decision of the kernel's depends on two reads agreeing.
+buffer word once, as a volatile aligned 64-bit load, which x86-64 makes
+single-copy atomic, and acts on the value it read: it looks up a capability
+pointer from that value and never reads it again. Its writes are volatile
+aligned 64-bit stores. A racing user gets one value or the other, and no
+decision of the kernel's depends on two reads agreeing.
 
 ### Code and tests
 
@@ -8891,11 +8911,15 @@ other, and no decision of the kernel's depends on two reads agreeing.
 - Scenarios. xtask gains an `smp: <n>` key. Every scenario runs with
   `smp: 2` unless it says otherwise, so a second core idles and ticks
   beside every earlier test. The kernel test `smp` checks that every AP
-  starts and ticks. The root-task tests `smp-parallel`, `smp-ipc`,
+  starts and ticks, and sends 3,000 remote calls to every AP, each of
+  which must serve them all, in its spin loop or its `0xF0` entry. The
+  root-task tests `smp-parallel`, `smp-ipc`,
   `smp-shootdown`, `smp-stall`, `smp-fpu` and `smp-fuzz` run with
   `smp: 4`. `smp-fuzz` runs M10's fuzzer as four worlds, one a core, whose
   `F` also issues `TCB_SetAffinity`; `cargo xtask fuzz --smp 4` runs its
-  million, ten seeds of four worlds at 25,000 invocations each.
+  million, twenty seeds of four worlds at 12,500 invocations each, each
+  boot well inside the 60-second limit, since the four worlds share the
+  host's processors under TCG.
 
 ### Invariants
 
@@ -8921,7 +8945,7 @@ this note: `src/smp/lock.c`, `src/smp/ipi.c`, `src/arch/x86/smp/ipi.c`,
 | seL4 | microL4 | Why |
 | --- | --- | --- |
 | a CLH queue lock, each waiter spinning on its own line | a ticket lock | at most 8 cores, under TCG; just as fair, and simpler |
-| remote calls as an IPI with a bitmask of targets, several kinds (`IpiRemoteCall_*`); on x86 a stall, a TLB or ASID invalidation, and the FPU release | the same, with three kinds: `Flush`, `Unload` and `Stall` | the stall also saves FP state and bases, so no separate FPU call |
+| remote calls as an IPI with a bitmask of targets, several kinds (`IpiRemoteCall_*`); on x86 a stall, a TLB or ASID invalidation, and the FPU release | the same, with four kinds: `Flush`, `Unload`, `Stall` and `Sint` | the stall also saves FP state and bases, so no separate FPU call; `Sint` because only core 0 has a SynIC |
 | the remote-call IPI's handler serves the call without the lock (`NODE_LOCK_IF`) | the same, but an entry whose thread the call stalled takes the lock and schedules | the stalled core must choose anew |
 | no counterpart to `Unload`: with PCID off, `IpiRemoteCall_InvalidateASID` only reloads CR3 | `Unload` loads the kernel PML4 on every core that has a dying PML4 in CR3 | no core's CR3 ever names a page that may be retyped |
 | `remoteTCBStall` on the invoked TCB only; `ipiStallCoreCallback` switches to idle, makes a `Running` thread `Restart`, and the holder marks the core for a reschedule IPI | the same, on `TCB_CopyRegisters`' source too; the stall also saves FP state and bases and sets the core's action to `ChooseNew` | one call leaves the whole state in the TCB, so `SetAffinity` needs nothing more; the core is already on its way into the lock |

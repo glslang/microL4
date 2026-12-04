@@ -649,7 +649,13 @@ impl Interrupts for Objects {
     }
 
     fn sint_action(&mut self, action: SintAction) {
-        hyperv::sint_action(action)
+        // The SynIC is core 0's alone (M11): another core asks core 0 to
+        // write the SINT, and waits for it.
+        if smp::core() == 0 {
+            hyperv::sint_action(action)
+        } else {
+            smp::remote_call(RemoteCall::Sint(action), CoreMask::single(0));
+        }
     }
 }
 

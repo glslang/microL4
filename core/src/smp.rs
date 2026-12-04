@@ -16,6 +16,8 @@
 
 use core::fmt;
 
+use crate::hyperv::SINTS;
+use crate::irq::SintAction;
 use crate::trap;
 use crate::vspace::Flush;
 
@@ -47,6 +49,11 @@ pub const KIND_FLUSH_ALL: u64 = 3;
 pub const KIND_UNLOAD: u64 = 4;
 /// `Stall(tcb)`: the argument word is the TCB's physical address.
 pub const KIND_STALL: u64 = 5;
+/// `Sint(SintAction::Issue { sint, vector })`: the argument word is
+/// `sint | vector << 8`, the SINT below 16.
+pub const KIND_SINT_ISSUE: u64 = 6;
+/// `Sint(SintAction::Mask(sint))`: the argument word is the SINT, below 16.
+pub const KIND_SINT_MASK: u64 = 7;
 
 /// A request the lock holder sends other cores on [`REMOTE_CALL_VECTOR`]
 /// and waits for (`docs/design.md`, "Remote calls"). Only the holder issues
@@ -64,6 +71,10 @@ pub enum RemoteCall {
     /// registers if it is current, its FP state and its FS/GS bases into
     /// the TCB ("Stall").
     Stall(u64),
+    /// Perform this SINT write on core 0, the only core whose SynIC the
+    /// kernel sets up: `IRQControl_GetSint`, or the deletion of a SINT's
+    /// last handler, on another core ("Interrupts and IPIs").
+    Sint(SintAction),
 }
 
 impl RemoteCall {
@@ -76,6 +87,10 @@ impl RemoteCall {
             Self::Flush(Flush::All) => [KIND_FLUSH_ALL, 0],
             Self::Unload(pml4) => [KIND_UNLOAD, pml4],
             Self::Stall(tcb) => [KIND_STALL, tcb],
+            Self::Sint(SintAction::Issue { sint, vector }) => {
+                [KIND_SINT_ISSUE, sint as u64 | (vector as u64) << 8]
+            }
+            Self::Sint(SintAction::Mask(sint)) => [KIND_SINT_MASK, sint as u64],
         }
     }
 
@@ -91,6 +106,13 @@ impl RemoteCall {
             KIND_FLUSH_ALL if arg == 0 => Self::Flush(Flush::All),
             KIND_UNLOAD => Self::Unload(arg),
             KIND_STALL => Self::Stall(arg),
+            KIND_SINT_ISSUE if arg >> 16 == 0 && (arg & 0xFF) < SINTS as u64 => {
+                Self::Sint(SintAction::Issue {
+                    sint: arg as u8,
+                    vector: (arg >> 8) as u8,
+                })
+            }
+            KIND_SINT_MASK if arg < SINTS as u64 => Self::Sint(SintAction::Mask(arg as u8)),
             _ => return None,
         })
     }
@@ -104,6 +126,10 @@ impl fmt::Display for RemoteCall {
             Self::Flush(Flush::All) => f.write_str("flush all"),
             Self::Unload(pml4) => write!(f, "unload PML4 {pml4:#x}"),
             Self::Stall(tcb) => write!(f, "stall TCB {tcb:#x}"),
+            Self::Sint(SintAction::Issue { sint, vector }) => {
+                write!(f, "issue SINT {sint} on vector {vector:#04x}")
+            }
+            Self::Sint(SintAction::Mask(sint)) => write!(f, "mask SINT {sint}"),
         }
     }
 }
@@ -256,6 +282,22 @@ mod tests {
             (RemoteCall::Unload(0x12_3456_6000), [4, 0x12_3456_6000]),
             (RemoteCall::Stall(0x8_0000_0800), [5, 0x8_0000_0800]),
             (RemoteCall::Stall(u64::MAX), [5, u64::MAX]),
+            (
+                RemoteCall::Sint(SintAction::Issue {
+                    sint: 2,
+                    vector: 0x31,
+                }),
+                [6, 0x3102],
+            ),
+            (
+                RemoteCall::Sint(SintAction::Issue {
+                    sint: 15,
+                    vector: 0xEF,
+                }),
+                [6, 0xEF0F],
+            ),
+            (RemoteCall::Sint(SintAction::Mask(0)), [7, 0]),
+            (RemoteCall::Sint(SintAction::Mask(15)), [7, 15]),
         ];
         for (call, words) in cases {
             assert_eq!(call.encode(), words, "{call}");
@@ -270,7 +312,11 @@ mod tests {
             [KIND_NONE, 5],
             [KIND_FLUSH_NONE, 1],
             [KIND_FLUSH_ALL, 0x1000],
-            [6, 0],
+            [KIND_SINT_ISSUE, 16],
+            [KIND_SINT_ISSUE, 0x1_0002],
+            [KIND_SINT_MASK, 16],
+            [KIND_SINT_MASK, 0x100],
+            [8, 0],
             [0xFF, 0],
             [u64::MAX, 0],
             [1 << 32 | KIND_STALL, 0x800],
@@ -292,6 +338,18 @@ mod tests {
             "unload PML4 0x200000"
         );
         assert_eq!(RemoteCall::Stall(0x800).to_string(), "stall TCB 0x800");
+        assert_eq!(
+            RemoteCall::Sint(SintAction::Issue {
+                sint: 2,
+                vector: 0x31
+            })
+            .to_string(),
+            "issue SINT 2 on vector 0x31"
+        );
+        assert_eq!(
+            RemoteCall::Sint(SintAction::Mask(2)).to_string(),
+            "mask SINT 2"
+        );
     }
 
     #[test]
@@ -366,6 +424,9 @@ mod tests {
             Just(RemoteCall::Flush(Flush::All)),
             any::<u64>().prop_map(RemoteCall::Unload),
             any::<u64>().prop_map(RemoteCall::Stall),
+            (0u8..16, any::<u8>())
+                .prop_map(|(sint, vector)| RemoteCall::Sint(SintAction::Issue { sint, vector })),
+            (0u8..16).prop_map(|sint| RemoteCall::Sint(SintAction::Mask(sint))),
         ]
     }
 
@@ -382,14 +443,17 @@ mod tests {
         /// encodes back to the same words: no two encodings share a call.
         #[test]
         fn decoding_is_total_and_exact(
-            kind in prop_oneof![0u64..8, any::<u64>()],
-            arg in prop_oneof![Just(0u64), any::<u64>()],
+            kind in prop_oneof![0u64..10, any::<u64>()],
+            arg in prop_oneof![Just(0u64), 0u64..0x2_0000, any::<u64>()],
         ) {
             if let Some(call) = RemoteCall::decode([kind, arg]) {
                 prop_assert_eq!(call.encode(), [kind, arg]);
             } else {
                 prop_assert!(
-                    !(1..=5).contains(&kind) || (arg != 0 && (kind == 1 || kind == 3))
+                    !(1..=7).contains(&kind)
+                        || (arg != 0 && (kind == 1 || kind == 3))
+                        || (kind == 6 && (arg >> 16 != 0 || arg & 0xFF >= 16))
+                        || (kind == 7 && arg >= 16)
                 );
             }
         }
