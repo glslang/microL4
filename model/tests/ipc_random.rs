@@ -256,7 +256,7 @@ enum Op {
 
 /// Labels outside every type's performed rows, so every kernel object
 /// answers `IllegalOperation`.
-const ILLEGAL_LABELS: [u64; 8] = [0, 0x02, 0x19, 0x2E, 0x3F, 0x54, 0x90, 0xABCDE];
+const ILLEGAL_LABELS: [u64; 8] = [0, 0x02, 0x19, 0x2F, 0x3F, 0x54, 0x90, 0xABCDE];
 
 /// The user vectors a thread can raise.
 const VECTORS: [u8; 11] = [14, 14, 13, 6, 3, 0, 1, 10, 12, 16, 19];
@@ -962,7 +962,7 @@ fn op() -> impl Strategy<Value = Op> {
             .prop_map(|(who, vector, error, cr2)| Op::Exception { who, vector, error, cr2 }),
         3 => (who_s(), kind_s(), any::<u8>(),
               prop_oneof![3 => Just(label::TCB_SUSPEND), 3 => Just(label::TCB_RESUME),
-                          1 => Just(0x2E), 1 => Just(0x11)])
+                          1 => Just(0x2F), 1 => Just(0x11)])
             .prop_map(|(who, kind, target, label)| Op::Thread { who, kind, target, label }),
         3 => (who_s(), kind_s(), any::<u8>(), prop_oneof![5 => any::<u8>().prop_map(Target::Ntfn), 1 => target_s()],
               prop_oneof![6 => Just(1u8), 1 => Just(0u8)])

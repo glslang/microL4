@@ -188,6 +188,10 @@ pub struct TestKernel {
     pub sched: Scheduler,
     /// [`Threads`] hook calls.
     pub thread_events: Vec<ThreadEvent>,
+    /// The TCBs [`Threads::stall`] was called on, in order (M11). Apart
+    /// from `thread_events`, so that the tests of M10 and before keep
+    /// their exact event lists.
+    pub stalls: Vec<TcbRef>,
     /// What [`Threads::invoked_by_call`] answers.
     pub by_call: bool,
     /// What [`Threads::synic_pages`] answers.
@@ -208,6 +212,7 @@ impl TestKernel {
             preempt_points: 0,
             sched: Scheduler::new(),
             thread_events: Vec::new(),
+            stalls: Vec::new(),
             by_call: true,
             synic: [0; 2],
             dev: FakeDevices::new(),
@@ -355,6 +360,11 @@ impl Threads for TestKernel {
 
     fn set_notification_word(&mut self, n: NtfnRef, offset: u64, value: u64) {
         self.mem.write(notification_field(n, offset), value)
+    }
+
+    /// Records the call: with one core there is nothing to stall.
+    fn stall(&mut self, t: TcbRef) {
+        self.stalls.push(t);
     }
 }
 
@@ -525,6 +535,10 @@ impl Threads for IpcTestKernel {
 
     fn set_notification_word(&mut self, n: NtfnRef, offset: u64, value: u64) {
         self.0.set_notification_word(n, offset, value)
+    }
+
+    fn stall(&mut self, t: TcbRef) {
+        self.0.stall(t)
     }
 }
 

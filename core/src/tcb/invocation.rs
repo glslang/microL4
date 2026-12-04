@@ -8,7 +8,7 @@
 //!
 //! # Orders and choices the ABI leaves open
 //!
-//! - The label is checked first: a label outside `0x20` to `0x2D` is
+//! - The label is checked first: a label outside `0x20` to `0x2E` is
 //!   `IllegalOperation` before any length check.
 //! - BindNotification's `IllegalOperation` cases come in seL4's order
 //!   (`decodeBindNotification`): the TCB already bound, then the extra
@@ -31,6 +31,12 @@
 //!   registers alone, as for any dropped reply.
 //! - SetTLSBase writes FS base without forcing `iretq`: `sysretq` does not
 //!   touch it.
+//! - From M11, `perform` stalls every TCB the invocation names before it
+//!   touches any ([`super::Threads::stall`]), as seL4's
+//!   `decodeTCBInvocation` does with `remoteTCBStall`; `decode` reads no
+//!   register and no state another core could hold.
+//! - SetAffinity compares the whole MR0 word with the number of cores, so
+//!   no value from `cores` up is narrowed into range.
 
 use crate::cap::{Cap, CapType, TCB_SLOT_CSPACE, TCB_SLOT_IPC_BUFFER, TCB_SLOT_VSPACE, cnode_data};
 use crate::cdt;
@@ -46,7 +52,7 @@ use crate::slot::{SlotAddr, SlotMemory};
 use super::{IPC_BUFFER_SIZE, NtfnRef, TcbRef, ThreadState, Threads, restart, set_mr, suspend};
 
 /// TCB invocation labels (`docs/abi.md`, "TCB invocations"), `0x20` to
-/// `0x2D`; `0x2E` to `0x3F` are reserved.
+/// `0x2E`; `0x2F` to `0x3F` are reserved.
 pub mod label {
     pub const READ_REGISTERS: u64 = 0x20;
     pub const WRITE_REGISTERS: u64 = 0x21;
@@ -62,6 +68,8 @@ pub mod label {
     pub const BIND_NOTIFICATION: u64 = 0x2B;
     pub const UNBIND_NOTIFICATION: u64 = 0x2C;
     pub const SET_TLS_BASE: u64 = 0x2D;
+    /// M11.
+    pub const SET_AFFINITY: u64 = 0x2E;
 }
 
 /// ReadRegisters: suspend the target first.
@@ -153,6 +161,36 @@ pub enum TcbInvocation {
         target: TcbRef,
         base: u64,
     },
+    SetAffinity {
+        target: TcbRef,
+        core: usize,
+    },
+}
+
+impl TcbInvocation {
+    /// The TCBs the invocation reads or changes: the target, and
+    /// CopyRegisters' source. The authority of a priority setter is only
+    /// read for its MCP, which no core holds, and a stall of it is not
+    /// needed.
+    pub fn tcbs(&self) -> [Option<TcbRef>; 2] {
+        match *self {
+            TcbInvocation::CopyRegisters { dest, source, .. } => [Some(dest), Some(source)],
+            TcbInvocation::ReadRegisters { target, .. }
+            | TcbInvocation::WriteRegisters { target, .. }
+            | TcbInvocation::Configure { target, .. }
+            | TcbInvocation::SetPriority { target, .. }
+            | TcbInvocation::SetMcPriority { target, .. }
+            | TcbInvocation::SetSchedParams { target, .. }
+            | TcbInvocation::SetIpcBuffer { target, .. }
+            | TcbInvocation::SetSpace { target, .. }
+            | TcbInvocation::Suspend { target }
+            | TcbInvocation::Resume { target }
+            | TcbInvocation::BindNotification { target, .. }
+            | TcbInvocation::UnbindNotification { target }
+            | TcbInvocation::SetTlsBase { target, .. }
+            | TcbInvocation::SetAffinity { target, .. } => [Some(target), None],
+        }
+    }
 }
 
 /// Decodes and performs the TCB invocation `msg` of the TCB capability in
@@ -370,6 +408,20 @@ pub fn decode<E: Threads + ?Sized>(
             let [base] = args(msg, 0)?;
             TcbInvocation::SetTlsBase { target, base }
         }
+        label::SET_AFFINITY => {
+            let [core] = args(msg, 0)?;
+            let cores = e.cores() as u64;
+            if core >= cores {
+                return Err(SyscallError::RangeError {
+                    min: 0,
+                    max: cores - 1,
+                });
+            }
+            TcbInvocation::SetAffinity {
+                target,
+                core: core as usize,
+            }
+        }
         // Reserved labels and labels of other types.
         _ => return Err(SyscallError::IllegalOperation),
     };
@@ -475,6 +527,9 @@ pub fn perform<E: Threads + ?Sized>(
     inv: TcbInvocation,
 ) -> Result<Reply, InvokeError> {
     let tcb = e.load(tcb_slot).cap;
+    for t in inv.tcbs().into_iter().flatten() {
+        e.stall(t);
+    }
     match inv {
         TcbInvocation::ReadRegisters {
             target,
@@ -591,6 +646,7 @@ pub fn perform<E: Threads + ?Sized>(
                 e.set_current_fs_base(base);
             }
         }
+        TcbInvocation::SetAffinity { target, core } => sched::set_affinity(e, target, core),
     }
     Ok(Reply::EMPTY)
 }
