@@ -79,9 +79,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
@@ -91,8 +91,25 @@ use crate::{Result, image, qemu, rel, screen, udp};
 
 /// Every boot gets at most this long.
 const MAX_TIMEOUT: Duration = Duration::from_secs(60);
-/// The cloud box has two vCPUs and no KVM; more instances only slow each other.
+/// The cloud box has no KVM; more instances only slow each other.
 const MAX_PARALLEL: usize = 2;
+
+/// The processors the scenarios running at once give their machines
+/// together (M11): the host's CPUs, but at least two scenarios' worth of
+/// the default. A guest under one big kernel lock whose holder's QEMU
+/// thread loses its host CPU stalls every core waiting for the lock, so a
+/// four-processor scenario on a four-CPU host runs alone.
+fn processor_budget() -> usize {
+    let host = thread::available_parallelism().map_or(1, |n| n.get());
+    host.max(2 * usize::from(qemu::DEFAULT_SMP))
+}
+
+/// Whether a scenario of `smp` processors may start beside running ones
+/// that have `in_flight` between them: always on an idle host, so one
+/// larger than the budget still runs, alone.
+fn admits(in_flight: usize, smp: u8, budget: usize) -> bool {
+    in_flight == 0 || in_flight + usize::from(smp) <= budget
+}
 /// Serial lines shown when a scenario fails.
 const TAIL_LINES: usize = 40;
 /// Serial lines kept in the log; a guest stuck in a print loop cannot fill
@@ -600,8 +617,8 @@ pub struct Goldens {
     pub qemu: String,
 }
 
-/// Runs `scenarios`, at most [`MAX_PARALLEL`] at a time, printing a report
-/// for each as it finishes.
+/// Runs `scenarios`, at most [`MAX_PARALLEL`] at a time and within
+/// [`processor_budget`], printing a report for each as it finishes.
 pub fn run_all(
     scenarios: &[Scenario],
     art: &Artifacts,
@@ -610,13 +627,27 @@ pub fn run_all(
 ) -> Vec<Outcome> {
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
+    let budget = processor_budget();
+    let in_flight = Mutex::new(0usize);
+    let freed = Condvar::new();
     thread::scope(|s| {
         for _ in 0..MAX_PARALLEL.min(scenarios.len()) {
             s.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(sc) = scenarios.get(i) else { break };
-                    let (passed, report) = match run_one(sc, art, &dir.join(&sc.name), goldens) {
+                    {
+                        let mut busy = freed
+                            .wait_while(in_flight.lock().unwrap(), |busy| {
+                                !admits(*busy, sc.smp, budget)
+                            })
+                            .unwrap();
+                        *busy += usize::from(sc.smp);
+                    }
+                    let outcome = run_one(sc, art, &dir.join(&sc.name), goldens);
+                    *in_flight.lock().unwrap() -= usize::from(sc.smp);
+                    freed.notify_all();
+                    let (passed, report) = match outcome {
                         Ok(r) => r,
                         Err(e) => (false, format!("FAIL {}: {e}\n", sc.name)),
                     };
@@ -1098,6 +1129,21 @@ expect: TEST PASS   # the kernel's success marker
                 smp: 2,
             }
         );
+    }
+
+    /// Two default scenarios share a four-CPU host; a four-processor one
+    /// runs alone there, and one larger than the budget still runs.
+    #[test]
+    fn scenarios_share_the_host_within_the_processor_budget() {
+        assert!(processor_budget() >= 4);
+        assert!(admits(0, 2, 4));
+        assert!(admits(2, 2, 4));
+        assert!(!admits(4, 2, 4));
+        assert!(!admits(2, 4, 4));
+        assert!(admits(0, 4, 4));
+        assert!(admits(0, 8, 4));
+        assert!(!admits(4, 4, 4));
+        assert!(admits(4, 4, 8));
     }
 
     #[test]

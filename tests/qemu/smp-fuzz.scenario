@@ -1,0 +1,23 @@
+# M11 done-when: the M10 system-call fuzzer on four cores at once
+# (user/root/src/redteam/fuzz.rs, run_smp). Four worlds, world i on core
+# i, each with its own W, F, L, arena, canaries, model and stream (world
+# 0's seed is fuzz.seed), 20,000 invocations each; F also issues
+# TCB_SetAffinity, so arena threads, and F itself in a self epoch, move
+# between cores while the other worlds run there, and a world's revokes
+# delete threads running on other cores. Every epoch's checks (C empty,
+# the arena whole, the canaries intact) hold in every world, and some
+# TCB_SetAffinity reached NoError. A million invocations need more than
+# one 60-second boot: a campaign of seeds, as `cargo xtask fuzz` runs
+# M10's.
+cmdline: test=smp-fuzz fuzz.seed=1 fuzz.count=20000
+smp: 4
+timeout: 60
+forbid: KERNEL PANIC
+forbid: TEST FAIL
+expect: root: cmdline "test=smp-fuzz fuzz.seed=1 fuzz.count=20000"
+expect: smp-fuzz: 4 cores; the root task runs on core 0
+expect: redteam: fuzz: smp: 4 worlds on cores 0 to 3
+expect: redteam: fuzz: core 0: seed 1: 20000 invocations,
+expect: redteam: fuzz: smp: 4 worlds, 80000 invocations,
+expect: TEST PASS
+exit: success

@@ -52,7 +52,7 @@ commands:
                     target/xtask/scenarios/fuzz-<seed>/; no host tests.
                     With --smp 4 (M11), test=smp-fuzz on four processors:
                     four worlds, one a core, each making the count
-                    (default 25000, so 1-10 is the million again)
+                    (default seeds 1-20 at 12500, the million again)
   clippy            clippy with -D warnings on every crate and target
   gdb [--smp <n>]   boot under QEMU paused, with GDB attached
   acpidump [--smp <n>] [-- <qemu args>]
@@ -240,9 +240,12 @@ fn dispatch(opts: &Options) -> Result<ExitCode> {
         }
         "test" => return test(profile, &opts.rest, opts.bless),
         "fuzz" => {
-            let (a, b) = opts.seeds.unwrap_or((1, 10));
             let smp = opts.smp.is_some();
-            let count = opts.count.unwrap_or(if smp { 25_000 } else { 100_000 });
+            // On four cores the worlds share the host's processors, so a
+            // boot of four times 12,500 takes about as long as one of
+            // 100,000 on one core: twice the seeds keep the million.
+            let (a, b) = opts.seeds.unwrap_or(if smp { (1, 20) } else { (1, 10) });
+            let count = opts.count.unwrap_or(if smp { 12_500 } else { 100_000 });
             return fuzz(profile, kernel, a..=b, count, smp);
         }
         "acpidump" => {
@@ -560,6 +563,23 @@ mod fuzz_tests {
             assert_eq!(s.steps.len(), 4);
             assert!(text.contains("expect: redteam: fuzz: core 0: seed 3: 25000 invocations,\n"));
             assert!(text.contains("expect: redteam: fuzz: smp: 4 worlds, 100000 invocations,\n"));
+        }
+    }
+
+    /// The committed `smp-fuzz` scenario expects what the campaign's do.
+    #[test]
+    fn the_committed_smp_fuzz_scenario_matches_the_campaign() {
+        let committed =
+            std::fs::read_to_string(root().join("tests/qemu/smp-fuzz.scenario")).unwrap();
+        let generated = fuzz_scenario(1, 20_000, Kernel::Selftest, true);
+        for line in generated
+            .lines()
+            .filter(|l| l.starts_with("expect: redteam"))
+        {
+            assert!(
+                committed.lines().any(|c| c == line),
+                "{line:?} is not in smp-fuzz.scenario"
+            );
         }
     }
 }
