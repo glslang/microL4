@@ -186,6 +186,8 @@ pub enum Failure {
     NetvscBadEntries(u64),
     /// netvsc dropped received frames with no receive buffer free.
     NetvscDropped(u64),
+    /// netvsc lost frames with its channel (R25).
+    NetvscGone(u64),
     /// Fewer ICMP echo requests answered than the Hyper-V script sends.
     TooFewPings { answered: u64, want: u64 },
 }
@@ -230,6 +232,7 @@ impl fmt::Display for Failure {
             Failure::NetvscDropped(n) => {
                 write!(f, "netvsc dropped {n} frames for want of a receive buffer")
             }
+            Failure::NetvscGone(n) => write!(f, "netvsc lost {n} frames with its channel"),
             Failure::TooFewPings { answered, want } => write!(
                 f,
                 "net answered {answered} ICMP echo requests, fewer than {want}"
@@ -317,6 +320,9 @@ pub fn netvsc(s: &NetvscStats) -> Result<(), Failure> {
     }
     if s.dropped != 0 {
         return Err(Failure::NetvscDropped(s.dropped));
+    }
+    if s.gone != 0 {
+        return Err(Failure::NetvscGone(s.gone));
     }
     Ok(())
 }
@@ -732,6 +738,7 @@ mod tests {
             ),
             (|s| s.bad_entries = 2, Failure::NetvscBadEntries(2)),
             (|s| s.dropped = 3, Failure::NetvscDropped(3)),
+            (|s| s.gone = 4, Failure::NetvscGone(4)),
         ] {
             let mut n = netvsc_stats();
             f(&mut n);
@@ -775,6 +782,10 @@ mod tests {
             (
                 Failure::NetvscDropped(3),
                 "netvsc dropped 3 frames for want of a receive buffer",
+            ),
+            (
+                Failure::NetvscGone(4),
+                "netvsc lost 4 frames with its channel",
             ),
             (
                 Failure::TooFewPings {

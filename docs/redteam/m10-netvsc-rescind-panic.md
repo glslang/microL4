@@ -100,6 +100,14 @@ milestone, the proposed fix, in `netvsc` alone:
   `NetvscStats`' new MR15, `gone` ("frames lost with the channel"), the
   frame whose signal failed included. `Stats` still answers. A refused
   setup step still stops `netvsc` with a panic, as the design says.
+- `netvsc` notices only once a `SignalEvent` fails, and it may make none:
+  while the host masks the outbound ring's interrupt, while
+  acknowledgements or frames wait for ring room or every send section is
+  in flight, or with `netvsc.mnf=1` on an offer with `HASMNF`, which it
+  signals through the monitor page. Then it stalls, as against a silent
+  host, and what `net` sends waits in `TX_FILLED`, neither sent nor
+  counted lost; that was so before the fix too (the fresh review after
+  it).
 - The test rig's `Sys::revoke` now records vmbus's revoke, after which its
   `Cap` answers as the kernel does for an empty slot
   (`InvalidCapability(0)`).
