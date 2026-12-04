@@ -7,8 +7,9 @@
  *
  * The __*_start and __*_end symbols bound what the kernel's own page tables
  * map with each permission (docs/design.md, "The kernel half"): text RX,
- * rodata R, data RW and NX. The stacks at the end of the data segment each
- * sit above a 4 KiB guard page that those tables leave unmapped.
+ * rodata R, data RW and NX. The stacks at the end of the data segment, one
+ * set for each core (M11), each sit above a 4 KiB guard page that those
+ * tables leave unmapped.
  *
  * .rootimage, the root task's ELF file, is a read-only PT_LOAD segment of
  * its own between rodata and data, page-aligned at both ends so that no
@@ -31,6 +32,9 @@ KERNEL_IMAGE_MAX = 16M;
 GUARD = 4K;
 KERNEL_STACK_SIZE = 64K;
 IST_STACK_SIZE = 8K;
+/* l4core::smp::MAX_CORES, and the stacks of one core. */
+MAX_CORES = 8;
+STACK_SET = GUARD + KERNEL_STACK_SIZE + 4 * (GUARD + IST_STACK_SIZE);
 
 SECTIONS
 {
@@ -90,33 +94,23 @@ SECTIONS
     } :data
 
     /*
-     * The kernel stack and the four IST stacks (#DF, NMI, #MC, #DB), each
-     * above a guard page. Like .bss they take no file space, and _start does
-     * not need them zeroed.
+     * One stack set for each of MAX_CORES cores (M11): the kernel stack and
+     * the four IST stacks (#DF, NMI, #MC, #DB), each above a guard page.
+     * Core n's set starts at __stacks_start + n * STACK_SET:
+     *
+     *   +0x00000  guard          +0x01000  kernel stack, 64 KiB
+     *   +0x11000  guard, IST1    +0x14000  guard, IST2
+     *   +0x17000  guard, IST3    +0x1A000  guard, IST4   (+0x1D000: the end)
+     *
+     * __kernel_stack_top is core 0's, where _start puts RSP. Like .bss they
+     * take no file space, and _start does not need them zeroed.
      */
     .stacks (NOLOAD) : ALIGN(4K)
     {
-        __kernel_stack_guard = .;
-        . += GUARD;
-        __kernel_stack_bottom = .;
-        . += KERNEL_STACK_SIZE;
-        __kernel_stack_top = .;
-        __ist1_guard = .;
-        . += GUARD;
-        . += IST_STACK_SIZE;
-        __ist1_top = .;
-        __ist2_guard = .;
-        . += GUARD;
-        . += IST_STACK_SIZE;
-        __ist2_top = .;
-        __ist3_guard = .;
-        . += GUARD;
-        . += IST_STACK_SIZE;
-        __ist3_top = .;
-        __ist4_guard = .;
-        . += GUARD;
-        . += IST_STACK_SIZE;
-        __ist4_top = .;
+        __stacks_start = .;
+        __kernel_stack_top = . + GUARD + KERNEL_STACK_SIZE;
+        . += MAX_CORES * STACK_SET;
+        __stacks_end = .;
     } :data
 
     . = ALIGN(4K);
@@ -132,4 +126,5 @@ SECTIONS
 
 ASSERT(__hvcall_end - __hvcall_start == 4K, "the .hvcall section must be one page")
 ASSERT(__kernel_end - __kernel_start <= KERNEL_IMAGE_MAX, "the kernel image is over KERNEL_IMAGE_MAX (16 MiB)")
+ASSERT(STACK_SET == 0x1D000, "a core's stack set is 116 KiB")
 ASSERT(__rootimage_end > __rootimage_start, "the kernel embeds no root image in .rootimage")

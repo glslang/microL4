@@ -30,6 +30,7 @@ mod ring3;
 mod rootimage;
 #[cfg(feature = "debug")]
 pub mod serial;
+mod smp;
 mod thread;
 mod timer;
 mod trap;
@@ -128,8 +129,11 @@ static FACTS: StaticCell<BootFacts> = StaticCell::new();
 /// `ACPI_RECLAIMABLE` memory outside the kernel image is free, and
 /// [`Objects`] can be used. Returns what the boot steps found.
 pub fn init(boot: &'static BootState) -> &'static BootFacts {
-    // Step 3: GDT, TSS, IDT, CR4.MCE, GS base, DR7.
+    // Step 3: GDT, TSS, IDT, CR4.MCE, GS base, DR7. Then the BSP takes
+    // the kernel lock, which it holds until it first idles or leaves for
+    // ring 3 (M11).
     gdt::init();
+    smp::lock();
     // Step 4: ACPI, read through the loader's direct map, then the
     // kernel's page tables, PAT, CR4 and CR3.
     let window = acpi::init(boot);
@@ -140,8 +144,10 @@ pub fn init(boot: &'static BootState) -> &'static BootFacts {
     let hv = hyperv::init(boot.handoff.kernel_phys_base);
     let platform = acpi::platform();
     apic::init();
+    let bsp = apic::id();
+    smp::set_bsp_apic_id(bsp);
     pic::init(platform.madt.pcat_compat());
-    let ioapics = ioapic::init(platform, apic::id());
+    let ioapics = ioapic::init(platform, bsp);
     objects::init_interrupts(Routing::from_platform(
         platform,
         &ioapics.pins,

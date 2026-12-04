@@ -17,20 +17,24 @@ use l4core::cap::{Cap, TCB_SLOT_VSPACE};
 use l4core::regs::Regs;
 use l4core::sched;
 use l4core::slot::SlotMemory;
+use l4core::smp::MAX_CORES;
 use l4core::tcb::{self, REGS_OFFSET, TcbRef, Tcbs};
 
-use super::{Objects, entry, fpu, paging, trap};
+use super::{Objects, entry, fpu, paging, smp, trap};
 
-/// The thread whose FS and GS bases are in `IA32_FS_BASE` and
-/// `IA32_KERNEL_GS_BASE`, by physical address, or 0 for none: at boot, and
-/// once that TCB is finalised, whose bases then need no saving.
-static LOADED: AtomicU64 = AtomicU64::new(0);
+/// For each core, the thread whose FS and GS bases are in its
+/// `IA32_FS_BASE` and `IA32_KERNEL_GS_BASE`, by physical address, or 0 for
+/// none: at boot, and once that TCB is finalised, whose bases then need no
+/// saving. Each core's entry is its own, written under the lock (M11).
+static LOADED: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
-/// A TCB's last capability is gone: its bases are not saved on the next
+/// A TCB's last capability is gone: no core saves its bases on its next
 /// switch (`docs/design.md`, "FS and GS base": "skipping a TCB finalised in
 /// this entry").
 pub fn forget(t: TcbRef) {
-    let _ = LOADED.compare_exchange(t.get(), 0, Ordering::Relaxed, Ordering::Relaxed);
+    for loaded in &LOADED {
+        let _ = loaded.compare_exchange(t.get(), 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 /// Most TCBs the debug check of the queues walks before it calls a cycle.
@@ -50,8 +54,10 @@ pub fn exit_to_scheduled() -> ! {
         // (`docs/redteam/m10-exit-check-walk.md`): debug kernels only,
         // which make no timing claim. Every kernel built with debug
         // assertions checks the part that takes constant time.
+        // From M11 it checks every core's queues, and every other core's
+        // current thread.
         #[cfg(feature = "debug")]
-        debug_assert_eq!(sched::check_exit(&k, QUEUE_LIMIT).err(), None);
+        debug_assert_eq!(sched::check_cores(&k, QUEUE_LIMIT).err(), None);
         debug_assert_eq!(sched::check_exit_current(&k).err(), None);
         next.map(|t| {
             tcb::activate(&mut k, t);
@@ -70,7 +76,8 @@ pub fn exit_to_scheduled() -> ! {
 
 /// Makes `t`'s FS and GS bases, VSpace and FP state the live ones.
 fn switch_to(k: &mut Objects, t: TcbRef) {
-    let loaded = LOADED.load(Ordering::Relaxed);
+    let here = &LOADED[smp::core()];
+    let loaded = here.load(Ordering::Relaxed);
     if loaded != t.get() {
         if let Some(prev) = TcbRef::new(loaded) {
             let mut bases = Regs::default();
@@ -80,7 +87,7 @@ fn switch_to(k: &mut Objects, t: TcbRef) {
             k.set_tcb_word(prev, at(offset_of!(Regs, gs_base)), bases.gs_base);
         }
         entry::load_user_bases(&k.regs(t));
-        LOADED.store(t.get(), Ordering::Relaxed);
+        here.store(t.get(), Ordering::Relaxed);
     }
     paging::set_vm_root(k.load(t.slot(TCB_SLOT_VSPACE)).cap);
     fpu::switch_to(t);

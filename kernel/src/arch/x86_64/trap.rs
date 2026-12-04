@@ -37,7 +37,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use l4core::trap::{self as t, KernelTrap, Report, TrapFrame};
 use l4core::window::{DeviceWindow, LAPIC_PAGE};
 
-use super::{cpu, entry, gdt, irq};
+use super::{cpu, entry, gdt, irq, smp};
 
 #[cfg(feature = "selftest")]
 pub use self::selftest::{
@@ -388,8 +388,9 @@ unsafe fn on_fresh_stack(f: extern "C" fn(u64) -> !, arg: u64) -> ! {
     }
 }
 
-/// Idles: enables interrupts and halts, at the top of the kernel stack, until
-/// an interrupt arrives. The interrupt discards the idle frame and runs
+/// Idles: releases the kernel lock (M11), then enables interrupts and
+/// halts, at the top of this core's kernel stack, until an interrupt
+/// arrives. The interrupt discards the idle frame, takes the lock and runs
 /// [`irq::handle`] with interrupts off, then idles again on a fresh stack.
 ///
 /// Whatever is on the kernel stack when this is called is abandoned and its
@@ -399,13 +400,16 @@ unsafe fn on_fresh_stack(f: extern "C" fn(u64) -> !, arg: u64) -> ! {
 /// `kmain` or of an entry path.
 pub fn idle() -> ! {
     #[cfg(feature = "selftest")]
-    let entry = if selftest::idle_test_running() {
+    let entry = if smp::core() == 0 && selftest::idle_test_running() {
         idle_loop_int as *const () as u64
     } else {
         idle_loop as *const () as u64
     };
     #[cfg(not(feature = "selftest"))]
     let entry = idle_loop as *const () as u64;
+    let top = gdt::kernel_stack_top();
+    // The last thing before `sti; hlt`: nothing below reads shared state.
+    smp::unlock();
     // SAFETY: the loop enables interrupts and halts; it touches no memory and
     // never returns, and every interrupt leaves it through
     // `trap_from_kernel`. Kernel code runs on one stack with no pinned or
@@ -416,7 +420,7 @@ pub fn idle() -> ! {
             "mov rsp, {top}",
             "xor ebp, ebp",
             "jmp {entry}",
-            top = in(reg) gdt::kernel_stack_top(),
+            top = in(reg) top,
             entry = in(reg) entry,
             options(noreturn),
         )
@@ -424,17 +428,20 @@ pub fn idle() -> ! {
 }
 
 /// The interrupt path for an interrupt taken in the idle loop, at the top of
-/// the kernel stack with interrupts off. After the interrupt, the resume
-/// hook an M4 self-test installed, if any, runs, and restarts the operation
-/// an interrupt preempted; otherwise the scheduler runs, and a thread the
-/// interrupt woke, or one preempted in a system call, goes on.
+/// the kernel stack with interrupts off, which first takes the kernel lock
+/// (M11). After the interrupt, the resume hook an M4 self-test installed,
+/// if any, runs on core 0, and restarts the operation an interrupt
+/// preempted; otherwise the scheduler runs, and a thread the interrupt
+/// woke, or one preempted in a system call, goes on.
 extern "C" fn interrupt_from_idle(vector: u64) -> ! {
     #[cfg(feature = "selftest")]
     let (rsp, rflags) = (selftest::rsp(), selftest::rflags());
+    smp::lock();
     let vector = vector as u8;
     irq::handle(vector);
+    // The self-tests run on core 0; the other cores only idle and tick.
     #[cfg(feature = "selftest")]
-    {
+    if smp::core() == 0 {
         selftest::count_idle_interrupt(vector);
         selftest::idle_test_round(vector, rsp, rflags);
         if let Some(resume) = selftest::RESUME_HOOK.get() {

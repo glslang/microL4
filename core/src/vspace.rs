@@ -389,10 +389,20 @@ pub struct KernelLayout {
     /// mapped RW and NX.
     pub data_start: u64,
     pub data_end: u64,
-    /// `__kernel_stack_guard` and `__ist1_guard` to `__ist4_guard`: the
-    /// pages the tables leave unmapped.
-    pub guards: [u64; 5],
+    /// Each core's stack set's guard pages (M11): below its kernel stack
+    /// and below each of its four IST stacks, [`GUARDS_PER_CORE`] a core,
+    /// for [`MAX_CORES`](crate::smp::MAX_CORES) cores. The tables leave
+    /// them unmapped.
+    pub guards: [u64; GUARD_PAGES],
 }
+
+/// The guard pages of one core's stack set: below its kernel stack and
+/// below each of its four IST stacks.
+pub const GUARDS_PER_CORE: usize = 5;
+
+/// Every guard page of the image: one stack set for each of
+/// [`MAX_CORES`](crate::smp::MAX_CORES) cores (M11).
+pub const GUARD_PAGES: usize = GUARDS_PER_CORE * crate::smp::MAX_CORES;
 
 /// What a page of the kernel image holds, which decides its mappings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -971,22 +981,44 @@ mod tests {
         w
     }
 
+    /// The stacks `kernel/linker.ld` lays out from page `stacks`: for each
+    /// of `MAX_CORES` cores, a set of a 64 KiB kernel stack and four 8 KiB
+    /// IST stacks, each above a guard page (M11). Returns the guards and
+    /// the end of the last set.
+    fn stack_sets(stacks: u64) -> ([u64; GUARD_PAGES], u64) {
+        let mut guards = [0; GUARD_PAGES];
+        let mut at = stacks;
+        for set in guards.chunks_mut(GUARDS_PER_CORE) {
+            set[0] = at;
+            at += PAGE_4K + (64 << 10);
+            for g in &mut set[1..] {
+                *g = at;
+                at += PAGE_4K + (8 << 10);
+            }
+        }
+        (guards, at)
+    }
+
+    /// One core's stack set: 116 KiB.
+    const STACK_SET: u64 = 0x1d000;
+
+    #[test]
+    fn stack_sets_are_116_kib_each() {
+        let (guards, end) = stack_sets(0x1000);
+        assert_eq!(end, 0x1000 + STACK_SET * crate::smp::MAX_CORES as u64);
+        assert_eq!(guards[..5], [0x1000, 0x12000, 0x15000, 0x18000, 0x1b000]);
+        assert_eq!(guards[5], 0x1000 + STACK_SET);
+    }
+
     /// What `kernel/linker.ld` makes of `text`, `rodata` and `data` bytes
     /// (`.data` and `.bss`, the tables included): text and the one-page
     /// `.hvcall` from `KERNEL_VIRT_BASE`, rodata from the next page, data
-    /// from the page after rodata, then the stacks, each above a guard
-    /// page: 64 KiB, then four of 8 KiB.
+    /// from the page after rodata, then the stacks ([`stack_sets`]).
     fn linked(phys_base: u64, text: u64, rodata: u64, data: u64) -> KernelLayout {
         let text_end = KERNEL_VIRT_BASE + page_up(text) + PAGE_4K;
         let rodata_end = text_end + rodata;
         let data_start = page_up(rodata_end);
-        let stacks = page_up(data_start + data);
-        let mut guards = [stacks; 5];
-        let mut at = stacks + PAGE_4K + (64 << 10);
-        for g in &mut guards[1..] {
-            *g = at;
-            at += PAGE_4K + (8 << 10);
-        }
+        let (guards, at) = stack_sets(page_up(data_start + data));
         KernelLayout {
             phys_base,
             size: at - KERNEL_VIRT_BASE,
@@ -1005,13 +1037,24 @@ mod tests {
     /// The M3 debug kernel's sections as `nm` printed them: `.text` and
     /// `.hvcall` 36 KiB, `.rodata` to `+0xc06c`, `.data` and `.bss` from
     /// `+0xd000` to `+0x67990` with the tables at `+0xf000`, then the
-    /// stacks; 532 KiB in all. Returns the layout and the tables' virtual
-    /// address.
+    /// stacks, M3's one set at `+0x68000` to `+0x85000` and, from M11,
+    /// seven more sets to `+0x150000`; 1344 KiB in all. Returns the layout
+    /// and the tables' virtual address.
     fn m3_layout(phys_base: u64) -> (KernelLayout, u64) {
         let v = |off: u64| KERNEL_VIRT_BASE + off;
+        let mut guards = [0; GUARD_PAGES];
+        for (core, set) in guards.chunks_mut(GUARDS_PER_CORE).enumerate() {
+            let base = core as u64 * STACK_SET;
+            for (g, off) in set
+                .iter_mut()
+                .zip([0x68000, 0x79000, 0x7c000, 0x7f000, 0x82000])
+            {
+                *g = v(base + off);
+            }
+        }
         let layout = KernelLayout {
             phys_base,
-            size: 0x85000,
+            size: 0x150000,
             text_start: v(0),
             text_end: v(0x9000),
             rodata_start: v(0x9000),
@@ -1019,8 +1062,8 @@ mod tests {
             rootimage_start: v(0xd000),
             rootimage_end: v(0xd000),
             data_start: v(0xd000),
-            data_end: v(0x85000),
-            guards: [v(0x68000), v(0x79000), v(0x7c000), v(0x7f000), v(0x82000)],
+            data_end: v(0x150000),
+            guards,
         };
         (layout, v(0xf000))
     }
@@ -1419,7 +1462,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "builds 348 KiB of tables: minutes under Miri")]
     fn a_16_mib_image_needs_nine_alias_tables() {
         // 16 MiB at a 4 KiB boundary touches nine 2 MiB pages.
-        let layout = linked(0x0100_1000, 0x10_0000, 0x40_0000, 0xAE_2000);
+        let layout = linked(0x0100_1000, 0x10_0000, 0x40_0000, 0xA1_7000);
         assert_eq!(layout.size, KERNEL_IMAGE_MAX);
         let regions = [
             r(0, 0x0100_0000, USABLE),
@@ -1442,7 +1485,7 @@ mod tests {
     fn a_64_gib_direct_map_uses_every_page_directory() {
         // A machine with 70 GiB of RAM: the loader maps 512 GiB, the kernel
         // 64, and the image sits just below the top.
-        let (layout, tables_virt) = m3_layout(DIRECT_MAP_MAX - 0x10_0000);
+        let (layout, tables_virt) = m3_layout(DIRECT_MAP_MAX - 0x18_0000);
         let regions = [r(0x10_0000, 70 << 30, USABLE)];
         let c = Case {
             layout,
@@ -1688,7 +1731,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "builds 348 KiB of tables: minutes under Miri")]
     fn the_image_must_fit() {
-        let layout = linked(0x0100_0000, 0x10_0000, 0x40_0000, 0xAE_3000);
+        let layout = linked(0x0100_0000, 0x10_0000, 0x40_0000, 0xA1_8000);
         assert_eq!(layout.size, KERNEL_IMAGE_MAX + PAGE_4K);
         let c = Case {
             tables_virt: layout.data_start,
@@ -1774,6 +1817,10 @@ mod tests {
         assert!(bad(|l| l.guards[0] = l.rodata_start));
         assert!(bad(|l| l.guards[4] = l.data_end));
         assert!(bad(|l| l.guards[3] += 8));
+        // Another core's set: its guards are checked like core 0's.
+        assert!(bad(|l| l.guards[GUARD_PAGES - 1] = l.guards[0]));
+        assert!(bad(|l| l.guards[GUARD_PAGES - 1] = l.data_end));
+        assert!(bad(|l| l.guards[GUARDS_PER_CORE] -= PAGE_4K / 2));
         assert!(bad(|l| {
             l.rootimage_start = l.rodata_start - PAGE_4K;
             l.rootimage_end = l.rodata_start + PAGE_4K;

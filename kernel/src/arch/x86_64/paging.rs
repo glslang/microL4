@@ -32,13 +32,14 @@ use l4core::cap::{Cap, CapType};
 use l4core::cpu::Feature;
 use l4core::handoff::Handoff;
 use l4core::slot::{SlotAddr, SlotMemory};
+use l4core::smp::MAX_CORES;
 use l4core::vspace::{
     self, ADDR_4K, BACKREFS, BuildInput, ENTRIES, Flush, KERNEL_HALF, KernelLayout, KernelTables,
     PML4, PagingStore, STRUCTURE_LIMIT, Table,
 };
 use l4core::window::DeviceWindow;
 
-use super::{Objects, cpu, phys_to_virt};
+use super::{Objects, cpu, gdt, phys_to_virt, smp};
 use crate::boot::BootState;
 
 #[cfg(feature = "selftest")]
@@ -152,13 +153,7 @@ fn kernel_layout(h: &Handoff) -> KernelLayout {
         rootimage_end: linker_addr!("__rootimage_end"),
         data_start: linker_addr!("__data_start"),
         data_end,
-        guards: [
-            linker_addr!("__kernel_stack_guard"),
-            linker_addr!("__ist1_guard"),
-            linker_addr!("__ist2_guard"),
-            linker_addr!("__ist3_guard"),
-            linker_addr!("__ist4_guard"),
-        ],
+        guards: gdt::guard_pages(),
     }
 }
 
@@ -182,7 +177,14 @@ unsafe fn write_cr3(pml4: u64) {
     // SAFETY: the caller vouches for the tables. The write changes every
     // translation, so it is not `nomem`.
     unsafe { asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags)) };
+    LOADED[smp::core()].store(pml4, Ordering::Relaxed);
 }
+
+/// For each core, the PML4 its CR3 holds, recorded at every CR3 write
+/// (M11), or 0 before its first: the lock holder sends a remote `Flush` to
+/// every other core whose loaded VSpace is a user PML4, and an `Unload` to
+/// every other core that has a dying PML4 loaded.
+static LOADED: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
 /// Step 4 of the M3 boot sequence, after the descriptor tables: checks
 /// EFER.NXE and CR0.WP, programs `IA32_PAT`, builds the kernel's tables in
@@ -487,7 +489,7 @@ mod selftest {
     use core::sync::atomic::{AtomicU64, Ordering};
 
     use l4core::handoff::{KERNEL_VIRT_BASE, PHYS_MAP_BASE};
-    use l4core::vspace::{self, CacheType, KernelTables};
+    use l4core::vspace::{self, CacheType, GUARDS_PER_CORE, KernelTables};
     use l4core::window::{DeviceWindow, LAPIC_PAGE};
 
     use super::super::{ExitCode, cpu, exit, phys_to_virt};
@@ -572,8 +574,14 @@ mod selftest {
             "the lower half maps nothing",
         );
         ok &= check(
-            layout.guards.iter().all(|&g| walk(g).is_none()),
+            layout.guards[..GUARDS_PER_CORE]
+                .iter()
+                .all(|&g| walk(g).is_none()),
             "the five guard pages are unmapped",
+        );
+        ok &= check(
+            layout.guards.iter().all(|&g| walk(g).is_none()),
+            "every core's five guard pages are unmapped (M11)",
         );
         ok &= check(
             walk(KERNEL_VIRT_BASE).is_some_and(|t| t.execute && !t.write && t.global && !t.user),
