@@ -21,15 +21,18 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use l4core::apic::needs_eoi;
 use l4core::sched;
+use l4core::smp::MAX_CORES;
 use l4core::trap::{self, Kind};
 
 #[cfg(feature = "selftest")]
 use super::StaticCell;
-use super::{Objects, apic};
+use super::{Objects, apic, smp};
 
-/// Timer ticks since the periodic timer started.
-static TICKS: AtomicU64 = AtomicU64::new(0);
-/// Called on every tick with the tick count, if a test installed it.
+/// Each core's timer ticks since its periodic timer started (M11: each
+/// core's local APIC timer ticks for it alone).
+static TICKS: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
+/// Called on every tick of core 0 with its tick count, if a test installed
+/// it.
 #[cfg(feature = "selftest")]
 static TICK_HOOK: StaticCell<fn(u64)> = StaticCell::new();
 
@@ -79,17 +82,20 @@ pub fn handle(vector: u8) {
 /// at its end the thread goes to the tail of its queue (`sched::tick`).
 fn tick() {
     sched::tick(&mut Objects::begin());
-    let n = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    let core = smp::core();
+    let n = TICKS[core].fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(feature = "selftest")]
-    if let Some(hook) = TICK_HOOK.get() {
+    if core == 0
+        && let Some(hook) = TICK_HOOK.get()
+    {
         hook(n);
     }
     #[cfg(not(feature = "selftest"))]
     let _ = n;
 }
 
-/// Installs `hook`, called with the tick count on every timer tick from
-/// now on. Once per boot: tests use it.
+/// Installs `hook`, called with core 0's tick count on each of its timer
+/// ticks from now on. Once per boot: tests use it.
 #[cfg(feature = "selftest")]
 pub fn set_tick_hook(hook: fn(u64)) {
     TICK_HOOK.init(hook);

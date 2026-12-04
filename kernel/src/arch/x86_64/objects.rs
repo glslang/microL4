@@ -52,11 +52,12 @@ use l4core::kernel::{Kernel, Preempted};
 use l4core::objmem::ObjectMemory;
 use l4core::sched::{Scheduler, Scheduling};
 use l4core::slot::{Slot, SlotAddr, SlotMemory};
+use l4core::smp::MAX_CORES;
 use l4core::syscall;
 use l4core::tcb::{self, EpRef, NtfnRef, REGS_OFFSET, TcbRef, Tcbs, Threads, XSAVE_OFFSET};
 
 use super::{
-    BootFacts, StaticCell, apic, entry, fpu, hyperv, io, ioapic, paging, phys_to_virt, thread,
+    BootFacts, StaticCell, apic, entry, fpu, hyperv, io, ioapic, paging, phys_to_virt, smp, thread,
 };
 use crate::boot::BootState;
 
@@ -111,16 +112,19 @@ fn object_memory(memory: &ObjectMemory, paddr: u64, len: u64) -> bool {
         })
 }
 
-/// The ready queues, the scheduler action and the current thread.
+/// One core's ready queues, scheduler action and current thread.
 struct SchedulerCell(UnsafeCell<Scheduler>);
 
-// SAFETY: one core, and kernel code runs with interrupts off, so nothing
-// runs concurrently; `Objects`' `Scheduling` methods are the only way to
-// the scheduler, and each reference they give lives no longer than the
-// borrow of the `Objects` it came through.
+// SAFETY: kernel code reaches the schedulers only through `Objects`, which
+// exists only while its core holds the kernel lock (`Objects::begin`), with
+// interrupts off, so no two cores touch them at once; `Objects`'
+// `Scheduling` methods are the only way to them, and each reference they
+// give lives no longer than the borrow of the `Objects` it came through.
 unsafe impl Sync for SchedulerCell {}
 
-static SCHEDULER: SchedulerCell = SchedulerCell(UnsafeCell::new(Scheduler::new()));
+/// Each core's scheduler (M11).
+static SCHEDULERS: [SchedulerCell; MAX_CORES] =
+    [const { SchedulerCell(UnsafeCell::new(Scheduler::new())) }; MAX_CORES];
 
 /// The IRQ table and the bitmap of issued ports (`docs/abi.md`, "Static
 /// kernel memory reserved at boot for interrupts, I/O ports and Hyper-V").
@@ -131,10 +135,10 @@ struct Devices {
 
 struct DevicesCell(UnsafeCell<Devices>);
 
-// SAFETY: as for `SchedulerCell`: one core, interrupts off in kernel code,
-// and `Objects`' `Interrupts` and `IoPorts` methods are the only way to
-// the cell, each reference tied to the borrow of the `Objects` it came
-// through.
+// SAFETY: as for `SchedulerCell`: only under the kernel lock, interrupts
+// off in kernel code, and `Objects`' `Interrupts` and `IoPorts` methods are
+// the only way to the cell, each reference tied to the borrow of the
+// `Objects` it came through.
 unsafe impl Sync for DevicesCell {}
 
 static DEVICES: DevicesCell = DevicesCell(UnsafeCell::new(Devices {
@@ -159,7 +163,7 @@ struct IrqNode(UnsafeCell<[[u64; 4]; IRQS]>);
 
 // SAFETY: no reference into the node is ever made; its address is taken
 // once, and `Objects` reaches its slots only by value through raw pointers
-// at their physical address, on one core with interrupts off.
+// at their physical address, under the kernel lock with interrupts off.
 unsafe impl Sync for IrqNode {}
 
 static IRQ_NODE: IrqNode = IrqNode(UnsafeCell::new([[0; 4]; IRQS]));
@@ -224,22 +228,34 @@ pub fn bootinfo_frames(paddr: u64) -> &'static mut BootInfo {
 /// memory and its hooks into the rest of the kernel. Make one with
 /// [`Objects::begin`] at the start of each kernel operation (a system call,
 /// a boot step, a self-test's call), and drop it when the operation ends or
-/// is preempted. There is one core, so two never run at once.
+/// is preempted. Only the core that holds the kernel lock makes one, so
+/// two never run at once (M11).
 pub struct Objects {
     memory: &'static ObjectMemory,
+    /// The lock holder's core: `Scheduling::core`.
+    core: usize,
 }
 
 impl Objects {
     /// The view for one kernel operation, from the end of step 5 on. With
     /// `selftest`, the stretch the preemption statistics time starts here.
-    /// Panics before `arch::init` has finished.
+    /// Panics before `arch::init` has finished and, in debug builds, unless
+    /// this core holds the kernel lock (M11).
     pub fn begin() -> Objects {
         let memory = MEMORY
             .get()
             .expect("kernel objects exist only after arch::init");
+        debug_assert!(
+            smp::held(),
+            "core {} uses kernel objects without the kernel lock",
+            smp::core()
+        );
         #[cfg(feature = "selftest")]
         polls::begin();
-        Objects { memory }
+        Objects {
+            memory,
+            core: smp::core(),
+        }
     }
 
     /// Debug builds: the slot `at` is in memory kernel objects may occupy
@@ -326,9 +342,11 @@ impl Objects {
         // SAFETY: a word of a RAM frame a capability names, which lies in a
         // RAM untyped or the boot region below the direct map's end, so it
         // is mapped RW at `PHYS_MAP_BASE + paddr`; read by value, and any
-        // bits are a `u64`. The frame's user may write it at any time from
-        // ring 3, but not while the kernel runs: one core.
-        unsafe { ptr::read(phys_to_virt(paddr) as *const u64) }
+        // bits are a `u64`. The frame's users may write it at any time from
+        // ring 3, from M11 on another core while this one is in the kernel:
+        // an aligned 8-byte volatile read is one access, which sees either
+        // value whole.
+        unsafe { ptr::read_volatile(phys_to_virt(paddr) as *const u64) }
     }
 }
 
@@ -387,18 +405,38 @@ impl Tcbs for Objects {
 
 impl Scheduling for Objects {
     fn scheduler(&self) -> &Scheduler {
-        // SAFETY: see `SchedulerCell`: the reference is tied to this
-        // borrow of `self`, and no `&mut` from `scheduler_mut` can be live
-        // while it is, since that needs `&mut self`. The kernel uses one
-        // `Objects` at a time for scheduler calls, so no other `Objects`
-        // holds one either.
-        unsafe { &*SCHEDULER.0.get() }
+        self.scheduler_of(self.core)
     }
 
     fn scheduler_mut(&mut self) -> &mut Scheduler {
-        // SAFETY: as in `scheduler`; `&mut self` makes this the only
-        // reference through this `Objects`.
-        unsafe { &mut *SCHEDULER.0.get() }
+        self.scheduler_of_mut(self.core)
+    }
+
+    fn core(&self) -> usize {
+        self.core
+    }
+
+    fn cores(&self) -> usize {
+        smp::cores()
+    }
+
+    fn scheduler_of(&self, core: usize) -> &Scheduler {
+        debug_assert!(core < smp::cores(), "core {core} does not run");
+        // SAFETY: see `SchedulerCell`: the reference is tied to this
+        // borrow of `self`, which exists only under the kernel lock, and
+        // no `&mut` from `scheduler_of_mut` can be live alongside it.
+        unsafe { &*SCHEDULERS[core].0.get() }
+    }
+
+    fn scheduler_of_mut(&mut self, core: usize) -> &mut Scheduler {
+        debug_assert!(core < smp::cores(), "core {core} does not run");
+        // SAFETY: as in `scheduler_of`; the `&mut self` borrow makes this
+        // the only reference to any scheduler while it lives.
+        unsafe { &mut *SCHEDULERS[core].0.get() }
+    }
+
+    fn request_reschedule(&mut self, core: usize) {
+        smp::request_reschedule(core);
     }
 }
 
@@ -438,8 +476,9 @@ impl Threads for Objects {
         self.check(paddr, 8, "IPC buffer word");
         // SAFETY: as in `buffer_word`; the word is in a RAM frame the
         // thread's buffer slot holds with Read and Write, which holds no
-        // slot or kernel data.
-        unsafe { ptr::write(phys_to_virt(paddr) as *mut u64, value) };
+        // slot or kernel data. A thread on another core may write it at the
+        // same time; the volatile write is one aligned access.
+        unsafe { ptr::write_volatile(phys_to_virt(paddr) as *mut u64, value) };
     }
 
     fn notification_word(&self, n: NtfnRef, offset: u64) -> u64 {
@@ -524,7 +563,9 @@ impl Interrupts for Objects {
     }
 
     fn apic_id(&self) -> u8 {
-        apic::id()
+        // The BSP's, as boot step 5 stored it, whichever core asks (M11):
+        // every device route goes to core 0.
+        smp::apic_id(0)
     }
 
     fn synic(&self) -> bool {
@@ -733,7 +774,9 @@ impl Kernel for Objects {
     }
 
     fn preempt(&mut self) -> Result<(), Preempted> {
-        let pending = apic::interrupt_pending();
+        // An interrupt pending at this core, or from M11 another core
+        // waiting for the lock (`docs/design.md`, "The big kernel lock").
+        let pending = apic::interrupt_pending() || smp::contended();
         #[cfg(feature = "selftest")]
         let pending = polls::poll(pending);
         if pending { Err(Preempted) } else { Ok(()) }

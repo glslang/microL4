@@ -48,7 +48,7 @@ use l4core::trap::{TrapFrame, USER_CS, USER_DS};
 
 #[cfg(feature = "debug")]
 use super::serial;
-use super::{Objects, cpu, gdt, irq, thread, trap};
+use super::{Objects, cpu, gdt, irq, smp, thread, trap};
 
 #[cfg(feature = "selftest")]
 pub use self::selftest::{last_exit, ring0_single_steps, set_user_entry_hook};
@@ -315,8 +315,10 @@ extern "C" fn compat_from_user() -> ! {
 /// off and GS on the per-CPU area, with CR2 already read: `frame` is the
 /// trap frame the stub built, at the top of the kernel stack (or, for
 /// `#DB`, on IST4, which nothing else uses meanwhile), and `entry` what
-/// `l4core::entry::classify` made of it.
+/// `l4core::entry::classify` made of it. The core takes the kernel lock
+/// first (M11).
 pub(super) fn from_user(frame: &TrapFrame, entry: UserEntry) -> ! {
+    smp::lock();
     #[cfg(feature = "selftest")]
     if let Some(hook) = selftest::USER_ENTRY_HOOK.get() {
         hook(frame, entry)
@@ -431,6 +433,10 @@ pub fn exit_to_user(regs: &Regs) -> ! {
         Exit::Sysret => exit_sysret as *const () as u64,
         Exit::Iret => exit_iret as *const () as u64,
     };
+    // The last thing before the stub (M11): the frame is on this core's
+    // stack, and the caller has written CR3, the bases and the FP state,
+    // so nothing after the release reads shared state.
+    smp::unlock();
     // SAFETY: `frame` is a complete frame from `exit_frame`, in this
     // function's own stack frame, which the stub makes the stack: it pops
     // the frame and leaves ring 0, so nothing on the kernel stack is used

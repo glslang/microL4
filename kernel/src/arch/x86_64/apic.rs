@@ -36,7 +36,8 @@ fn read(offset: u32) -> u32 {
 fn write(offset: u32, value: u32) {
     // SAFETY: as in `read`. A register write changes only the local APIC's
     // interrupt state; the callers write the values `l4core::apic` and the
-    // design give, never an INIT or SIPI.
+    // design give. An ICR write sends an IPI: only boot step 11 sends INIT
+    // and start-up IPIs, to processors the kernel is starting (M11).
     unsafe { ptr::write_volatile(reg(offset) as *mut u32, value) }
 }
 
@@ -190,6 +191,29 @@ pub fn timer_start_periodic(initial_count: u32) {
     write(a::TIMER_INITIAL, initial_count);
 }
 
+/// Sends the IPI whose ICR words are `(high, low)` (`l4core::apic`'s
+/// `icr_*`): waits for the last one to leave, as seL4's
+/// `apic_send_ipi_core` does, then writes the high word and the low word,
+/// which sends it (M11).
+pub fn send_ipi((high, low): (u32, u32)) {
+    while a::icr_pending(read(a::ICR_LOW)) {
+        core::hint::spin_loop();
+    }
+    write(a::ICR_HIGH, high);
+    write(a::ICR_LOW, low);
+}
+
+/// Sends fixed IPI `vector` to the local APIC with ID `apic_id`.
+pub fn send_fixed(apic_id: u8, vector: u8) {
+    send_ipi(a::icr_fixed(apic_id, vector));
+}
+
+/// Sends an NMI to the local APIC with ID `apic_id`.
+#[cfg(feature = "selftest")]
+pub fn send_nmi(apic_id: u8) {
+    send_ipi(a::icr_nmi(apic_id));
+}
+
 /// `test=nmi_stack`: arms the NMI handler's test-only recursion, then sends
 /// this CPU an NMI through the ICR. The handler recurses on IST2 until it
 /// runs into the guard page below, which must end in the `#DF` report.
@@ -198,12 +222,7 @@ pub fn test_nmi_stack() -> ! {
     let id = (read(a::ID) >> 24) as u8;
     super::trap::arm_nmi_overflow();
     kprintln!("nmi_stack: sending an NMI to local APIC {id} through the ICR");
-    while read(a::ICR_LOW) & a::ICR_SEND_PENDING != 0 {
-        spin_loop();
-    }
-    let (high, low) = a::icr_nmi(id);
-    write(a::ICR_HIGH, high);
-    write(a::ICR_LOW, low);
+    send_nmi(id);
     // The NMI arrives with interrupts off; give it time before failing.
     for _ in 0..1u32 << 26 {
         spin_loop();

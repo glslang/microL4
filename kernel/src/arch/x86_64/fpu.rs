@@ -22,9 +22,10 @@ use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use l4core::fpu::{self, AREA_SIZE, XCR0};
+use l4core::smp::MAX_CORES;
 use l4core::tcb::{self, TcbRef};
 
-use super::{cpu, phys_to_virt};
+use super::{cpu, phys_to_virt, smp};
 
 const CR0_MP: u64 = 1 << 1;
 const CR0_EM: u64 = 1 << 2;
@@ -37,9 +38,10 @@ const CR4_FSGSBASE: u64 = 1 << 16;
 const CR4_OSXSAVE: u64 = 1 << 18;
 const CR4_PKE: u64 = 1 << 22;
 
-/// The TCB whose x87 and SSE state the registers hold, by physical
-/// address, or 0 for none: at boot, and after [`forget`].
-static OWNER: AtomicU64 = AtomicU64::new(0);
+/// For each core, the TCB whose x87 and SSE state its registers hold, by
+/// physical address, or 0 for none: at boot, and after [`forget`]. Each
+/// core's entry is its own, written under the lock (M11).
+static OWNER: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 
 /// Sets up the x87 and SSE control state, with interrupts off, before
 /// anything runs in ring 3. Panics, with the reason, on a CPU whose XSAVE
@@ -95,10 +97,11 @@ pub fn check_control_state() {
     assert_eq!(xcr0, XCR0, "XCR0");
 }
 
-/// The TCB whose state the registers hold, if any, for the self-tests.
+/// The TCB whose state this core's registers hold, if any, for the
+/// self-tests.
 #[cfg(feature = "selftest")]
 pub fn owner() -> Option<TcbRef> {
-    TcbRef::new(OWNER.load(Ordering::Relaxed))
+    TcbRef::new(OWNER[smp::core()].load(Ordering::Relaxed))
 }
 
 /// Makes the registers hold `t`'s x87 and SSE state, before an exit to
@@ -109,7 +112,8 @@ pub fn owner() -> Option<TcbRef> {
 /// a link the kernel keeps), whose area [`init_area`] wrote when it was
 /// made; finalising a TCB must call [`forget`].
 pub fn switch_to(t: TcbRef) {
-    let owner = OWNER.load(Ordering::Relaxed);
+    let here = &OWNER[smp::core()];
+    let owner = here.load(Ordering::Relaxed);
     if owner == t.get() {
         return;
     }
@@ -128,23 +132,25 @@ pub fn switch_to(t: TcbRef) {
     // MXCSR XRSTOR64 accepts (host-tested), or by XSAVE64, so XRSTOR64
     // cannot fault; it reads 576 bytes.
     unsafe { xrstor64(area(t)) };
-    OWNER.store(t.get(), Ordering::Relaxed);
+    here.store(t.get(), Ordering::Relaxed);
 }
 
-/// Drops ownership if `t` owns the registers, without saving: `t` is being
-/// finalised, and the next XRSTOR64 loads every enabled component, so
-/// nothing of its state survives into another thread.
+/// Drops ownership on every core whose registers `t` owns, without
+/// saving: `t` is being finalised, and the next XRSTOR64 loads every
+/// enabled component, so nothing of its state survives into another
+/// thread.
 pub fn forget(t: TcbRef) {
-    let _ = OWNER.compare_exchange(t.get(), 0, Ordering::Relaxed, Ordering::Relaxed);
+    for owner in &OWNER {
+        let _ = owner.compare_exchange(t.get(), 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 /// Writes the initial x87 and SSE state into the new TCB `t`'s area (a
 /// TCB's `init_object`). `t` must be a TCB just made from untyped memory,
 /// which therefore owns nothing.
 pub fn init_area(t: TcbRef) {
-    debug_assert_ne!(
-        OWNER.load(Ordering::Relaxed),
-        t.get(),
+    debug_assert!(
+        OWNER.iter().all(|o| o.load(Ordering::Relaxed) != t.get()),
         "a new TCB owns the FPU"
     );
     // SAFETY: as in `switch_to`: the area lies in the TCB object, in RAM
