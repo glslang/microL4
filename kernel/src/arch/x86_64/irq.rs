@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use l4core::apic::needs_eoi;
 use l4core::sched;
-use l4core::smp::MAX_CORES;
+use l4core::smp::{MAX_CORES, RESCHEDULE_VECTOR};
 use l4core::trap::{self, Kind};
 
 #[cfg(feature = "selftest")]
@@ -62,6 +62,9 @@ pub fn handle(vector: u8) {
                 "not in service"
             }
         ),
+        // M11: the reschedule IPI needs only its EOI; the sender set this
+        // core's action, and the caller schedules.
+        Kind::Ipi if vector == RESCHEDULE_VECTOR => {}
         Kind::Ipi => kprintln!("irq: unexpected IPI vector {vector:#04x}"),
         Kind::Device { irq } => {
             l4core::irq::deliver(&mut Objects::begin(), irq);
@@ -92,6 +95,12 @@ fn tick() {
     }
     #[cfg(not(feature = "selftest"))]
     let _ = n;
+}
+
+/// Core `core`'s timer ticks so far.
+#[cfg(feature = "selftest")]
+pub fn ticks(core: usize) -> u64 {
+    TICKS[core].load(Ordering::Relaxed)
 }
 
 /// Installs `hook`, called with core 0's tick count on each of its timer

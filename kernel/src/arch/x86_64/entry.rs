@@ -112,6 +112,28 @@ const EFER_SCE: u64 = 1 << 0;
 /// 3, after the GDT is loaded; nothing can execute `syscall` before ring 3
 /// exists, so the entry is ready long before it can be used.
 pub fn init() {
+    let entry = set_up();
+    kprintln!(
+        "entry: syscall_entry at {entry:#x}, IA32_STAR {STAR:#x}, IA32_FMASK {FMASK:#x}, EFER.SCE on, IA32_SYSENTER_CS 0"
+    );
+    if cpu::cpuid_features().has_tsc_aux() {
+        kprintln!(
+            "entry: IA32_TSC_AUX {:#x}, which rdtscp and rdpid read in ring 3",
+            cpu::read_msr(IA32_TSC_AUX)
+        );
+    } else {
+        kprintln!("entry: no rdtscp or rdpid, so no IA32_TSC_AUX");
+    }
+}
+
+/// [`init`] on an AP (M11, boot step 11), which prints nothing.
+pub fn init_ap() {
+    set_up();
+}
+
+/// Writes the syscall MSRs and `IA32_TSC_AUX` on this core; returns
+/// `syscall_entry`'s address.
+fn set_up() -> u64 {
     let entry = syscall_entry as *const () as u64;
     // SAFETY: every MSR here exists on every x86_64 CPU (the SYSENTER ones
     // on AMD too). STAR names the GDT's kernel code and data and, for
@@ -130,22 +152,14 @@ pub fn init() {
         cpu::write_msr(IA32_SYSENTER_EIP, 0);
         cpu::write_msr(cpu::IA32_EFER, cpu::read_msr(cpu::IA32_EFER) | EFER_SCE);
     }
-    kprintln!(
-        "entry: syscall_entry at {entry:#x}, IA32_STAR {STAR:#x}, IA32_FMASK {FMASK:#x}, EFER.SCE on, IA32_SYSENTER_CS 0"
-    );
     // `rdtscp` and `rdpid` return IA32_TSC_AUX in ring 3 (ADR 0025), so
     // the firmware's value must not stay in it.
     if cpu::cpuid_features().has_tsc_aux() {
         // SAFETY: CPUID reports `rdtscp` or `rdpid`, so the MSR exists, and
         // any 32-bit value is valid; only those two instructions read it.
         unsafe { cpu::write_msr(IA32_TSC_AUX, 0) };
-        kprintln!(
-            "entry: IA32_TSC_AUX {:#x}, which rdtscp and rdpid read in ring 3",
-            cpu::read_msr(IA32_TSC_AUX)
-        );
-    } else {
-        kprintln!("entry: no rdtscp or rdpid, so no IA32_TSC_AUX");
     }
+    entry
 }
 
 /// `syscall_entry`'s address, as `IA32_LSTAR` holds it.

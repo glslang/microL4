@@ -345,6 +345,41 @@ pub fn vp_index() -> u64 {
     read_msr(hv::MSR_VP_INDEX)
 }
 
+/// Turns off what the firmware left enabled on this AP's virtual processor
+/// (M11, boot step 11), printing nothing: the synthetic timers, the SINTs,
+/// the SynIC and the VP assist page. The reference TSC page and the
+/// hypercall page belong to the partition, which step 5 handled on the
+/// BSP; the SynIC is set up on the BSP only.
+pub fn init_ap() {
+    let detection = hv::detect(|leaf| {
+        let (a, b, c, d) = cpuid(leaf);
+        [a, b, c, d]
+    });
+    let Some(p) = detection.privileges() else {
+        return;
+    };
+    for l in LEFTOVERS.iter().filter(|l| l.msr != hv::MSR_REFERENCE_TSC) {
+        if (l.allowed)(&p)
+            && let Some(w) = l.off(read_msr(l.msr))
+        {
+            // SAFETY: the privilege `allowed` checks grants this MSR.
+            // Clearing its enable bit stops a timer or removes an overlay
+            // page on this virtual processor, which has used neither.
+            unsafe { write_msr(l.msr, w) };
+        }
+    }
+    if p.synic() {
+        for n in 0..hv::SINTS {
+            let msr = hv::MSR_SINT0 + n;
+            if let Some(v) = hv::sint_masked(read_msr(msr)) {
+                // SAFETY: AccessSynicRegs allows the SINT MSRs; setting the
+                // mask bit only stops the SINT interrupting.
+                unsafe { write_msr(msr, v) };
+            }
+        }
+    }
+}
+
 fn turn_off_leftovers(p: &Privileges, info: &mut Info) {
     let mut off = 0;
     // The synthetic timers first: they are interrupt sources.

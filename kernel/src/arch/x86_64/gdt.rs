@@ -243,6 +243,12 @@ pub fn init_core(core: usize, idt: &'static idt::Idt) {
     }
 }
 
+/// Core `core`'s per-CPU area's address, which its `IA32_GS_BASE` holds
+/// in ring 0 once [`init_core`] has run there.
+pub fn per_cpu_of(core: usize) -> u64 {
+    &PER_CPU[core] as *const PerCpu as u64
+}
+
 /// This core's per-CPU area's address, as `IA32_GS_BASE` holds it in ring
 /// 0.
 #[cfg(feature = "selftest")]

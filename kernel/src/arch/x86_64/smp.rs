@@ -11,17 +11,28 @@
 //!   ([`contended`]).
 //! - Reschedule IPIs the lock holder asked for go out at the release,
 //!   before `serving` moves on.
+//! - Boot step 11 ([`start_cores`]) starts the APs through a trampoline in
+//!   low memory; each enters [`ap_start`], sets itself up, and waits for
+//!   [`go`].
 
-use core::arch::asm;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use core::arch::{asm, global_asm};
+use core::ptr;
+use core::sync::atomic::{
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
+};
 
+use l4core::apic as a;
+use l4core::handoff::{MemoryRegion, PHYS_MAP_BASE};
 use l4core::smp::{CoreMask, MAX_CORES, RESCHEDULE_VECTOR};
+use l4core::trampoline::{self, ApStart, Code};
+use l4core::vspace::{Span, Table};
 
-use super::{apic, gdt};
+use super::{FACTS, acpi, apic, cpu, entry, fpu, gdt, hyperv, idt, paging, phys_to_virt, timer};
 
 /// This core's number, from its per-CPU area. Ring 0 with GS on the
 /// per-CPU area, which is every path after an entry's `swapgs` and before
-/// the exit's; not the IST handlers, which use [`gdt::core_from_stack`].
+/// the exit's; not the IST handlers, which find their stacks from RSP
+/// ([`gdt::stack_layout`]).
 pub fn core() -> usize {
     let n: u64;
     // SAFETY: GS is the per-CPU area in ring 0 on every path that calls
@@ -138,4 +149,429 @@ pub fn request_reschedule(core: usize) {
     let mut marked = CoreMask::from_bits(RESCHEDULE.load(Ordering::Relaxed));
     marked.set(core);
     RESCHEDULE.store(marked.bits(), Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Boot step 11: starting the APs
+// ---------------------------------------------------------------------------
+
+// The AP trampoline (`docs/design.md`, "Start-up", step 4;
+// `l4core::trampoline`), assembled as data into `.rodata.trampoline`: it is
+// only ever executed at its copy in low memory, page 0 of the trampoline,
+// so the release kernel's disassembly check, which reads only executable
+// sections, never decodes its 16-bit code as 64-bit. It starts in real mode
+// at CS = base >> 4, IP = 0, and reaches every data-block field at its
+// offset from the page: through DS = CS in real mode, through EBX = base in
+// protected and long mode. Both mode switches jump through the data
+// block's far pointers (`FAR32`, `FAR64`), so nothing in the code needs
+// patching. It ends in 64-bit mode on the trampoline PML4, whose upper half
+// is the kernel's, jumping to `ap_entry` with RDI = base.
+global_asm!(
+    ".pushsection .rodata.trampoline, \"a\", @progbits",
+    ".balign 16",
+    ".global ap_trampoline, ap_trampoline_protected, ap_trampoline_long, ap_trampoline_end",
+    ".code16",
+    "ap_trampoline:",
+    "    cli",
+    "    cld",
+    "    movw %cs, %ax",
+    "    movw %ax, %ds",
+    "    xorl %ebx, %ebx",
+    "    movw %ax, %bx",
+    "    shll $4, %ebx",
+    "    lgdtl {gdtr}",
+    "    movl %cr0, %eax",
+    "    orl $1, %eax",
+    "    movl %eax, %cr0",
+    "    ljmpl *{far32}",
+    ".code32",
+    "ap_trampoline_protected:",
+    "    movw ${data}, %ax",
+    "    movw %ax, %ds",
+    "    movw %ax, %es",
+    "    movw %ax, %ss",
+    "    xorl %eax, %eax",
+    "    movw %ax, %fs",
+    "    movw %ax, %gs",
+    "    movl %cr4, %eax",
+    "    orl ${cr4_pae}, %eax",
+    "    movl %eax, %cr4",
+    "    movl {pml4}(%ebx), %eax",
+    "    movl %eax, %cr3",
+    "    movl ${efer}, %ecx",
+    "    movl ${efer_value}, %eax",
+    "    xorl %edx, %edx",
+    "    wrmsr",
+    "    movl ${cr0_value}, %eax",
+    "    movl %eax, %cr0",
+    "    ljmpl *{far64}(%ebx)",
+    ".code64",
+    "ap_trampoline_long:",
+    "    movl %ebx, %ebx",
+    "    movq {stack_top}(%rbx), %rsp",
+    "    movq %rbx, %rdi",
+    "    jmpq *{entry}(%rbx)",
+    "ap_trampoline_end:",
+    ".popsection",
+    gdtr = const trampoline::GDTR,
+    far32 = const trampoline::FAR32,
+    data = const trampoline::DATA_SELECTOR,
+    cr4_pae = const CR4_PAE,
+    pml4 = const trampoline::TRAMPOLINE_PML4,
+    efer = const cpu::IA32_EFER,
+    efer_value = const EFER_LME | EFER_NXE,
+    cr0_value = const AP_CR0,
+    far64 = const trampoline::FAR64,
+    stack_top = const trampoline::STACK_TOP,
+    entry = const trampoline::ENTRY,
+    options(att_syntax),
+);
+
+// The AP entry, in the kernel's text, where the trampoline jumps with RSP
+// on the AP's kernel stack and RDI the trampoline's physical base: it loads
+// the kernel PML4, which may lie anywhere in physical memory now that the
+// load is 64-bit, and calls `ap_start` with the data block's address in
+// the direct map. The identity map is never used again.
+global_asm!(
+    ".pushsection .text.ap_entry, \"ax\", @progbits",
+    ".global ap_entry",
+    "ap_entry:",
+    "    mov rax, qword ptr [rdi + {kernel_pml4}]",
+    "    mov cr3, rax",
+    "    movabs rax, {phys_map_base}",
+    "    add rdi, rax",
+    "    xor ebp, ebp",
+    "    call {ap_start}",
+    "    ud2",
+    ".popsection",
+    kernel_pml4 = const trampoline::KERNEL_PML4,
+    phys_map_base = const PHYS_MAP_BASE,
+    ap_start = sym ap_start,
+);
+
+/// CR4.PAE, which long mode needs.
+const CR4_PAE: u32 = 1 << 5;
+/// EFER.LME and EFER.NXE: long mode, and the NX bit the kernel half uses.
+const EFER_LME: u32 = 1 << 8;
+const EFER_NXE: u32 = 1 << 11;
+/// CR0 as the trampoline writes it whole: PE, ET, NE, WP and PG set; CD,
+/// NW and everything else clear (`docs/design.md`, "Start-up", step 4).
+/// `fpu::init_ap` sets MP later, as `fpu::init` does on the BSP.
+const AP_CR0: u32 = 1 | 1 << 4 | 1 << 5 | 1 << 16 | 1 << 31;
+
+// SAFETY: the `global_asm!` blocks above define each symbol: the first four
+// as labels in read-only data, read here only as bytes to copy, never
+// called or written; `ap_entry` as code, whose address the data block
+// carries and which only the trampoline enters.
+unsafe extern "C" {
+    safe static ap_trampoline: u8;
+    safe static ap_trampoline_protected: u8;
+    safe static ap_trampoline_long: u8;
+    safe static ap_trampoline_end: u8;
+    fn ap_entry();
+}
+
+/// The trampoline's code as the kernel assembled it, with its labels'
+/// offsets.
+fn trampoline_code() -> Code<'static> {
+    let start = &raw const ap_trampoline as usize;
+    let at = |label: *const u8| label as usize - start;
+    let len = at(&raw const ap_trampoline_end);
+    // SAFETY: `ap_trampoline` to `ap_trampoline_end` is the trampoline's
+    // code, assembled into read-only data in the kernel image, which is
+    // mapped and never written.
+    let bytes = unsafe { core::slice::from_raw_parts(start as *const u8, len) };
+    Code {
+        bytes,
+        protected: at(&raw const ap_trampoline_protected),
+        long: at(&raw const ap_trampoline_long),
+        protected_jump: None,
+        long_jump: None,
+    }
+}
+
+/// Set just before boot step 10, or before the kernel self-test that
+/// replaces it: each AP waits for it, then takes the lock and schedules.
+static GO: AtomicBool = AtomicBool::new(false);
+
+/// Lets the APs run (`docs/design.md`, "Start-up", step 7). The BSP holds
+/// the lock, so each AP waits for it until the BSP first idles or leaves
+/// for ring 3.
+pub fn go() {
+    GO.store(true, Ordering::Release);
+}
+
+/// TSC ticks in `us` microseconds, by step 5's calibration.
+fn tsc_ticks(us: u64) -> u64 {
+    let hz = FACTS.get().map_or(0, |f| f.tsc_hz);
+    (u128::from(hz) * u128::from(us) / 1_000_000) as u64
+}
+
+/// Spins for `us` microseconds by the TSC.
+fn delay(us: u64) {
+    let (start, ticks) = (cpu::rdtsc(), tsc_ticks(us));
+    while cpu::rdtsc().wrapping_sub(start) < ticks {
+        core::hint::spin_loop();
+    }
+}
+
+/// Spins until `done` holds, for at most `us` microseconds by the TSC;
+/// whether it held.
+fn wait_for(us: u64, done: impl Fn() -> bool) -> bool {
+    let (start, ticks) = (cpu::rdtsc(), tsc_ticks(us));
+    loop {
+        if done() {
+            return true;
+        }
+        if cpu::rdtsc().wrapping_sub(start) >= ticks {
+            return done();
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// One of the data block's flags, `started`, `ready` or `failed`, at
+/// virtual address `at`.
+fn flag(at: u64) -> &'static AtomicU64 {
+    // SAFETY: `at` is a field of the trampoline's page 0 in the direct map:
+    // RAM below 1 MiB that boot step 11 owns (no untyped or boot region
+    // lies there), 8-byte aligned, and reached by both cores only through
+    // atomic accesses while an AP runs. The page lives as long as the
+    // kernel; step 11 zeroes it only once no AP will touch it again.
+    unsafe { AtomicU64::from_ptr(at as *mut u64) }
+}
+
+/// How one AP's start went.
+enum Started {
+    /// It set `ready`: a core.
+    Ready,
+    /// It never set `started`.
+    Silent,
+    /// It set `failed`: it lacks something the BSP has.
+    Failed,
+    /// It set `started` but neither `ready` nor `failed`.
+    Stuck,
+}
+
+/// Boot step 11 (M11; `docs/design.md`, "Start-up"), after step 8 and
+/// before step 10: starts every enabled MADT processor but the BSP, up to
+/// [`MAX_CORES`] cores, through the trampoline in the first four free pages
+/// below `0xA0000` that `map` gives and that touch no span of `avoid`.
+/// Prints each and the total, zeroes the trampoline, and returns the
+/// number of cores running, which is BootInfo's `cores`. The APs then wait
+/// for [`go`].
+pub fn start_cores(map: &[MemoryRegion], avoid: &[Span]) -> u32 {
+    let bsp = apic_id(0);
+    let madt = &acpi::platform().madt;
+    let candidates = madt.aps(bsp).count();
+    if candidates == 0 {
+        kprintln!("smp: 1 core: the MADT lists no other processor");
+        return 1;
+    }
+    let Some(t) = trampoline::find_pages(map, avoid) else {
+        kprintln!(
+            "smp: 1 core: no four free pages below {:#x} for the AP trampoline",
+            trampoline::HIGH
+        );
+        return 1;
+    };
+    let (kernel_pml4, kernel_entries) = paging::kernel_pml4_for_aps();
+    let table = |phys: u64| phys_to_virt(phys) as *mut Table;
+    // SAFETY: pages 1 to 3 of the trampoline are RAM below 1 MiB, free
+    // after ExitBootServices and the boot steps before this one, which no
+    // untyped or boot region covers (`trampoline::find_pages` checked them
+    // against the memory map and `avoid`); the direct map maps them RW.
+    // Nothing else refers to them, and no AP runs yet.
+    unsafe {
+        t.fill_tables(
+            kernel_entries,
+            &mut *table(t.pml4()),
+            &mut *table(t.pdpt()),
+            &mut *table(t.directory()),
+        );
+    }
+    let code = trampoline_code();
+    kprintln!(
+        "smp: trampoline at {:#x}, start-up vector {:#04x}, {} bytes of code; {candidates} processors to start",
+        t.base(),
+        t.vector(),
+        code.bytes.len()
+    );
+    // Every other processor to wait-for-SIPI, wherever the firmware parked
+    // it.
+    apic::send_ipi(a::icr_init_others());
+    delay(10_000);
+
+    let field = |offset: usize| phys_to_virt(t.phys(offset));
+    let mut cores = 1;
+    for p in madt.aps(bsp) {
+        let start = ApStart {
+            kernel_pml4,
+            entry: ap_entry as *const () as u64,
+            core: cores as u64,
+            apic_id: u32::from(p.apic_id),
+            stack_top: gdt::stack_layout_of(cores).kernel.end,
+            per_core: gdt::per_cpu_of(cores),
+        };
+        let mut page = [0u8; 4096];
+        if let Err(e) = t.fill_page(&mut page, &code, &start) {
+            panic!("smp: the trampoline's page: {e}");
+        }
+        // SAFETY: page 0 of the trampoline, as for the tables above. No
+        // AP runs it now: each earlier one set `ready` or `failed`, after
+        // which it touches nothing of the page, or was sent INIT.
+        unsafe {
+            ptr::copy_nonoverlapping(page.as_ptr(), field(0) as *mut u8, page.len());
+        }
+        // The page is in memory before the start-up IPIs.
+        fence(Ordering::SeqCst);
+        let sipi = a::icr_startup(p.apic_id, t.base()).expect("the trampoline is below 0xa0000");
+        apic::send_ipi(sipi);
+        delay(200);
+        apic::send_ipi(sipi);
+        let set = |offset: usize| flag(field(offset)).load(Ordering::Acquire) != 0;
+        let outcome = if !wait_for(100_000, || set(trampoline::STARTED)) {
+            Started::Silent
+        } else if !wait_for(100_000, || {
+            set(trampoline::READY) || set(trampoline::FAILED)
+        }) {
+            Started::Stuck
+        } else if set(trampoline::READY) {
+            Started::Ready
+        } else {
+            Started::Failed
+        };
+        match outcome {
+            Started::Ready => {
+                APIC_IDS[cores].store(p.apic_id, Ordering::Relaxed);
+                kprintln!("smp: core {cores}: APIC ID {} ready", p.apic_id);
+                cores += 1;
+                continue;
+            }
+            Started::Silent => kprintln!(
+                "smp: APIC ID {} did not start in 100 ms: INIT, no core",
+                p.apic_id
+            ),
+            Started::Failed => kprintln!(
+                "smp: APIC ID {} lacks what the BSP has (a CPU feature, XSAVE or an integrated local APIC): INIT, no core",
+                p.apic_id
+            ),
+            Started::Stuck => kprintln!(
+                "smp: APIC ID {} started but was not ready in 100 ms: INIT, no core, and no more processors",
+                p.apic_id
+            ),
+        }
+        apic::send_ipi(a::icr_init(p.apic_id));
+        if matches!(outcome, Started::Stuck) {
+            // It may have claimed core `cores`' tables; the number is not
+            // given again.
+            break;
+        }
+    }
+    // SAFETY: as above: the four pages are the trampoline's, and no AP
+    // touches them any more: each set `ready` or `failed`, or was sent
+    // INIT.
+    unsafe { ptr::write_bytes(field(0) as *mut u8, 0, trampoline::SIZE as usize) };
+    CORES.store(cores, Ordering::Relaxed);
+    kprintln!(
+        "smp: {cores} cores running; the MADT lists {} enabled processors",
+        madt.processors
+    );
+    cores as u32
+}
+
+/// An AP's way into the kernel (`docs/design.md`, "Start-up", step 5),
+/// from `ap_entry` on its own kernel stack, on the kernel PML4, with
+/// interrupts off; `block` is the data block's page in the direct map.
+/// Claims the block if its local APIC ID is the one it names, sets itself
+/// up as the core the block numbers, sets `ready` and waits for [`go`].
+/// Prints nothing. Every check that can fail comes before the core's
+/// per-core state is touched, so a failed AP's number goes to the next.
+extern "C" fn ap_start(block: u64) -> ! {
+    let field = |offset: usize| block + offset as u64;
+    // SAFETY: the BSP wrote the data block before the start-up IPIs and
+    // writes it again only after this AP set `ready` or `failed`, or was
+    // sent INIT; the fields are aligned words in the direct map.
+    let (core, want) = unsafe {
+        (
+            ptr::read_volatile(field(trampoline::CORE) as *const u64) as usize,
+            ptr::read_volatile(field(trampoline::APIC_ID) as *const u32),
+        )
+    };
+    apic::xapic_mode();
+    if u32::from(apic::id()) != want || !(1..MAX_CORES).contains(&core) {
+        // A processor that started late, or a block that is not its own.
+        super::halt()
+    }
+    flag(field(trampoline::STARTED)).store(1, Ordering::Release);
+    let failed = || -> ! {
+        flag(field(trampoline::FAILED)).store(1, Ordering::Release);
+        super::halt()
+    };
+    if cpu::cpuid_features().lacks().is_some() || !fpu::init_ap() || !apic::integrated() {
+        failed()
+    }
+    gdt::init_core(core, idt::shared());
+    entry::init_ap();
+    paging::init_ap();
+    hyperv::init_ap();
+    apic::init_ap();
+    timer::start_ap();
+    flag(field(trampoline::READY)).store(1, Ordering::Release);
+    // The block is the BSP's again.
+    while !GO.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    lock();
+    // Its queues are empty: it idles.
+    super::thread::exit_to_scheduled()
+}
+
+/// `test=smp` (M11): every processor the MADT lists started as a core,
+/// and each AP takes timer ticks. Core 0 idles while the APs tick; after
+/// 50 of its own ticks it checks each AP's count.
+#[cfg(feature = "selftest")]
+pub fn test_smp() -> ! {
+    let n = cores();
+    let expected = 1 + acpi::platform().madt.aps(apic_id(0)).count();
+    kprintln!("smp: test: {n} cores, {expected} expected; core 0 idles while the others tick");
+    if n != expected {
+        kprintln!("TEST FAIL: {n} cores running, not {expected}");
+        super::exit(super::ExitCode::Failure)
+    }
+    for (k, start) in SMP_TEST_START.iter().enumerate().take(n) {
+        start.store(super::irq::ticks(k), Ordering::Relaxed);
+    }
+    super::irq::set_tick_hook(smp_test_tick);
+    super::idle()
+}
+
+/// Each core's tick count when `test=smp` started.
+#[cfg(feature = "selftest")]
+static SMP_TEST_START: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
+
+/// `test=smp`'s tick hook, on core 0.
+#[cfg(feature = "selftest")]
+fn smp_test_tick(n: u64) {
+    const WAIT: u64 = 50;
+    const AT_LEAST: u64 = 10;
+    if n < SMP_TEST_START[0].load(Ordering::Relaxed) + WAIT {
+        return;
+    }
+    let mut ok = true;
+    for (k, start) in SMP_TEST_START.iter().enumerate().take(cores()).skip(1) {
+        let ticks = super::irq::ticks(k) - start.load(Ordering::Relaxed);
+        kprintln!(
+            "smp: core {k}, APIC ID {}: {ticks} timer ticks while core 0 took {WAIT}",
+            apic_id(k)
+        );
+        ok &= ticks >= AT_LEAST;
+    }
+    if ok {
+        kprintln!("smp: every AP started and takes timer ticks");
+        kprintln!("TEST PASS");
+        super::exit(super::ExitCode::Success)
+    }
+    kprintln!("TEST FAIL: an AP took fewer than {AT_LEAST} ticks");
+    super::exit(super::ExitCode::Failure)
 }

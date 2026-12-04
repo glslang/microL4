@@ -104,6 +104,49 @@ pub fn init() {
     super::trap::lapic_ready();
 }
 
+/// Puts this core's local APIC in xAPIC mode, as [`init`] does, printing
+/// nothing: the AP entry's first step (M11), so that it can read its ID.
+pub fn xapic_mode() {
+    for value in a::xapic_writes(cpu::read_msr(IA32_APIC_BASE))
+        .into_iter()
+        .flatten()
+    {
+        // SAFETY: as in `init`: each value keeps the base address, which
+        // every core shares and the device window maps, and changes only EN
+        // and EXTD, in an order the SDM allows. Interrupts are off, and
+        // `init_ap` programs the local APIC next.
+        unsafe { cpu::write_msr(IA32_APIC_BASE, value) };
+    }
+}
+
+/// An AP's local APIC (M11, boot step 11), after [`xapic_mode`], printing
+/// nothing: every LVT masked, TPR 0, the SVR, stale vectors acknowledged,
+/// ESR cleared, the error LVT at `0xFE`, then LINT1 unmasked as NMI
+/// (`docs/design.md`, "Interrupts and IPIs"); LINT0 stays masked.
+/// The AP entry checked [`integrated`] first.
+pub fn init_ap() {
+    let version = Version(read(a::VERSION));
+    for lvt in version.lvts() {
+        write(lvt, a::lvt_masked(read(lvt)));
+    }
+    write(a::TPR, 0);
+    write(a::SVR, a::SVR_VALUE);
+    acknowledge_stale();
+    read_esr();
+    write(a::LVT_ERROR, a::LVT_ERROR_VALUE);
+    write(a::LVT_LINT1, LVT_LINT1_NMI);
+}
+
+/// Whether this core's local APIC is integrated, as every core's must be:
+/// for the AP entry's checks, before it sets anything up (M11).
+pub fn integrated() -> bool {
+    Version(read(a::VERSION)).integrated()
+}
+
+/// LINT1 as NMI on an AP: delivery mode NMI (100b, bits 8-10), edge,
+/// active high, unmasked; the vector is ignored.
+const LVT_LINT1_NMI: u32 = 0b100 << 8;
+
 /// Writes EOI until no ISR bit is set, at most 256 times: the firmware may
 /// have left a vector in service, which would hold back every vector of its
 /// priority class and below. Returns how many EOIs it took.
