@@ -1,30 +1,63 @@
-//! The IPC world: an `l4core` kernel ([`IpcTestKernel`] over fake memory)
+//! The IPC world: an `l4core` kernel ([`SmpTestKernel`]:
+//! [`IpcTestKernel`]'s hooks over fake memory, with a scheduler per core)
 //! and the IPC [`Model`] of the same start state, run side by side.
+//!
+//! [`IpcTestKernel`]: l4core::testing::IpcTestKernel
 //!
 //! [`World::apply`] runs one [`Action`] on both: the model atomically, the
 //! kernel through `l4core::syscall` as the kernel's dispatch calls it, with
 //! preemption injected where the kernel has preemption points (deleting a
 //! TCB) and the preempted call restarted until it completes. Both then
-//! run the scheduler, and the harness compares after every step:
+//! run the scheduler of the core the step ran on, and the harness compares
+//! after every step:
 //!
 //! - every live thread's state with its blocking data, its whole saved
 //!   register set, its pending fault, its caller slot, its bound
-//!   notification, its priority and time slice, and every word of every
-//!   IPC buffer;
+//!   notification, its priority, time slice and affinity, and every word
+//!   of every IPC buffer;
 //! - every endpoint's state and queue, in order, and every notification's
 //!   state, word, binding and queue;
-//! - the current thread and every ready queue, in order;
+//! - every core's current thread, action and ready queues, in order, and
+//!   the cores marked for a reschedule IPI;
 //! - every slot of both CNodes;
 //! - what the system call returned;
-//! - `ipc::check`, `ipc::check_notifications`, `sched::check_exit` and the
-//!   model's own `check`, and that the kernel wrote IPC buffers only where
-//!   it may.
+//! - `ipc::check`, `ipc::check_notifications`, `sched::check_core` for
+//!   every core, `sched::check_cores` and the model's own `check`, and that
+//!   the kernel wrote IPC buffers only where it may.
 //!
 //! A preempted call is restarted at once, before the scheduler runs, as if
-//! the interrupt it stopped for woke nobody; the invariants are checked at
-//! every preemption point. A thread that deleted its own TCB is not
-//! restarted: the harness finishes the deletion by deleting the slot again,
-//! as another thread would.
+//! the interrupt it stopped for woke nobody; the invariants, every core's
+//! `sched::check_core` among them, are checked at every preemption point.
+//! A thread that deleted its own TCB is not restarted: the harness
+//! finishes the deletion by deleting the slot again, as another thread
+//! would.
+//!
+//! # Cores (M11)
+//!
+//! The [`Config`] gives the number of cores, 1 to [`MAX_CORES`], and each
+//! thread's affinity: the harness retypes each TCB on its core, so that
+//! `tcb::init` gives it that affinity, and each core starts running the
+//! first of its threads at their highest priority, the rest queued in
+//! order. With one core every step is what it was before M11. A step is
+//! one kernel entry on one core, which holds the lock throughout
+//! (`docs/design.md`, "The big kernel lock"):
+//!
+//! - a system call or an exception of thread `t` runs on `t`'s core, and
+//!   `t` must be one its scheduler may run ([`Model::eligible`]);
+//! - [`Action::Tick`] and [`Action::Schedule`] name their core;
+//! - an interrupt runs on core 0, where every device interrupt arrives
+//!   (`docs/design.md`, "Interrupts and IPIs"), and so does the thread
+//!   outside the world that resumes one;
+//! - a buffer write enters no kernel.
+//!
+//! The other cores rest meanwhile, their threads in ring 3. A TCB
+//! invocation that stalls a thread another core runs gives it up there
+//! with `sched::stall_current` ([`SmpTestKernel`]); the step's
+//! `stall_restart` says whether that core was waiting for the lock in the
+//! thread's own entry. A core that a wake-up marked for a reschedule IPI,
+//! or that a stall left without a thread, chooses anew only when it takes
+//! [`Action::Schedule`]; until then its current thread may still act, as
+//! one whose entry raced with the IPI.
 //!
 //! The start state:
 //!
@@ -59,21 +92,27 @@ use l4core::cap::{
 };
 use l4core::cdt;
 use l4core::cnode;
+use l4core::hyperv::{Hypercalls, PostMessage, SignalEvent};
+use l4core::ioport::{self, IoPorts, PortAccess, PortBitmap};
 use l4core::ipc::{self, DoubleFault, EpState, IpcEnv, NtfnState};
-use l4core::kernel::Preempted;
+use l4core::irq::{self, Interrupts, IrqTable, Routing, SintAction};
+use l4core::kernel::{Kernel, Preempted};
 use l4core::regs::Regs;
-use l4core::sched;
-use l4core::slot::{SlotAddr, SlotMemory};
+use l4core::sched::{self, Scheduler, Scheduling};
+use l4core::slot::{Slot, SlotAddr, SlotMemory};
 use l4core::syscall::{self, Outcome};
-use l4core::tcb::{self, EpRef, NtfnRef, TcbRef, Tcbs, ThreadState};
-use l4core::testing::{IpcTestKernel, ThreadEvent};
+use l4core::tcb::{self, EpRef, NtfnRef, TcbRef, Tcbs, ThreadState, Threads};
+use l4core::testing::{TestKernel, ThreadEvent};
+use l4core::vspace::{Flush, PagingStore};
 
 use crate::ipc::{
-    BUFFER_WORDS, Buffer, CNode, CNodeId, CSlot, Dir, EXIT_IRET, EXIT_SYSRET, Endpoint, Info, MCap,
-    Model, NState, Ntfn, SchedAction, State, Thread, Tid, label, sysno, word,
+    BUFFER_WORDS, Buffer, CNode, CNodeId, CSlot, Core, Dir, EXIT_IRET, EXIT_SYSRET, Endpoint, Info,
+    MCap, Model, NState, Ntfn, SchedAction, State, Thread, Tid, label, sysno, word,
 };
 
 pub const THREADS: usize = 6;
+/// The most cores a world has (M11).
+pub const MAX_CORES: usize = 4;
 pub const EPS: usize = 4;
 pub const NTFNS: usize = 3;
 pub const MEM_END: u64 = 0x8800;
@@ -232,12 +271,26 @@ pub struct Config {
     pub fault_eps: [u64; THREADS],
     /// The threads whose CSpace root is the second CNode, not the root.
     pub second_cspace: [bool; THREADS],
+    /// The number of cores, 1 to [`MAX_CORES`] (M11).
+    pub cores: usize,
+    /// Each thread's core, below `cores`: the core that retypes its TCB.
+    pub affinity: [usize; THREADS],
 }
 
 impl Config {
     /// Whether the world has the second CNode.
     pub fn has_second(&self) -> bool {
         self.second_cspace.contains(&true)
+    }
+
+    /// The default world on `cores` cores, thread `i` on core
+    /// `affinity[i]`.
+    pub fn smp(cores: usize, affinity: [usize; THREADS]) -> Config {
+        Config {
+            cores,
+            affinity,
+            ..Config::default()
+        }
     }
 }
 
@@ -246,7 +299,8 @@ impl Default for Config {
     /// (Write and GrantReply, badges `0xF0` and `0xF1`), thread 2 to
     /// endpoint 0's original, thread 5 to endpoint 1 (Write and Grant,
     /// badge `0x55`); thread 3's fault endpoint is an empty slot and
-    /// thread 4's does not resolve. Every thread's CSpace is the root.
+    /// thread 4's does not resolve. Every thread's CSpace is the root. One
+    /// core.
     fn default() -> Config {
         Config {
             prios: [100; THREADS],
@@ -259,6 +313,8 @@ impl Default for Config {
                 slot::EP1_WG_BADGED,
             ],
             second_cspace: [false; THREADS],
+            cores: 1,
+            affinity: [0; THREADS],
         }
     }
 }
@@ -276,30 +332,40 @@ pub struct Entry {
 /// One step, with its thread already chosen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Thread `t`, which the scheduler may run, writes `words` (index,
-    /// value) into its IPC buffer if it has one and enters by `syscall`:
-    /// with `entry`, after setting its registers; without, with them as
-    /// they are, as a restarted call re-executes.
+    /// Thread `t`, which its core's scheduler may run, writes `words`
+    /// (index, value) into its IPC buffer if it has one and enters by
+    /// `syscall` on its core: with `entry`, after setting its registers;
+    /// without, with them as they are, as a restarted call re-executes.
     Syscall {
         t: Tid,
         entry: Option<Entry>,
         words: Vec<(usize, u64)>,
+        /// If the call stalls a thread that another core runs (M11;
+        /// `docs/design.md`, "Stall"), whether that core was waiting for
+        /// the kernel lock in the thread's own system call or exception
+        /// entry, which the stall gives up, so that a `Running` thread
+        /// becomes `Restart`; otherwise the thread was in ring 3.
+        stall_restart: bool,
     },
-    /// Thread `t` takes exception `vector` at its `next_ip`.
+    /// Thread `t` takes exception `vector` at its `next_ip`, on its core.
     Exception {
         t: Tid,
         vector: u8,
         error: u64,
         cr2: u64,
     },
-    /// A timer tick.
-    Tick,
-    /// While every thread is stopped and the idle thread runs: `t` is
-    /// resumed by a thread outside the world, as `TCB_Resume` would.
+    /// A timer tick on core `k`.
+    Tick { k: usize },
+    /// Core `k` takes the kernel lock in an entry that only schedules
+    /// (M11): its reschedule IPI's (`0xF1`), which clears its mark, or the
+    /// entry a stall gave up (`docs/design.md`, "Stall").
+    Schedule { k: usize },
+    /// While no core runs a thread of the world: `t` is resumed by a
+    /// thread outside the world, on core 0, as `TCB_Resume` would.
     ExternalResume { t: Tid },
     /// Between system calls the kernel signals notification `n` with
     /// `badge`, as an interrupt's handler capability does
-    /// (`docs/design.md`, "Signal").
+    /// (`docs/design.md`, "Signal"), on core 0.
     Interrupt { n: usize, badge: u64 },
     /// Another thread, which shares the frame, writes `t`'s IPC buffer
     /// words, whatever `t` is doing: a queued sender's pointers can change
@@ -329,6 +395,7 @@ impl Action {
                 mrs,
             }),
             words: Vec::new(),
+            stall_restart: false,
         }
     }
 
@@ -370,6 +437,7 @@ impl Action {
             t,
             entry: None,
             words: Vec::new(),
+            stall_restart: false,
         }
     }
 
@@ -450,10 +518,31 @@ impl Action {
         )
     }
 
+    /// `TCB_SetAffinity` of `target` to `core` (M11).
+    pub fn set_affinity(t: Tid, call: bool, target: Tid, core: u64) -> Action {
+        Action::invoke(
+            t,
+            call,
+            slot::TCB + target as u64,
+            label::TCB_SET_AFFINITY,
+            [core, 0],
+        )
+    }
+
     /// Adds buffer words to a system call.
     pub fn with_words(mut self, w: impl IntoIterator<Item = (usize, u64)>) -> Action {
         if let Action::Syscall { words, .. } = &mut self {
             words.extend(w);
+        }
+        self
+    }
+
+    /// A system call whose stall finds the other core waiting for the lock
+    /// in the stalled thread's own entry ([`Action::Syscall`]'s
+    /// `stall_restart`).
+    pub fn stalling_an_entry(mut self) -> Action {
+        if let Action::Syscall { stall_restart, .. } = &mut self {
+            *stall_restart = true;
         }
         self
     }
@@ -641,9 +730,345 @@ fn ensure(ok: bool, what: impl FnOnce() -> String) -> Result<(), String> {
     if ok { Ok(()) } else { Err(what()) }
 }
 
+// ---------------------------------------------------------------------------
+// The kernel
+// ---------------------------------------------------------------------------
+
+/// The kernel the world runs: [`IpcTestKernel`]'s hooks over a
+/// [`TestKernel`], with one [`Scheduler`] for each core (M11). `l4core`
+/// calls the hooks with this kernel, so that TCB finalisation, IPC's
+/// cancels and every wake-up see every core:
+///
+/// - [`Scheduling`] is over [`SmpTestKernel::scheds`]:
+///   [`Scheduling::core`] is the core of the step
+///   ([`SmpTestKernel::here`]), and [`Scheduling::request_reschedule`]
+///   sets that core's bit of [`SmpTestKernel::marked`];
+/// - [`Threads::stall`] records the call, as [`TestKernel`]'s does, and
+///   does what the kernel's stall does to the scheduler: if another core
+///   runs the thread, `sched::stall_current` on that core, with
+///   [`SmpTestKernel::stall_restart`]. The thread's registers are in its
+///   TCB already, there being no CPU, and no FP state or FS and GS bases
+///   are held anywhere else.
+///
+/// The rest of [`TestKernel`] is reached through `Deref`, but not its own
+/// `sched`, which stays unused.
+///
+/// [`IpcTestKernel`]: l4core::testing::IpcTestKernel
+#[derive(Clone, Debug)]
+pub struct SmpTestKernel {
+    pub k: TestKernel,
+    /// Each core's scheduler, core 0 first.
+    pub scheds: Vec<Scheduler>,
+    /// The core whose kernel entry the step is.
+    pub here: usize,
+    /// Bit `k` is set while core `k` is marked for a reschedule IPI that it
+    /// has not taken ([`Action::Schedule`]).
+    pub marked: u32,
+    /// What a stall finds the core that runs its thread doing: waiting for
+    /// the lock in that thread's system call or exception entry (`true`),
+    /// or not.
+    pub stall_restart: bool,
+}
+
+impl SmpTestKernel {
+    /// A kernel over `len` bytes of fake memory from `base`, with `cores`
+    /// idle cores; core 0 is in the kernel.
+    pub fn new(base: u64, len: u64, cores: usize) -> SmpTestKernel {
+        SmpTestKernel {
+            k: TestKernel::new(base, len),
+            scheds: vec![Scheduler::new(); cores],
+            here: 0,
+            marked: 0,
+            stall_restart: false,
+        }
+    }
+}
+
+impl std::ops::Deref for SmpTestKernel {
+    type Target = TestKernel;
+
+    fn deref(&self) -> &TestKernel {
+        &self.k
+    }
+}
+
+impl std::ops::DerefMut for SmpTestKernel {
+    fn deref_mut(&mut self) -> &mut TestKernel {
+        &mut self.k
+    }
+}
+
+impl SlotMemory for SmpTestKernel {
+    fn load(&self, at: SlotAddr) -> Slot {
+        self.k.load(at)
+    }
+
+    fn store(&mut self, at: SlotAddr, slot: Slot) {
+        self.k.store(at, slot)
+    }
+}
+
+/// [`IpcTestKernel`]'s: TCB, endpoint and notification finalisation,
+/// IRQHandlers and IOPorts, after [`TestKernel`]'s records.
+///
+/// [`IpcTestKernel`]: l4core::testing::IpcTestKernel
+impl Kernel for SmpTestKernel {
+    fn finalise(&mut self, cap: Cap, last: bool) -> Option<Cap> {
+        let cleanup = self.k.finalise(cap, last);
+        if let (Some(t), true) = (TcbRef::from_cap(&cap), last) {
+            tcb::finalise(self, t);
+        }
+        ipc::finalise(self, cap, last);
+        match cap.cap_type() {
+            CapType::IrqHandler => irq::finalise(self, cap, last),
+            CapType::IoPort => ioport::finalise(cap, last),
+            _ => cleanup,
+        }
+    }
+
+    fn after_delete(&mut self, cleanup: Cap) {
+        self.k.after_delete(cleanup);
+        match cleanup.cap_type() {
+            CapType::IrqHandler => irq::after_delete(self, cleanup),
+            CapType::IoPort => ioport::after_delete(self, cleanup),
+            _ => {}
+        }
+    }
+
+    fn moved(&mut self, cap: Cap, from: SlotAddr, to: SlotAddr) {
+        self.k.moved(cap, from, to)
+    }
+
+    fn zero(&mut self, paddr: u64, len: u64) {
+        self.k.zero(paddr, len)
+    }
+
+    fn init_object(&mut self, cap: Cap) {
+        self.k.init_object(cap)
+    }
+
+    fn preempt(&mut self) -> Result<(), Preempted> {
+        self.k.preempt()
+    }
+}
+
+impl Tcbs for SmpTestKernel {
+    fn tcb_word(&self, t: TcbRef, offset: u64) -> u64 {
+        self.k.tcb_word(t, offset)
+    }
+
+    fn set_tcb_word(&mut self, t: TcbRef, offset: u64, value: u64) {
+        self.k.set_tcb_word(t, offset, value)
+    }
+}
+
+impl Scheduling for SmpTestKernel {
+    fn scheduler(&self) -> &Scheduler {
+        &self.scheds[self.here]
+    }
+
+    fn scheduler_mut(&mut self) -> &mut Scheduler {
+        &mut self.scheds[self.here]
+    }
+
+    fn core(&self) -> usize {
+        self.here
+    }
+
+    fn cores(&self) -> usize {
+        self.scheds.len()
+    }
+
+    fn scheduler_of(&self, core: usize) -> &Scheduler {
+        &self.scheds[core]
+    }
+
+    fn scheduler_of_mut(&mut self, core: usize) -> &mut Scheduler {
+        &mut self.scheds[core]
+    }
+
+    fn request_reschedule(&mut self, core: usize) {
+        assert_ne!(core, self.here, "a reschedule IPI to this core");
+        self.marked |= 1 << core;
+    }
+}
+
+/// [`IpcTestKernel`]'s hooks, and the stall.
+///
+/// [`IpcTestKernel`]: l4core::testing::IpcTestKernel
+impl Threads for SmpTestKernel {
+    fn cancel_ipc(&mut self, t: TcbRef) {
+        self.k.thread_events.push(ThreadEvent::CancelIpc(t));
+        ipc::cancel_ipc(self, t);
+    }
+
+    fn cancel_badged_sends(&mut self, ep: EpRef, badge: u64) {
+        self.k
+            .thread_events
+            .push(ThreadEvent::CancelBadgedSends { ep, badge });
+        ipc::cancel_badged_sends(self, ep, badge);
+    }
+
+    fn invoked_by_call(&self) -> bool {
+        syscall::invoked_by_call(self)
+    }
+
+    fn synic_pages(&self) -> [u64; 2] {
+        self.k.synic_pages()
+    }
+
+    fn set_current_fs_base(&mut self, value: u64) {
+        self.k.set_current_fs_base(value)
+    }
+
+    fn write_buffer_word(&mut self, paddr: u64, value: u64) {
+        self.k.write_buffer_word(paddr, value)
+    }
+
+    fn notification_word(&self, n: NtfnRef, offset: u64) -> u64 {
+        self.k.notification_word(n, offset)
+    }
+
+    fn set_notification_word(&mut self, n: NtfnRef, offset: u64, value: u64) {
+        self.k.set_notification_word(n, offset, value)
+    }
+
+    fn stall(&mut self, t: TcbRef) {
+        self.k.stalls.push(t);
+        let here = self.here;
+        for k in (0..self.scheds.len()).filter(|&k| k != here) {
+            if self.scheds[k].current() == Some(t) {
+                let given_up = sched::stall_current(self, k, self.stall_restart);
+                assert_eq!(given_up, Some(t), "core {k} gave up another thread");
+            }
+        }
+    }
+}
+
+impl IpcEnv for SmpTestKernel {
+    fn endpoint_word(&self, ep: EpRef, offset: u64) -> u64 {
+        assert!(offset < 1 << ENDPOINT_BITS && offset.is_multiple_of(8));
+        self.k.mem.read(ep.get() + offset)
+    }
+
+    fn set_endpoint_word(&mut self, ep: EpRef, offset: u64, value: u64) {
+        assert!(offset < 1 << ENDPOINT_BITS && offset.is_multiple_of(8));
+        self.k.mem.write(ep.get() + offset, value)
+    }
+
+    fn read_buffer_word(&self, paddr: u64) -> u64 {
+        self.k.mem.read(paddr)
+    }
+}
+
+impl PagingStore for SmpTestKernel {
+    fn entry(&self, table: u64, i: usize) -> u64 {
+        self.k.entry(table, i)
+    }
+
+    fn set_entry(&mut self, table: u64, i: usize, entry: u64) {
+        self.k.set_entry(table, i, entry)
+    }
+
+    fn backref(&self, table: u64, i: usize) -> u64 {
+        self.k.backref(table, i)
+    }
+
+    fn set_backref(&mut self, table: u64, i: usize, backref: u64) {
+        self.k.set_backref(table, i, backref)
+    }
+
+    fn flush(&mut self, flush: Flush) {
+        self.k.flush(flush)
+    }
+}
+
+impl Interrupts for SmpTestKernel {
+    fn irq_table(&self) -> &IrqTable {
+        self.k.irq_table()
+    }
+
+    fn irq_table_mut(&mut self) -> &mut IrqTable {
+        self.k.irq_table_mut()
+    }
+
+    fn routing(&self) -> &Routing {
+        self.k.routing()
+    }
+
+    fn irq_node(&self) -> SlotAddr {
+        self.k.irq_node()
+    }
+
+    fn irq_action(&mut self, action: irq::Action) -> bool {
+        self.k.irq_action(action)
+    }
+
+    fn apic_id(&self) -> u8 {
+        self.k.apic_id()
+    }
+
+    fn synic(&self) -> bool {
+        self.k.synic()
+    }
+
+    fn sint_action(&mut self, action: SintAction) {
+        self.k.sint_action(action)
+    }
+}
+
+impl Hypercalls for SmpTestKernel {
+    fn post_message(&mut self, call: PostMessage) -> u16 {
+        self.k.post_message(call)
+    }
+
+    fn signal_event(&mut self, call: SignalEvent) -> u16 {
+        self.k.signal_event(call)
+    }
+
+    fn eom(&mut self) {
+        self.k.eom()
+    }
+
+    fn vp_index(&mut self) -> u64 {
+        self.k.vp_index()
+    }
+}
+
+impl IoPorts for SmpTestKernel {
+    fn port_bitmap(&self) -> &PortBitmap {
+        self.k.port_bitmap()
+    }
+
+    fn port_bitmap_mut(&mut self) -> &mut PortBitmap {
+        self.k.port_bitmap_mut()
+    }
+
+    fn port_in(&mut self, access: PortAccess) -> u32 {
+        self.k.port_in(access)
+    }
+
+    fn port_out(&mut self, access: PortAccess, value: u32) {
+        self.k.port_out(access, value)
+    }
+}
+
+/// The kernel's action for a model action.
+pub fn kaction(a: SchedAction) -> sched::Action {
+    match a {
+        SchedAction::ResumeCurrent => sched::Action::ResumeCurrent,
+        SchedAction::ChooseNew => sched::Action::ChooseNew,
+        SchedAction::SwitchTo(t) => sched::Action::SwitchTo(tcb(t)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The world
+// ---------------------------------------------------------------------------
+
 /// An `l4core` kernel and the IPC model, side by side.
 pub struct World {
-    pub k: IpcTestKernel,
+    pub k: SmpTestKernel,
     pub m: Model,
     pub cfg: Config,
     /// Actions applied.
@@ -657,6 +1082,13 @@ pub struct World {
 
 impl World {
     pub fn new(cfg: &Config) -> World {
+        assert!((1..=MAX_CORES).contains(&cfg.cores), "{} cores", cfg.cores);
+        assert!(
+            cfg.affinity.iter().all(|&k| k < cfg.cores),
+            "affinities {:?} on {} cores",
+            cfg.affinity,
+            cfg.cores
+        );
         let k = World::kernel(cfg);
         let m = World::model(cfg);
         let w = World {
@@ -679,14 +1111,21 @@ impl World {
         regs
     }
 
-    /// The thread that runs first: the first at the highest priority.
-    fn first(cfg: &Config) -> Tid {
-        let max = *cfg.prios.iter().max().unwrap();
-        cfg.prios.iter().position(|&p| p == max).unwrap()
+    /// The threads of core `core`, in order.
+    fn threads_of(cfg: &Config, core: usize) -> Vec<Tid> {
+        (0..THREADS).filter(|&i| cfg.affinity[i] == core).collect()
     }
 
-    fn kernel(cfg: &Config) -> IpcTestKernel {
-        let mut k = IpcTestKernel::new(0, MEM_END);
+    /// The thread that runs first on core `core`: the first of its threads
+    /// at their highest priority; none if it has none.
+    fn first(cfg: &Config, core: usize) -> Option<Tid> {
+        let mine = World::threads_of(cfg, core);
+        let max = mine.iter().map(|&i| cfg.prios[i]).max()?;
+        mine.into_iter().find(|&i| cfg.prios[i] == max)
+    }
+
+    fn kernel(cfg: &Config) -> SmpTestKernel {
+        let mut k = SmpTestKernel::new(0, MEM_END, cfg.cores);
         let root = root_cap();
         cdt::insert_root(&mut k, rs(slot::ROOT), root);
         for i in 0..EPS {
@@ -729,10 +1168,13 @@ impl World {
                 cdt::insert_derived(&mut k, rs(from), ss(s), cap, false).unwrap();
             }
         }
-        let first = World::first(cfg);
         for i in 0..THREADS {
             let t = tcb(i);
+            // Each TCB is retyped on its thread's core, which `tcb::init`
+            // makes its affinity.
+            k.here = cfg.affinity[i];
             tcb::init(&mut k, t);
+            assert_eq!(k.affinity(t), cfg.affinity[i]);
             let (from, cspace) = match cfg.second_cspace[i] {
                 false => (rs(slot::ROOT), root),
                 true => (ss(second::OWN), second_cap()),
@@ -761,9 +1203,17 @@ impl World {
             k.set_fault_ep(t, cfg.fault_eps[i]);
             k.set_state(t, ThreadState::Running);
         }
-        k.sched.set_current(Some(tcb(first)));
-        for i in (0..THREADS).filter(|&i| i != first) {
-            sched::append(&mut k, tcb(i));
+        k.here = 0;
+        for core in 0..cfg.cores {
+            let Some(first) = World::first(cfg, core) else {
+                continue;
+            };
+            k.scheds[core].set_current(Some(tcb(first)));
+            for i in World::threads_of(cfg, core) {
+                if i != first {
+                    sched::append(&mut k, tcb(i));
+                }
+            }
         }
         k.events.clear();
         k.thread_events.clear();
@@ -858,14 +1308,22 @@ impl World {
                     words: [0; BUFFER_WORDS],
                     caller: MCap::Null,
                     bound: None,
+                    affinity: cfg.affinity[i],
                 }
             })
             .collect();
-        let first = World::first(cfg);
-        let mut queues: BTreeMap<u8, std::collections::VecDeque<Tid>> = BTreeMap::new();
-        for i in (0..THREADS).filter(|&i| i != first) {
-            queues.entry(cfg.prios[i]).or_default().push_back(i);
-        }
+        let cores = (0..cfg.cores)
+            .map(|core| {
+                let mut c = Core::idle();
+                c.current = World::first(cfg, core);
+                for i in World::threads_of(cfg, core) {
+                    if Some(i) != c.current {
+                        c.queues.entry(cfg.prios[i]).or_default().push_back(i);
+                    }
+                }
+                c
+            })
+            .collect();
         Model {
             threads,
             endpoints: vec![
@@ -885,9 +1343,10 @@ impl World {
                 NTFNS
             ],
             cnodes,
-            queues,
-            action: SchedAction::ResumeCurrent,
-            current: Some(first),
+            cores,
+            here: 0,
+            marked: Default::default(),
+            stall_restart: false,
             stats: Default::default(),
         }
     }
@@ -896,9 +1355,26 @@ impl World {
     // Steps
     // -----------------------------------------------------------------------
 
+    /// The core whose kernel entry `action` is (M11): a thread's own for
+    /// its system call or exception, core `k` for its tick or its
+    /// scheduling, core 0, where every device interrupt arrives, for an
+    /// interrupt and for the thread outside the world; none for a buffer
+    /// write, which enters no kernel.
+    pub fn core_of(&self, action: &Action) -> Option<usize> {
+        match *action {
+            Action::Syscall { t, .. } | Action::Exception { t, .. } => {
+                Some(self.m.threads[t].affinity)
+            }
+            Action::Tick { k } | Action::Schedule { k } => Some(k),
+            Action::ExternalResume { .. } | Action::Interrupt { .. } => Some(0),
+            Action::WriteBuffer { .. } => None,
+        }
+    }
+
     /// Whether `action` is one the world can take now: a system call or an
-    /// exception by a thread the scheduler may run, an external resume of
-    /// a stopped thread while idle.
+    /// exception by a thread its core's scheduler may run, a tick or a
+    /// schedule on a core that exists, an external resume while no core
+    /// runs a thread.
     pub fn allowed(&self, action: &Action) -> Result<(), String> {
         let eligible = self.m.eligible();
         match *action {
@@ -918,9 +1394,13 @@ impl World {
                     format!("vector {vector} is no user fault")
                 })
             }
-            Action::Tick => Ok(()),
+            Action::Tick { k } | Action::Schedule { k } => {
+                ensure(k < self.cfg.cores, || format!("no core {k}"))
+            }
             Action::ExternalResume { t } => {
-                ensure(self.m.current.is_none(), || "a thread is running".into())?;
+                ensure(self.m.cores.iter().all(|c| c.current.is_none()), || {
+                    "a thread is running".into()
+                })?;
                 ensure(self.m.threads[t].alive, || format!("thread {t} is dead"))
             }
             Action::Interrupt { n, .. } => ensure(n < NTFNS, || format!("no notification {n}")),
@@ -944,8 +1424,11 @@ impl World {
         self.allowed(action).map_err(ctx)?;
         let key = self.tally.is_some().then(|| self.tally_key(action));
         let named = self.named_slot(action);
-        let expected = koutcome(self.model_apply(action));
-        let got = self.kernel_apply(action, schedule, named).map_err(ctx)?;
+        let core = self.core_of(action);
+        let expected = koutcome(self.model_apply(action, core));
+        let got = self
+            .kernel_apply(action, schedule, named, core)
+            .map_err(ctx)?;
         ensure(got == expected, || {
             format!("the kernel returned {got:?}, the model {expected:?}")
         })
@@ -987,14 +1470,25 @@ impl World {
         self.m.lookup_slot(cnode, regs.r10, depth).ok()
     }
 
-    /// The model's side: atomic, then the scheduler.
-    fn model_apply(&mut self, action: &Action) -> crate::ipc::Outcome {
+    /// The model's side: atomic on `core`, then that core's scheduler.
+    fn model_apply(&mut self, action: &Action, core: Option<usize>) -> crate::ipc::Outcome {
         let m = &mut self.m;
+        if let Some(k) = core {
+            m.here = k;
+        }
+        m.stall_restart = matches!(
+            *action,
+            Action::Syscall {
+                stall_restart: true,
+                ..
+            }
+        );
         let out = match *action {
             Action::Syscall {
                 t,
                 entry,
                 ref words,
+                ..
             } => {
                 m.run(t);
                 enter_syscall(&mut m.threads[t].regs, entry.as_ref());
@@ -1015,8 +1509,12 @@ impl World {
                 enter_exception(&mut m.threads[t].regs, error);
                 m.exception(vector, error, cr2)
             }
-            Action::Tick => {
+            Action::Tick { .. } => {
                 m.tick();
+                crate::ipc::Outcome::Done
+            }
+            Action::Schedule { k } => {
+                m.marked.remove(&k);
                 crate::ipc::Outcome::Done
             }
             Action::ExternalResume { t } => {
@@ -1033,17 +1531,20 @@ impl World {
                         m.threads[t].words[i] = v;
                     }
                 }
-                crate::ipc::Outcome::Done
+                // No kernel entry, so no scheduling.
+                return crate::ipc::Outcome::Done;
             }
         };
         m.schedule();
         out
     }
 
-    /// Makes `t` the current thread, as the model's [`Model::run`] does.
+    /// Makes `t` the current thread of its core, which is the kernel's
+    /// [`SmpTestKernel::here`], as the model's [`Model::run`] does.
     fn kernel_run(&mut self, t: Tid) {
         let t = tcb(t);
-        let cur = self.k.sched.current();
+        assert_eq!(self.k.affinity(t), self.k.here);
+        let cur = self.k.scheduler().current();
         if cur == Some(t) {
             return;
         }
@@ -1053,24 +1554,37 @@ impl World {
             sched::append(&mut self.k, c);
         }
         sched::dequeue(&mut self.k, t);
-        self.k.sched.set_current(Some(t));
+        self.k.scheduler_mut().set_current(Some(t));
         tcb::activate(&mut self.k, t);
     }
 
-    /// The kernel's side: the entry, restarted until it completes, then the
-    /// scheduler and the chosen thread's activation. `named` is the slot
-    /// a CNode invocation names, if the action is one.
+    /// The kernel's side: the entry on `core`, restarted until it
+    /// completes, then that core's scheduler and the chosen thread's
+    /// activation. `named` is the slot a CNode invocation names, if the
+    /// action is one.
     fn kernel_apply(
         &mut self,
         action: &Action,
         schedule: &[u8],
         named: Option<CSlot>,
+        core: Option<usize>,
     ) -> Result<Outcome, String> {
+        if let Some(k) = core {
+            self.k.here = k;
+        }
+        self.k.stall_restart = matches!(
+            *action,
+            Action::Syscall {
+                stall_restart: true,
+                ..
+            }
+        );
         let out = match *action {
             Action::Syscall {
                 t,
                 entry,
                 ref words,
+                ..
             } => {
                 self.kernel_run(t);
                 let tr = tcb(t);
@@ -1097,8 +1611,12 @@ impl World {
                 self.k.set_regs(tr, &regs);
                 syscall::handle_exception(&mut self.k, vector, error, cr2)
             }
-            Action::Tick => {
+            Action::Tick { .. } => {
                 sched::tick(&mut self.k);
+                Outcome::Done
+            }
+            Action::Schedule { k } => {
+                self.k.marked &= !(1 << k);
                 Outcome::Done
             }
             Action::ExternalResume { t } => {
@@ -1115,7 +1633,7 @@ impl World {
                         self.k.mem.write(base + 8 * i as u64, v);
                     }
                 }
-                Outcome::Done
+                return Ok(Outcome::Done);
             }
         };
         if let Some(n) = sched::schedule(&mut self.k) {
@@ -1145,7 +1663,8 @@ impl World {
             self.check_midway()
                 .map_err(|e| format!("at preemption {attempts}: {e}"))?;
             self.k.preempt_in = schedule.get(attempts).map(|&n| n as u64);
-            if self.k.state(tr) == ThreadState::Restart && self.k.sched.current() == Some(tr) {
+            if self.k.state(tr) == ThreadState::Restart && self.k.scheduler().current() == Some(tr)
+            {
                 // The caller re-executes its `syscall` with its arguments.
                 tcb::activate(&mut self.k, tr);
                 let mut regs = self.k.regs(tr);
@@ -1197,11 +1716,13 @@ impl World {
     }
 
     /// At a preemption point: IPC's invariants over the threads that live
-    /// on (a TCB being deleted is half gone), and the scheduler's.
+    /// on (a TCB being deleted is half gone), and every core's scheduler's.
     fn check_midway(&self) -> Result<(), String> {
         ipc::check(&self.k, &self.live(), &World::eps())?;
         ipc::check_notifications(&self.k, &self.live(), &World::ntfns())?;
-        sched::check(&self.k, THREADS)?;
+        for k in 0..self.cfg.cores {
+            sched::check_core(&self.k, k, THREADS).map_err(|e| format!("core {k}: {e}"))?;
+        }
         Ok(())
     }
 
@@ -1237,12 +1758,12 @@ impl World {
         v
     }
 
-    /// The kernel's ready queues, by priority.
-    pub fn kernel_ready(&self) -> BTreeMap<u8, Vec<TcbRef>> {
+    /// Core `core`'s ready queues in the kernel, by priority.
+    pub fn kernel_ready(&self, core: usize) -> BTreeMap<u8, Vec<TcbRef>> {
         let mut m = BTreeMap::new();
         for p in 0..=255u8 {
             let mut v = Vec::new();
-            let mut cur = self.k.sched.head(p);
+            let mut cur = self.k.scheds[core].head(p);
             while let Some(t) = cur {
                 v.push(t);
                 if v.len() > THREADS {
@@ -1304,6 +1825,10 @@ impl World {
             ensure(kt == mt, || {
                 format!("thread {i}'s slice: kernel {kt}, model {mt}")
             })?;
+            let (ka, ma) = (self.k.affinity(t), th.affinity);
+            ensure(ka == ma, || {
+                format!("thread {i}'s affinity: kernel {ka}, model {ma}")
+            })?;
         }
         for (i, e) in m.endpoints.iter().enumerate() {
             let state = match e.dir {
@@ -1347,18 +1872,46 @@ impl World {
                 format!("notification {i}'s queue: kernel {kq:?}, model {mq:?}")
             })?;
         }
-        let (kc, mc) = (self.k.sched.current(), m.current.map(tcb));
-        ensure(kc == mc, || {
-            format!("current thread: kernel {kc:?}, model {mc:?}")
-        })?;
-        let kq = self.kernel_ready();
-        let mq: BTreeMap<u8, Vec<TcbRef>> = m
-            .queues
-            .iter()
-            .map(|(&p, q)| (p, q.iter().map(|&t| tcb(t)).collect()))
+        ensure(
+            self.k.scheds.len() == m.cores.len() && self.k.here == m.here,
+            || {
+                format!(
+                    "cores: kernel {} in core {}, model {} in core {}",
+                    self.k.scheds.len(),
+                    self.k.here,
+                    m.cores.len(),
+                    m.here
+                )
+            },
+        )?;
+        for (k, core) in m.cores.iter().enumerate() {
+            let (kc, mc) = (self.k.scheds[k].current(), core.current.map(tcb));
+            ensure(kc == mc, || {
+                format!("core {k}'s current thread: kernel {kc:?}, model {mc:?}")
+            })?;
+            let (ka, ma) = (self.k.scheds[k].action(), kaction(core.action));
+            ensure(ka == ma, || {
+                format!("core {k}'s action: kernel {ka:?}, model {ma:?}")
+            })?;
+            let kq = self.kernel_ready(k);
+            let mq: BTreeMap<u8, Vec<TcbRef>> = core
+                .queues
+                .iter()
+                .map(|(&p, q)| (p, q.iter().map(|&t| tcb(t)).collect()))
+                .collect();
+            ensure(kq == mq, || {
+                format!("core {k}'s ready queues: kernel {kq:?}, model {mq:?}")
+            })?;
+        }
+        let km: Vec<usize> = (0..m.cores.len())
+            .filter(|&k| self.k.marked >> k & 1 == 1)
             .collect();
-        ensure(kq == mq, || {
-            format!("ready queues: kernel {kq:?}, model {mq:?}")
+        let mm: Vec<usize> = m.marked.iter().copied().collect();
+        ensure(km == mm && self.k.marked >> m.cores.len() == 0, || {
+            format!(
+                "cores marked for a reschedule IPI: kernel {:#b}, model {mm:?}",
+                self.k.marked
+            )
         })?;
         for (n, cnode) in m.cnodes.iter().enumerate() {
             for (s, &c) in cnode.slots.iter().enumerate() {
@@ -1378,7 +1931,10 @@ impl World {
         }
         ipc::check(&self.k, &self.live(), &World::eps())?;
         ipc::check_notifications(&self.k, &self.live(), &World::ntfns())?;
-        sched::check_exit(&self.k, THREADS)?;
+        for k in 0..m.cores.len() {
+            sched::check_core(&self.k, k, THREADS).map_err(|e| format!("core {k}: {e}"))?;
+        }
+        sched::check_cores(&self.k, THREADS)?;
         m.check()?;
         Ok(())
     }
@@ -1435,7 +1991,8 @@ impl World {
                 format!("{name}{again} {target}")
             }
             Action::Exception { vector, .. } => format!("exception {vector}"),
-            Action::Tick => "tick".into(),
+            Action::Tick { .. } => "tick".into(),
+            Action::Schedule { .. } => "schedule".into(),
             Action::ExternalResume { .. } => "external resume".into(),
             Action::Interrupt { .. } => "interrupt".into(),
             Action::WriteBuffer { .. } => "buffer written".into(),

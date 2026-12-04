@@ -19,11 +19,14 @@
 //! reply capabilities, capability transfer, `CNode_SaveCaller`,
 //! `CNode_CancelBadgedSends`, fault delivery and the scheduler's part in
 //! them from `docs/design.md`, "IPC", "Notifications", "Faults" and
-//! "Scheduling", and `docs/abi.md`, "IPC and notifications";
-//! [`ipc_harness::World`] runs it beside `l4core`'s system-call dispatch
-//! and compares thread states, registers, IPC buffers, queues,
-//! notification words, bindings, reply capabilities, CSpace slots and the
-//! scheduler after every system call.
+//! "Scheduling", and `docs/abi.md`, "IPC and notifications"; from M11 also
+//! one scheduler per core, each thread's affinity, wake-ups for another
+//! core with their reschedule IPIs, stalls and `TCB_SetAffinity`, from
+//! `docs/design.md`, "Multi-core (M11)". [`ipc_harness::World`] runs it
+//! beside `l4core`'s system-call dispatch, on one to four cores, and
+//! compares thread states, registers, IPC buffers, queues, notification
+//! words, bindings, reply capabilities, CSpace slots and every core's
+//! scheduler after every kernel entry.
 
 pub mod harness;
 pub mod ipc;
