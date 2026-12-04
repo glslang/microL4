@@ -1,0 +1,22 @@
+# Boot step 11 (M11; docs/design.md, "Start-up") starts every processor the
+# MADT lists besides the BSP: INIT to all but itself, then for each AP the
+# data block, two start-up IPIs to the trampoline in low memory, `started`
+# and `ready`. Each AP sets up its own GDT, TSS, per-core area, MSRs, FP
+# state, PAT and CR4, and its local APIC with the timer at 100 Hz, then
+# waits for `go`, takes the lock and idles. Core 0 then idles too, while
+# each AP takes timer ticks on its own local APIC.
+cmdline: test=smp
+smp: 4
+exit: success
+expect: microL4 kernel
+expect: smp: trampoline at
+expect: smp: core 1: APIC ID 1 ready
+expect: smp: core 2: APIC ID 2 ready
+expect: smp: core 3: APIC ID 3 ready
+expect: smp: 4 cores running; the MADT lists 4 enabled processors
+expect: smp: test: 4 cores, 4 expected
+expect: smp: core 1, APIC ID 1:
+expect: smp: core 2, APIC ID 2:
+expect: smp: core 3, APIC ID 3:
+expect: smp: every AP started and takes timer ticks
+expect: TEST PASS

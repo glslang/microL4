@@ -228,12 +228,7 @@ pub fn init(boot: &'static BootState, window: &DeviceWindow) {
     };
     let pml4 = KernelTables::table_phys(tables_phys, PML4);
 
-    // PCID stays off and the kernel switches FS and GS bases itself
-    // (`docs/design.md`, CPU features; ADR 0015), whatever the firmware left.
-    let mut cr4 = (cpu::read_cr4() | CR4_SMEP | CR4_SMAP | CR4_PGE) & !(CR4_PCIDE | CR4_FSGSBASE);
-    if cpu::cpuid_features().has(Feature::Umip) {
-        cr4 |= CR4_UMIP;
-    }
+    let cr4 = paging_cr4();
     // SAFETY: `check_cpu` found SMEP, SMAP and PGE, and UMIP is set only
     // when CPUID reports it. No page the kernel uses is user-accessible in
     // the loader's tables or in its own, so SMEP and SMAP stop nothing it
@@ -270,6 +265,47 @@ pub fn init(boot: &'static BootState, window: &DeviceWindow) {
         summary.direct_uc,
         summary.alias_pts
     );
+}
+
+/// CR4 as the kernel's tables need it: SMEP, SMAP, PGE and, if the CPU
+/// has it, UMIP set; PCIDE and FSGSBASE clear. PCID stays off and the
+/// kernel switches FS and GS bases itself (`docs/design.md`, CPU features;
+/// ADR 0015), whatever the firmware left.
+fn paging_cr4() -> u64 {
+    let mut cr4 = (cpu::read_cr4() | CR4_SMEP | CR4_SMAP | CR4_PGE) & !(CR4_PCIDE | CR4_FSGSBASE);
+    if cpu::cpuid_features().has(Feature::Umip) {
+        cr4 |= CR4_UMIP;
+    }
+    cr4
+}
+
+/// Step 4's part on an AP (M11, boot step 11), which prints nothing: the
+/// AP entry has loaded the kernel PML4. Checks EFER.NXE and CR0.WP, which
+/// the trampoline set; writes the BSP's PAT; sets CR4 as [`init`] does;
+/// and loads the kernel PML4 again, which records it as the core's and,
+/// with PGE now set, drops every translation the trampoline left.
+pub fn init_ap() {
+    assert!(cpu::read_msr(cpu::IA32_EFER) & EFER_NXE != 0, "EFER.NXE");
+    assert!(cpu::read_cr0() & CR0_WP != 0, "CR0.WP");
+    // SAFETY: the CPU has PAT (the AP's CPU check). Nothing is mapped with
+    // a PAT index whose type this changes but the device window, which the
+    // kernel PML4 already maps as the BSP's PAT reads it, and which this
+    // core has not touched yet.
+    unsafe { cpu::write_msr(vspace::IA32_PAT, vspace::PAT_MSR) };
+    let cr4 = paging_cr4();
+    // SAFETY: as in `init`: the AP's CPU check found SMEP, SMAP and PGE,
+    // UMIP only if CPUID reports it, and no kernel page is user-accessible.
+    unsafe { cpu::write_cr4(cr4) };
+    let (kernel, _) = kernel_pml4();
+    // SAFETY: the kernel PML4 is the one the AP entry loaded, which maps
+    // everything the kernel uses; the reload changes no mapping.
+    unsafe { write_cr3(kernel) };
+}
+
+/// The kernel PML4's physical address and its entries, for the
+/// trampoline's PML4 (M11, boot step 11).
+pub fn kernel_pml4_for_aps() -> (u64, &'static Table) {
+    kernel_pml4()
 }
 
 /// The direct-map address of word `i` of the paging structure at physical

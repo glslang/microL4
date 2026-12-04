@@ -52,6 +52,7 @@ pub use hyperv::{hypercalls_enabled, set_up_synic};
 pub use objects::for_each_tcb;
 pub use objects::{Objects, bootinfo_frames};
 pub use rootimage::take_rootimage;
+pub use smp::{go, start_cores};
 pub use thread::exit_to_scheduled;
 #[cfg_attr(
     not(feature = "selftest"),
@@ -75,6 +76,8 @@ pub use paging::{
 pub use redteam_vectors::{test_redteam_vector, test_redteam_vectors};
 #[cfg(feature = "selftest")]
 pub use ring3::test_ring3;
+#[cfg(feature = "selftest")]
+pub use smp::test_smp;
 #[cfg(feature = "selftest")]
 pub use timer::start_ticks_test;
 #[cfg(feature = "selftest")]

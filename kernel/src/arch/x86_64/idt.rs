@@ -24,6 +24,12 @@ pub fn build() -> &'static Idt {
     IDT.init(Idt(gates))
 }
 
+/// The IDT [`build`] made, which every core loads (M11: the APs share the
+/// BSP's).
+pub fn shared() -> &'static Idt {
+    IDT.get().expect("the IDT is built in boot step 3")
+}
+
 /// Loads `idt`. The GDT and the TSS its IST gates use must be loaded.
 pub fn load(idt: &'static Idt) {
     let pointer = DescriptorPointer {

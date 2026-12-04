@@ -16,7 +16,8 @@ use l4core::boot::{
     self as l4boot, BootInput, BootPlan, FramebufferStatus, RootNeeds, UntypedSummary,
 };
 use l4core::bootinfo::{
-    BootInfo, CAP_INIT_CNODE, CAP_INIT_IPC_BUFFER, CAP_INIT_TCB, CAP_INIT_VSPACE, InterruptInfo,
+    BOOTINFO_SIZE, BootInfo, CAP_INIT_CNODE, CAP_INIT_IPC_BUFFER, CAP_INIT_TCB, CAP_INIT_VSPACE,
+    InterruptInfo,
 };
 use l4core::cap::{Cap, TCB_SLOT_CSPACE, TCB_SLOT_IPC_BUFFER, TCB_SLOT_REPLY, TCB_SLOT_VSPACE};
 use l4core::handoff::{Handoff, MemoryRegion};
@@ -156,13 +157,14 @@ static ROOT: StaticCell<RootSpace> = StaticCell::new();
 ///
 /// No untyped can be used before the root task runs, so making them before
 /// step 8 unmaps `.rootimage` is safe. Returns what was made and BootInfo,
-/// which the caller must not keep once the root task can run. Runs once,
+/// which the caller must not keep once the root task can run; step 11
+/// writes its `cores` (M11). Runs once,
 /// after `arch::init`; panics with the reason if the root image or the
 /// plan is refused.
 pub fn make_root_space(
     boot: &'static BootState,
     facts: &'static BootFacts,
-) -> (&'static RootSpace, &'static BootInfo) {
+) -> (&'static RootSpace, &'static mut BootInfo) {
     let h = &boot.handoff;
     let section = arch::take_rootimage();
     let rootimage = section.phys(h.kernel_phys_base);
@@ -224,7 +226,6 @@ pub fn make_root_space(
             Ok(r) => r,
             Err(e) => panic!("BootInfo: {e}"),
         };
-        let bi: &'static BootInfo = bi;
         // Step 7.
         l4boot::write_root_cnode(&mut k, &plan, &slots, bi.untyped());
         // Step 8: the VSpace, then the image's bytes.
@@ -320,6 +321,36 @@ pub fn make_root_space(
         image_pages: hash.1,
     });
     (root, bi)
+}
+
+/// Boot step 11 (M11; `docs/design.md`, "Start-up"): starts the APs
+/// through a trampoline in free low memory that touches neither the
+/// kernel image, nor the handoff block at `handoff_phys`, nor BootInfo,
+/// then writes BootInfo's `cores`. Returns BootInfo, now read-only.
+pub fn start_cores(
+    boot: &'static BootState,
+    facts: &'static BootFacts,
+    root: &RootSpace,
+    handoff_phys: u64,
+    bi: &'static mut BootInfo,
+) -> &'static BootInfo {
+    let bootinfo = root.plan.layout.bootinfo;
+    let avoid = [
+        Span {
+            start: facts.kernel_image.start,
+            end: facts.kernel_image.end,
+        },
+        Span {
+            start: handoff_phys,
+            end: handoff_phys + core::mem::size_of::<Handoff>() as u64,
+        },
+        Span {
+            start: bootinfo,
+            end: bootinfo + BOOTINFO_SIZE as u64,
+        },
+    ];
+    bi.cores = arch::start_cores(boot.memory_map(), &avoid);
+    bi
 }
 
 /// The BootInfo summary: the boot region, the untyped, the framebuffer's

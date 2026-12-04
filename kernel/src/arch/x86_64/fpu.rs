@@ -48,11 +48,32 @@ static OWNER: [AtomicU64; MAX_CORES] = [const { AtomicU64::new(0) }; MAX_CORES];
 /// cannot hold x87 and SSE in the TCB's reserve. `check_cpu` has already
 /// refused a CPU without XSAVE.
 pub fn init() {
+    let (supported, size) = match set_up() {
+        Ok(found) => found,
+        Err(e) => panic!("{e}"),
+    };
+    kprintln!(
+        "fpu: XCR0 {:#x} of {supported:#x} supported, XSAVE area {size} bytes of the TCB's {}",
+        xgetbv(),
+        tcb::XSAVE_SIZE
+    );
+}
+
+/// [`init`] on an AP (M11, boot step 11), which prints nothing; `false`
+/// if the AP's XSAVE cannot hold x87 and SSE in the TCB's reserve, as the
+/// BSP's can.
+pub fn init_ap() -> bool {
+    set_up().is_ok()
+}
+
+/// Sets this core's x87 and SSE control state; returns the XSAVE features
+/// CPUID reports and the area size for XCR0. Refuses, before any write,
+/// a CPU without x87 and SSE in XSAVE; after XCR0, one whose area does not
+/// fit the TCB's reserve.
+fn set_up() -> Result<(u64, u32), fpu::XsaveError> {
     let (eax, _, _, edx) = cpu::cpuid_count(0xD, 0);
     let supported = u64::from(edx) << 32 | u64::from(eax);
-    if let Err(e) = fpu::check_supported(supported) {
-        panic!("{e}");
-    }
+    fpu::check_supported(supported)?;
     let cr0 = (cpu::read_cr0() & !(CR0_EM | CR0_TS | CR0_AM)) | CR0_MP | CR0_NE;
     // SAFETY: EM, TS, MP and NE only change how x87 and SSE instructions
     // and their errors behave, and the kernel executes none; AM only
@@ -70,15 +91,9 @@ pub fn init() {
     unsafe { xsetbv(XCR0) };
     // EBX is the area size for the components XCR0 now enables.
     let (_, size, _, _) = cpu::cpuid_count(0xD, 0);
-    if let Err(e) = fpu::check_size(size) {
-        panic!("{e}");
-    }
+    fpu::check_size(size)?;
     check_control_state();
-    kprintln!(
-        "fpu: XCR0 {:#x} of {supported:#x} supported, XSAVE area {size} bytes of the TCB's {}",
-        xgetbv(),
-        tcb::XSAVE_SIZE
-    );
+    Ok((supported, size))
 }
 
 /// Panics unless CR0, CR4 and XCR0 read back as [`init`] set them

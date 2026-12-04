@@ -156,6 +156,14 @@ pub fn init(hv: &'static hyperv::Info, hpet: Option<Hpet>) -> &'static Calibrati
     &clock.calibration
 }
 
+/// Starts this AP's periodic timer at 100 Hz with the BSP's calibrated
+/// count (M11, boot step 11), printing nothing: every core's local APIC
+/// timer runs from the same bus clock.
+pub fn start_ap() {
+    let clock = CLOCK.get().expect("the BSP calibrated the timer in step 5");
+    apic::timer_start_periodic(clock.calibration.initial_count);
+}
+
 /// How far `measured` is from `expected`, in parts per million.
 fn ppm(measured: u64, expected: u64) -> i128 {
     if expected == 0 {
