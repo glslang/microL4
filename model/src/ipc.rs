@@ -1676,7 +1676,7 @@ impl Model {
                     self.stats.unbinds += 1;
                     Ok(0)
                 }
-                0x20..=0x2D => unmodeled("TCB"),
+                0x20..=0x2E => unmodeled("TCB"),
                 _ => Err(SyscallError::IllegalOperation),
             },
             MCap::CNode { .. } => match label {

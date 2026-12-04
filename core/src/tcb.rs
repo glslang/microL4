@@ -38,7 +38,7 @@ pub const SLOTS_OFFSET: u64 = 0;
 pub const REGS_OFFSET: u64 = SLOTS_OFFSET + TCB_SLOTS * SLOT_SIZE;
 /// The scalars: state and blocking data, priority, MCP, time slice, queue
 /// and IPC links, pending fault, fault endpoint, IPC buffer, bound
-/// notification ([`field`]). At most 256 bytes.
+/// notification, affinity ([`field`]). At most 256 bytes.
 pub const SCALARS_OFFSET: u64 = REGS_OFFSET + REGS_WORDS as u64 * 8;
 /// Debug builds only: the two links of the list `DebugDumpScheduler` walks.
 pub const DEBUG_OFFSET: u64 = 608;
@@ -88,12 +88,16 @@ pub mod field {
     pub const IPC_BUFFER: u64 = FAULT_EP + 8;
     /// The bound notification's physical address; 0 for none.
     pub const BOUND_NOTIFICATION: u64 = IPC_BUFFER + 8;
+    /// From M11, the core the thread runs on: queued only in that core's
+    /// ready queues, and current only there (`docs/design.md`, "Per-core
+    /// scheduling and affinity"). Below the number of cores.
+    pub const AFFINITY: u64 = BOUND_NOTIFICATION + 8;
     /// The first byte past the scalars.
-    pub const END: u64 = BOUND_NOTIFICATION + 8;
+    pub const END: u64 = AFFINITY + 8;
 }
 
 const _: () = assert!(field::END <= DEBUG_OFFSET);
-const _: () = assert!(field::END - SCALARS_OFFSET == 21 * 8);
+const _: () = assert!(field::END - SCALARS_OFFSET == 22 * 8);
 const _: () = assert!(field::FAULT_EP == field::FAULT + 7 * 8);
 
 /// A TCB, named by its physical address: non-zero and 2 KiB aligned. Made
@@ -547,6 +551,16 @@ pub trait Tcbs {
     fn set_bound_notification(&mut self, t: TcbRef, ntfn: Option<NtfnRef>) {
         self.set_tcb_word(t, field::BOUND_NOTIFICATION, ntfn.map_or(0, NtfnRef::get));
     }
+
+    /// The core the thread runs on (M11).
+    fn affinity(&self, t: TcbRef) -> usize {
+        self.tcb_word(t, field::AFFINITY) as usize
+    }
+
+    /// Sets the core the thread runs on. Raw: see [`sched::set_affinity`].
+    fn set_affinity(&mut self, t: TcbRef, core: usize) {
+        self.set_tcb_word(t, field::AFFINITY, core as u64);
+    }
 }
 
 /// What the TCB invocations, the CNode methods and thread operations need
@@ -601,6 +615,21 @@ pub trait Threads: Kernel + Scheduling {
 
     /// Overwrites the word at byte `offset` of notification `n`.
     fn set_notification_word(&mut self, n: NtfnRef, offset: u64, value: u64);
+
+    /// From M11, makes every core hold nothing of `t` before the caller
+    /// reads or changes it (`docs/design.md`, "Stall"; seL4
+    /// `remoteTCBStall`). If another core runs `t`, that core saves `t`'s
+    /// registers into its TCB, gives it up with
+    /// [`sched::stall_current`], and loads the kernel PML4. Any core, this
+    /// one included, whose registers hold `t`'s FP state or FS and GS bases
+    /// saves them into the TCB and holds them no longer. Every TCB
+    /// invocation calls it on each TCB it names, as do [`suspend`] and
+    /// [`finalise`]. With one core nothing holds a thread that is not
+    /// current but this core, which keeps it until it runs another thread,
+    /// so the default does nothing.
+    fn stall(&mut self, t: TcbRef) {
+        let _ = t;
+    }
 }
 
 /// Words in an IPC buffer: `tag`, `msg[0..120]`, `user_data`,
@@ -610,13 +639,17 @@ pub const IPC_BUFFER_WORDS: usize = 128;
 pub const IPC_BUFFER_SIZE: u64 = IPC_BUFFER_WORDS as u64 * 8;
 
 /// Writes the non-zero fields of a TCB that `Untyped_Retype` just zeroed
-/// (`docs/design.md`, "Creation and configuration"): a full time slice and
-/// `rflags` = `0x202`. The rest reads as zero: `Inactive`, priority and MCP
-/// 0, `exit` `Iret`, no links, no fault, `fault_ep` 0, no IPC buffer, no
-/// bound notification. The kernel calls it from its `init_object` hook,
-/// beside copying the FP template; retype puts the reply master in slot 3.
-pub fn init<T: Tcbs + ?Sized>(e: &mut T, t: TcbRef) {
+/// (`docs/design.md`, "Creation and configuration"): a full time slice,
+/// `rflags` = `0x202` and, from M11, the affinity of the core that retypes
+/// it (seL4 sets `tcbAffinity` to `getCurrentCPUIndex()`). The rest reads
+/// as zero: `Inactive`, priority and MCP 0, `exit` `Iret`, no links, no
+/// fault, `fault_ep` 0, no IPC buffer, no bound notification. The kernel
+/// calls it from its `init_object` hook, beside copying the FP template;
+/// retype puts the reply master in slot 3.
+pub fn init<T: Scheduling + ?Sized>(e: &mut T, t: TcbRef) {
     e.set_time_slice(t, TIME_SLICE_TICKS);
+    let core = e.core();
+    e.set_affinity(t, core);
     e.set_tcb_word(
         t,
         REGS_OFFSET + core::mem::offset_of!(Regs, rflags) as u64,
@@ -648,6 +681,7 @@ pub fn init_root<T: Tcbs + ?Sized>(e: &mut T, t: TcbRef, entry: u64, bootinfo: u
 /// thread another is chosen. A bound notification stays bound (seL4
 /// `suspend`). TCB finalisation calls it through [`finalise`].
 pub fn suspend<E: Threads + ?Sized>(e: &mut E, t: TcbRef) {
+    e.stall(t);
     e.cancel_ipc(t);
     if e.state(t) == ThreadState::Running {
         let mut regs = e.regs(t);
@@ -664,6 +698,7 @@ pub fn suspend<E: Threads + ?Sized>(e: &mut E, t: TcbRef) {
 /// hook then drops its FP and FS and GS base ownership and its place in
 /// the debug list; core then deletes its five slots.
 pub fn finalise<E: Threads + ?Sized>(e: &mut E, t: TcbRef) {
+    e.stall(t);
     crate::ipc::unbind_notification(e, t);
     suspend(e, t);
 }

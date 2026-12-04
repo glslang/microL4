@@ -172,6 +172,7 @@ impl World {
         let mem = self.k.mem.clone();
         let sched = self.k.sched.clone();
         let (events, thread_events) = (self.k.events.len(), self.k.thread_events.len());
+        let stalls = self.k.stalls.len();
         assert_eq!(
             self.call(tcb, label, mrs, extra),
             Err(InvokeError::Error(err)),
@@ -181,6 +182,11 @@ impl World {
         assert_eq!(self.k.sched, sched);
         assert_eq!(self.k.events.len(), events);
         assert_eq!(self.k.thread_events.len(), thread_events);
+        assert_eq!(
+            self.k.stalls.len(),
+            stalls,
+            "a failed call stalled a thread"
+        );
     }
 
     /// Puts `cap` in root slot `i` as a root with the given node.
@@ -227,6 +233,7 @@ fn scalars_fit_and_do_not_overlap() {
         field::FAULT_EP,
         field::IPC_BUFFER,
         field::BOUND_NOTIFICATION,
+        field::AFFINITY,
         field::END,
     ];
     assert_eq!(fields[0], SCALARS_OFFSET);
@@ -272,6 +279,7 @@ fn every_field_reads_back_alone() {
     w.k.set_fault_ep(b, 0xF00D);
     w.k.set_ipc_buffer(b, 0x7000_0400);
     w.k.set_bound_notification(b, Some(ntfn));
+    w.k.set_affinity(b, 7);
     assert_eq!(w.k.state(b), state);
     assert_eq!(
         (w.k.priority(b), w.k.mcp(b), w.k.time_slice(b)),
@@ -283,6 +291,7 @@ fn every_field_reads_back_alone() {
     assert_eq!(w.k.fault(b), Some(fault));
     assert_eq!((w.k.fault_ep(b), w.k.ipc_buffer(b)), (0xF00D, 0x7000_0400));
     assert_eq!(w.k.bound_notification(b), Some(ntfn));
+    assert_eq!(w.k.affinity(b), 7);
     // Nothing outside B's scalars changed: B's registers, slots and XSAVE
     // area, and every other TCB.
     for a in (0..MEM_END).step_by(8) {
@@ -452,7 +461,7 @@ fn buffer_words_need_a_frame_with_the_rights() {
 #[test]
 fn labels_outside_the_tcb_methods_are_illegal_before_any_length_check() {
     let mut w = World::new();
-    for l in [0, 0x01, 0x10, 0x1F, 0x2E, 0x3F, 0x40, u64::MAX] {
+    for l in [0, 0x01, 0x10, 0x1F, 0x2F, 0x3F, 0x40, u64::MAX] {
         w.fails(S_B, l, &[], &[], ILLEGAL);
         w.fails(S_B, l, &[0; 8], &[S_EP, S_EP, S_EP], ILLEGAL);
     }
@@ -1458,4 +1467,78 @@ fn the_invocation_dispatch_reaches_the_tcb_decoder() {
         Err(InvokeError::Error(SyscallError::InvalidCapability(0)))
     );
     assert_eq!(w.k.state(t(TD)), ThreadState::Inactive);
+}
+
+// ---------------------------------------------------------------------------
+// M11: affinity and stalls
+// ---------------------------------------------------------------------------
+
+#[test]
+fn set_affinity_errors_in_order() {
+    let mut w = World::new();
+    w.fails(S_B, label::SET_AFFINITY, &[], &[], TRUNCATED);
+    // With one core only core 0 is in range; the whole word is compared.
+    for core in [1, 2, 8, 1 << 32, u64::MAX] {
+        w.fails(S_B, label::SET_AFFINITY, &[core], &[], range(0, 0));
+    }
+}
+
+#[test]
+fn set_affinity_on_one_core_keeps_a_thread_where_it_is() {
+    let mut w = World::new();
+    w.ok(S_B, label::RESUME, &[], &[]);
+    w.ok(S_B, label::SET_AFFINITY, &[0], &[]);
+    assert_eq!(w.k.affinity(t(TB)), 0);
+    assert!(w.k.state(t(TB)).is_runnable());
+    // The caller moving itself to its own core yields.
+    w.ok(S_A, label::SET_AFFINITY, &[0], &[]);
+    assert_eq!(w.k.sched.action(), Action::ChooseNew);
+    assert!(w.k.queued(t(TA)));
+    crate::sched::check(&w.k, 4).unwrap();
+}
+
+#[test]
+fn every_tcb_invocation_stalls_the_tcbs_it_names_before_it_acts() {
+    let mut w = World::new();
+    let expect = |w: &mut World, tcbs: &[u64]| {
+        let got: Vec<u64> = w.k.stalls.drain(..).map(TcbRef::get).collect();
+        assert_eq!(got, tcbs);
+    };
+    w.ok(S_B, label::WRITE_REGISTERS, &[0, 0], &[]);
+    expect(&mut w, &[TB]);
+    w.call(S_B, label::READ_REGISTERS, &[0, 1], &[]).unwrap();
+    expect(&mut w, &[TB]);
+    // CopyRegisters stalls the destination, then the source; suspending
+    // the source stalls it again, at no cost.
+    w.ok(S_B, label::COPY_REGISTERS, &[1], &[S_C]);
+    expect(&mut w, &[TB, TC, TC]);
+    // A priority setter's authority is only read for its MCP.
+    w.ok(S_B, label::SET_PRIORITY, &[5], &[S_A]);
+    expect(&mut w, &[TB]);
+    w.ok(S_B, label::SET_MC_PRIORITY, &[5], &[S_A]);
+    expect(&mut w, &[TB]);
+    w.ok(S_B, label::SET_SCHED_PARAMS, &[5, 5], &[S_A]);
+    expect(&mut w, &[TB]);
+    w.configure(S_B);
+    expect(&mut w, &[TB]);
+    w.ok(S_B, label::SET_SPACE, &[0, 0], &[S_X, S_P]);
+    expect(&mut w, &[TB]);
+    w.ok(S_B, label::SET_IPC_BUFFER, &[0], &[]);
+    expect(&mut w, &[TB]);
+    w.ok(S_B, label::RESUME, &[], &[]);
+    expect(&mut w, &[TB]);
+    w.ok(S_B, label::SUSPEND, &[], &[]);
+    expect(&mut w, &[TB, TB]);
+    w.ok(S_B, label::SET_TLS_BASE, &[0], &[]);
+    expect(&mut w, &[TB]);
+    w.ok(S_B, label::SET_AFFINITY, &[0], &[]);
+    expect(&mut w, &[TB]);
+    put_ntfn(&mut w, 0, 0, RW);
+    w.ok(S_B, label::BIND_NOTIFICATION, &[], &[S_NT]);
+    expect(&mut w, &[TB]);
+    w.ok(S_B, label::UNBIND_NOTIFICATION, &[], &[]);
+    expect(&mut w, &[TB]);
+    // Finalisation stalls before it unbinds, and suspend again.
+    finalise(&mut w.k, t(TC));
+    expect(&mut w, &[TC, TC]);
 }
