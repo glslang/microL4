@@ -1,11 +1,13 @@
 # M11, the red team's late AP (docs/design.md, "Start-up", step 3.3): an
 # AP that never set `started` may still start from a STARTUP IPI its INIT
 # left pending, and must not take the next processor's number or stack.
-# test=smp-late makes boot step 11 give up on the first AP at once, send
-# it INIT and then a STARTUP IPI. The BSP starts no more processors, so one
-# core runs, not two: with three processors, giving the late AP's number
-# to the next would show as a second core. The late AP runs on its own
-# block, finds at `go` that its number is past the cores, and halts.
+# test=smp-late makes boot step 11 give up on the first AP at once, before
+# its two STARTUP IPIs, send it INIT and then one STARTUP IPI, which starts
+# it exactly once (the INIT to all parked it). The BSP starts no more
+# processors, so one core runs, not two: with three processors, giving
+# the late AP's number to the next would show as a second core. The late
+# AP runs on its own block, finds at `go` that its number is past the
+# cores, and halts.
 cmdline: test=smp-late
 smp: 3
 exit: success

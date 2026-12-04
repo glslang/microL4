@@ -8923,8 +8923,9 @@ decision of the kernel's depends on two reads agreeing.
 - Scenarios. xtask gains an `smp: <n>` key. Every scenario runs with
   `smp: 2` unless it says otherwise, so a second core idles and ticks
   beside every earlier test. The kernel test `smp` checks that every AP
-  starts and ticks, and sends 3,000 remote calls to every AP, each of
-  which must serve them all, in its spin loop or its `0xF0` entry. The
+  starts and ticks, and sends 3,000 remote calls to every AP: each must
+  serve the first 1,500 in its `0xF0` entry while it idles, and the rest
+  in the lock's spin loop, where a reschedule IPI has sent it. The
   root-task tests `smp-parallel`, `smp-ipc`,
   `smp-shootdown`, `smp-stall`, `smp-fpu` and `smp-fuzz` run with
   `smp: 4`. `smp-fuzz` runs M10's fuzzer as four worlds, one a core, whose

@@ -744,10 +744,10 @@ pub fn start_cores(map: &[MemoryRegion], avoid: &[Span]) -> u32 {
         // The page is in memory before the start-up IPIs.
         fence(Ordering::SeqCst);
         let sipi = a::icr_startup(p.apic_id, t.base()).expect("the trampoline is below 0xa0000");
-        apic::send_ipi(sipi);
-        delay(200);
-        apic::send_ipi(sipi);
-        let set = |offset: usize| flag(field(offset)).load(Ordering::Acquire) != 0;
+        // `test=smp-late`'s AP gets no STARTUP IPI before its INIT: the
+        // INIT to all has parked it, so it runs the trampoline once, from
+        // the one sent after its INIT below, and never claims a core's
+        // tables twice.
         #[cfg(feature = "selftest")]
         let forced = i == 0 && LATE_TEST.load(Ordering::Relaxed);
         #[cfg(not(feature = "selftest"))]
@@ -755,6 +755,12 @@ pub fn start_cores(map: &[MemoryRegion], avoid: &[Span]) -> u32 {
             let _ = i;
             false
         };
+        if !forced {
+            apic::send_ipi(sipi);
+            delay(200);
+            apic::send_ipi(sipi);
+        }
+        let set = |offset: usize| flag(field(offset)).load(Ordering::Acquire) != 0;
         let outcome = if forced || !wait_for(100_000, || set(trampoline::STARTED)) {
             Started::Silent
         } else if !wait_for(100_000, || {
@@ -880,10 +886,11 @@ extern "C" fn ap_start(block: u64) -> ! {
 /// `test=smp` (M11): every processor the MADT lists started as a core,
 /// every AP serves remote calls, and each AP takes timer ticks. Core 0
 /// idles; on its fifth tick, holding the lock, it sends
-/// [`SMP_TEST_CALLS`] remote calls to every AP, which serves each in its
-/// `0xF0` entry while it idles, or in the lock's spin loop once its own
-/// timer has fired. Then core 0 idles again while the APs tick; after 50
-/// more of its own ticks it checks each AP's count.
+/// [`SMP_TEST_CALLS`] remote calls to every AP, which serves the first
+/// half in its `0xF0` entry while it idles, and the second in the lock's
+/// spin loop, which a reschedule IPI has sent it to ([`smp_test_calls`]).
+/// Then core 0 idles again while the APs tick; after 50 more of its own
+/// ticks it checks each AP's count.
 #[cfg(feature = "selftest")]
 pub fn test_smp() -> ! {
     let n = cores();
@@ -935,8 +942,8 @@ fn smp_late_tick(n: u64) {
     super::exit(super::ExitCode::Failure)
 }
 
-/// The remote calls `test=smp` sends every AP: enough that the APs' timers
-/// fire meanwhile, so that each serves calls in the spin loop too.
+/// The remote calls `test=smp` sends every AP: half while it idles, half
+/// while it waits for the lock.
 #[cfg(feature = "selftest")]
 const SMP_TEST_CALLS: u64 = 3000;
 
@@ -955,9 +962,19 @@ fn record_smp_test_start() {
     }
 }
 
-/// `test=smp`'s remote calls, from core 0's tick hook under the lock.
+/// `test=smp`'s remote calls, from core 0's tick hook under the lock. The
+/// first half go to the APs while they idle, so each serves them in its
+/// `0xF0` entry: an idle AP's timer tick takes no lock (`irq::idle_tick`),
+/// and nothing else sends it an interrupt. Then a reschedule IPI takes each
+/// AP from the idle loop to the lock, where it waits behind core 0, and
+/// once every AP has its ticket the second half go out, so each serves
+/// them in the lock's spin loop with interrupts off. Each AP must have
+/// served exactly the first half in the entry and the second in the spin
+/// loop. Once core 0 lets go of the lock, each AP takes it in turn, finds
+/// nothing to run and idles again.
 #[cfg(feature = "selftest")]
 fn smp_test_calls() {
+    const LOCK_WAIT_US: u64 = 100_000;
     let mut aps = CoreMask::first(cores());
     aps.clear(0);
     let calls = [
@@ -965,14 +982,35 @@ fn smp_test_calls() {
         RemoteCall::Flush(l4core::vspace::Flush::Page(0)),
         RemoteCall::Unload(0),
     ];
+    let idle = SMP_TEST_CALLS / 2;
+    let waiting = SMP_TEST_CALLS - idle;
+    let mut sent = calls.iter().cycle().take(SMP_TEST_CALLS as usize);
     let start = cpu::rdtsc();
-    for c in calls.iter().cycle().take(SMP_TEST_CALLS as usize) {
+    for c in sent.by_ref().take(idle as usize) {
+        remote_call(*c, aps);
+    }
+    for k in aps.iter() {
+        apic::send_fixed(apic_id(k), RESCHEDULE_VECTOR);
+    }
+    // Core 0's ticket and one per AP.
+    let tickets = 1 + aps.len() as u32;
+    let queued = || {
+        let next = LOCK.next.load(Ordering::Relaxed);
+        next.wrapping_sub(LOCK.serving.load(Ordering::Relaxed)) == tickets
+    };
+    if !wait_for(LOCK_WAIT_US, queued) {
+        kprintln!(
+            "TEST FAIL: the APs did not all wait for the lock within {LOCK_WAIT_US} us of a reschedule IPI"
+        );
+        super::exit(super::ExitCode::Failure)
+    }
+    for c in sent {
         remote_call(*c, aps);
     }
     let hz = FACTS.get().map_or(0, |f| f.tsc_hz).max(1);
     let us = u128::from(cpu::rdtsc().wrapping_sub(start)) * 1_000_000 / u128::from(hz);
     kprintln!(
-        "smp: {SMP_TEST_CALLS} remote calls (flush all, flush a page, unload nothing) to cores {aps} took {us} us"
+        "smp: {SMP_TEST_CALLS} remote calls (flush all, flush a page, unload nothing) to cores {aps} took {us} us, {idle} while they idled and {waiting} while they waited for the lock"
     );
     for k in aps.iter() {
         let [spin, entry, _] = SERVED[k].each_ref().map(|c| c.load(Ordering::Relaxed));
@@ -980,8 +1018,10 @@ fn smp_test_calls() {
             "smp: core {k} served {} of them: {spin} in the lock's spin loop, {entry} in the 0xF0 entry",
             spin + entry
         );
-        if spin + entry != SMP_TEST_CALLS {
-            kprintln!("TEST FAIL: core {k} served {} remote calls", spin + entry);
+        if spin != waiting || entry != idle {
+            kprintln!(
+                "TEST FAIL: core {k} served {spin} in the spin loop and {entry} in the 0xF0 entry, not {waiting} and {idle}"
+            );
             super::exit(super::ExitCode::Failure)
         }
     }

@@ -5,9 +5,10 @@
 # state, PAT and CR4, and its local APIC with the timer at 100 Hz, then
 # waits for `go`, takes the lock and idles. Core 0 then idles too; on its
 # fifth tick, holding the lock, it sends 3000 remote calls to every AP
-# (docs/design.md, "Remote calls"), each served in the AP's 0xF0 entry
-# from the idle loop or, once the AP's timer has fired, in the lock's spin
-# loop. Then each AP takes timer ticks on its own local APIC.
+# (docs/design.md, "Remote calls"): the first 1500 while the APs idle,
+# each served in the AP's 0xF0 entry, and the rest once a reschedule IPI
+# has each AP waiting for the lock, each served in its spin loop. Then
+# each AP takes timer ticks on its own local APIC.
 cmdline: test=smp
 smp: 4
 exit: success
@@ -20,9 +21,9 @@ expect: smp: core 3: APIC ID 3 ready
 expect: smp: 4 cores running; the MADT lists 4 enabled processors
 expect: smp: test: 4 cores, 4 expected
 expect: smp: 3000 remote calls
-expect: smp: core 1 served 3000 of them
-expect: smp: core 2 served 3000 of them
-expect: smp: core 3 served 3000 of them
+expect: smp: core 1 served 3000 of them: 1500 in the lock's spin loop, 1500 in the 0xF0 entry
+expect: smp: core 2 served 3000 of them: 1500 in the lock's spin loop, 1500 in the 0xF0 entry
+expect: smp: core 3 served 3000 of them: 1500 in the lock's spin loop, 1500 in the 0xF0 entry
 expect: smp: core 1, APIC ID 1:
 expect: smp: core 2, APIC ID 2:
 expect: smp: core 3, APIC ID 3:
