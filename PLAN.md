@@ -1,6 +1,6 @@
 # L4 microkernel in Rust — project plan
 
-> Exported from the [project plan doc](https://claude.ai/artifact/S11FB8azxQvMQtK36sCV3g) on 2026-10-29. The doc is the source of truth; re-export it here when it changes. The three diagrams in the doc are not exported.
+> Exported from the [project plan doc](https://claude.ai/artifact/S11FB8azxQvMQtK36sCV3g) on 2026-10-29. The doc is the source of truth; re-export it here when it changes. The three diagrams in the doc are not exported. M11 was added on 2026-12-04, when the owner chose multi-core as the milestone after M10.
 
 2026-10-29 · Goncalo
 
@@ -8,7 +8,7 @@
 
 The goal is a small L4-family microkernel, written from scratch in Rust, that boots on QEMU's x86_64 `q35` machine in every cloud session, and as a Hyper-V Generation 2 guest on your machine. It ends with a terminal emulator, a TUI app and a UDP echo service, all running as user-level processes.
 
-**What runs in the kernel:** capabilities over untyped memory, threads, address spaces, synchronous IPC endpoints, notifications, and interrupts delivered as notifications. It runs on a single core. The API is shaped like seL4's so every design choice has a reference to compare against, but it is not seL4-compatible.
+**What runs in the kernel:** capabilities over untyped memory, threads, address spaces, synchronous IPC endpoints, notifications, and interrupts delivered as notifications. It runs on a single core until M11, which brings up the other cores under one big kernel lock. The API is shaped like seL4's so every design choice has a reference to compare against, but it is not seL4-compatible.
 
 **What runs in user space:** everything else. That covers the serial, framebuffer and network drivers, a console server, the terminal emulator and the apps. The network driver is virtio-net on QEMU and the VMBus synthetic network adapter (netvsc) on Hyper-V, because a Generation 2 VM has no PCI devices for virtio.
 
@@ -22,7 +22,7 @@ The goal is a small L4-family microkernel, written from scratch in Rust, that bo
 
 **Non-goals:** formal verification, POSIX or Linux compatibility, real hardware, matching seL4's performance, and binary compatibility with seL4.
 
-**Stretch goals:** multi-core support, Hyper-V's synthetic keyboard and video over VMBus, booting under your own type-1 hypervisor, and an aarch64 port.
+**Stretch goals:** Hyper-V's synthetic keyboard and video over VMBus, booting under your own type-1 hypervisor, and an aarch64 port.
 
 ## How sessions should spend tokens
 
@@ -222,7 +222,7 @@ The repo is one Cargo workspace driven by `cargo xtask`. A shared `no_std` core 
 
 ## Milestones
 
-There are eleven milestones, M0 to M10, plus stretch goals. Each has a done-when test that a session can run itself. Do not start a milestone until the one before it has passed its fresh review. The exceptions are M2 and M3, which can run in parallel once M1 is done, and M8 and M9, which can run in parallel once M7 is done.
+There are twelve milestones, M0 to M11, plus stretch goals. Each has a done-when test that a session can run itself. Do not start a milestone until the one before it has passed its fresh review. The exceptions are M2 and M3, which can run in parallel once M1 is done, and M8 and M9, which can run in parallel once M7 is done.
 
 *[Diagram in the original plan: milestone order · 11 milestones, 2 points where sessions can run in parallel]*
 
@@ -364,9 +364,21 @@ Each finding gets a proof-of-concept scenario in `tests/qemu/redteam/`, a fix, a
 
 **Done when:** every brief has run against the current tree, every finding is fixed or recorded as accepted, and the syscall fuzzer runs a million invocations without a kernel panic.
 
+### M11 · Multi-core
+
+Every core the machine gives the guest runs user threads, under one big kernel lock, as seL4 does.
+
+- Find the processors in the MADT. Start each application processor with INIT-SIPI-SIPI through a trampoline in a page below 1 MiB, onto the kernel's page tables, with its own kernel stack, IST stacks, TSS, per-CPU area and local APIC timer.
+- Take one fair big kernel lock on every kernel entry and release it on the way out. A core waiting for it answers the holder's remote calls: stall a thread, flush translations, save FP state.
+- Give each core its own ready queues, current thread and idle loop. Each thread has an affinity, set with `TCB_SetAffinity`. A thread made runnable for another core sends that core a reschedule IPI when it should run at once.
+- Before an invocation changes a thread that runs on another core, stall it there. Before an unmap or a page table's deletion completes, flush the translations on every core that has the address space loaded. A thread's FP state and FS and GS bases follow it when its affinity changes.
+- Device interrupts, MSIs and the Hyper-V SynIC stay on the boot processor.
+- The per-core scheduler and the remote-call protocol go in `core/` with host tests, and the reference model learns affinity.
+
+**Done when:** under `-smp 4`, every application processor starts and takes timer ticks; threads pinned to different cores run at once, through a shared-memory handshake one core could not finish before the timeout; 1,000 IPC round trips between cores complete; an unmap on one core makes a thread reading that page on another core fault; a thread suspended while it runs on another core stops; the M10 syscall fuzzer runs a million invocations spread over the four cores without a kernel panic; every earlier scenario still passes; and the VHDX starts every virtual processor of a four-processor VM on your Hyper-V host.
+
 ### Stretch goals
 
-- Multi-core with INIT-SIPI-SIPI start-up and one big kernel lock, as seL4 does.
 - MCS scheduling contexts with budgets.
 - A fast-path IPC written in assembly.
 - Hyper-V's synthetic keyboard and video over VMBus, so input no longer needs the serial pipe.
@@ -407,7 +419,7 @@ Keep going until the done-when test passes or the task list is empty.
 
 **Running sessions in parallel.** Milestones are sequential, except M2 and M3 after M1, and M8 and M9 after M7. Each M10 brief can be its own session. Two sessions on the same milestone will conflict. Your `address-pr-comments` skill from `agent-skills` can work through review threads on the PRs.
 
-**Hyper-V checks happen on your machine.** Sessions write `tools/hyperv/` but cannot run it. At the end of M0, M3, M5, M8 and M9, download the VHDX from CI, boot it with those scripts, and paste the COM1 log into the PR. A session that finds a failing Hyper-V log in a PR treats it like a failing test.
+**Hyper-V checks happen on your machine.** Sessions write `tools/hyperv/` but cannot run it. At the end of M0, M3, M5, M8, M9 and M11, download the VHDX from CI, boot it with those scripts, and paste the COM1 log into the PR. A session that finds a failing Hyper-V log in a PR treats it like a failing test.
 
 **`STATUS.md` format:**
 
