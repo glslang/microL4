@@ -670,15 +670,18 @@ const COVERED: [Kind; 9] = [
 ];
 
 /// On several cores, each world's `NoError`s for [`COVERED`]'s kinds, in
-/// its order: a world makes a quarter of the calls, and a kind it rarely
-/// targets (an IOPort: a few kernel replies in 20,000) may reach `NoError`
-/// in another world only, so W_0 checks them all together.
+/// its order. A world makes a quarter of the calls and targets a kind only
+/// a few dozen times in 12,500 (a CNode about 25, an eighth of them
+/// `NoError`), so one world can miss a kind by chance, about one boot in
+/// twenty; W_0 checks the four worlds together, which miss it about once in
+/// 10^8.
 static COVERED_OK: [[AtomicU64; COVERED.len()]; WORLDS] =
     [const { [const { AtomicU64::new(0) }; COVERED.len()] }; WORLDS];
 
-/// A world on several cores fails a kind on its own only past this many
-/// kernel replies to it with none `NoError`.
-const COVERED_ALONE: u64 = 20;
+/// W_0 fails a boot whose `TCB_SetAffinity` calls never reached `NoError`
+/// only past this many kernel replies to them: F targets a TCB rarely, so
+/// a boot may make as few as 3, and about half of them succeed.
+const MOVES_JUDGED: u64 = 16;
 
 /// Root slots of the objects W remakes every epoch from the arena, and
 /// the ones it keeps.
@@ -1677,8 +1680,8 @@ impl W {
             );
         }
         // Every kind of the starting set reached NoError, and enough calls
-        // did. On several cores, a world fails a kind alone only if it got
-        // enough kernel replies to it; W_0 checks the worlds together.
+        // did. On several cores W_0 checks the kinds over the four worlds
+        // ([`COVERED_OK`]); each world still checks its own share.
         let smp = SMP.load(Relaxed);
         for (i, k) in COVERED.into_iter().enumerate() {
             let row = &s.outcomes[k as usize];
@@ -1686,7 +1689,7 @@ impl W {
             if smp {
                 COVERED_OK[self.world][i].store(u64::from(row[0]), Relaxed);
             }
-            if row[0] == 0 && n >= 10_000 && (!smp || replies >= COVERED_ALONE) {
+            if row[0] == 0 && n >= 10_000 && !smp {
                 wfail!(
                     "no {} invocation reached NoError, of {replies} kernel replies",
                     names[k as usize]
@@ -1742,7 +1745,7 @@ impl W {
             [0, 1].map(|k| MOVES.iter().map(|m| m[k].load(Relaxed)).sum::<u64>());
         let ticks = rdtsc() - self.started;
         let secs_x1000 = ticks * 1000 / self.tsc_hz.max(1);
-        if moved == 0 {
+        if moved == 0 && replies >= MOVES_JUDGED {
             wfail!("smp: no TCB_SetAffinity reached NoError in {replies} kernel replies");
         }
         for (i, k) in COVERED.into_iter().enumerate() {

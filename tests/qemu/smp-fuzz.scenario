@@ -5,10 +5,11 @@
 # TCB_SetAffinity, so arena threads, and F itself in a self epoch, move
 # between cores while the other worlds run there, and a world's revokes
 # delete threads running on other cores. Every epoch's checks (C empty,
-# the arena whole, the canaries intact) hold in every world, and some
-# TCB_SetAffinity reached NoError. A million invocations need more than
-# one 60-second boot: a campaign of seeds, as `cargo xtask fuzz` runs
-# M10's.
+# the arena whole, the canaries intact) hold in every world; every kind
+# of the starting set reached NoError in some world, and some
+# TCB_SetAffinity did once F made 16 of them. A million invocations need
+# more than one 60-second boot: `cargo xtask fuzz --smp 4` runs twenty
+# seeds.
 cmdline: test=smp-fuzz fuzz.seed=1 fuzz.count=20000
 smp: 4
 timeout: 60
