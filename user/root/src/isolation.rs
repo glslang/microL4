@@ -56,7 +56,7 @@ const NAMES: [char; 2] = ['X', 'Y'];
 /// x87 and SSE state as the asm below loads and stores it.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct FpState {
+pub(crate) struct FpState {
     /// XMM0 to XMM15, low quadword first.
     xmm: [[u64; 2]; 16],
     /// ST0 and ST1, as doubles.
@@ -69,7 +69,7 @@ struct FpState {
 const _: () = assert!(core::mem::size_of::<FpState>() == 280);
 
 impl FpState {
-    const ZERO: FpState = FpState {
+    pub(crate) const ZERO: FpState = FpState {
         xmm: [[0; 2]; 16],
         st: [0; 2],
         mxcsr: 0,
@@ -78,7 +78,7 @@ impl FpState {
 
     /// A state no other user of `tag` loads: every XMM word distinct, and
     /// the given x87 values, MXCSR and FCW.
-    const fn new(tag: u64, st: [u64; 2], mxcsr: u32, fcw: u32) -> FpState {
+    pub(crate) const fn new(tag: u64, st: [u64; 2], mxcsr: u32, fcw: u32) -> FpState {
         let mut xmm = [[0; 2]; 16];
         let mut i = 0;
         while i < 16 {
@@ -98,7 +98,7 @@ impl FpState {
 
     /// The first difference from `want`, as an error code: 1 + the XMM
     /// register, 17 and 18 for ST0 and ST1, 19 for MXCSR, 20 for FCW.
-    fn diff(&self, want: &FpState) -> u64 {
+    pub(crate) fn diff(&self, want: &FpState) -> u64 {
         if let Some(i) = (0..16).find(|&i| self.xmm[i] != want.xmm[i]) {
             return 1 + i as u64;
         }
@@ -119,12 +119,12 @@ impl FpState {
 }
 
 /// 1.0, pi, 2.0, e, 3.0 and 0.5 as doubles.
-const ONE: u64 = 0x3FF0_0000_0000_0000;
-const PI: u64 = 0x4009_21FB_5444_2D18;
-const TWO: u64 = 0x4000_0000_0000_0000;
-const E: u64 = 0x4005_BF0A_8B14_5769;
-const THREE: u64 = 0x4008_0000_0000_0000;
-const HALF: u64 = 0x3FE0_0000_0000_0000;
+pub(crate) const ONE: u64 = 0x3FF0_0000_0000_0000;
+pub(crate) const PI: u64 = 0x4009_21FB_5444_2D18;
+pub(crate) const TWO: u64 = 0x4000_0000_0000_0000;
+pub(crate) const E: u64 = 0x4005_BF0A_8B14_5769;
+pub(crate) const THREE: u64 = 0x4008_0000_0000_0000;
+pub(crate) const HALF: u64 = 0x3FE0_0000_0000_0000;
 
 /// What X and Y load: different rounding controls in MXCSR and FCW, Y's
 /// MXCSR with FZ, and none the initial state's 0x1F80 and 0x37F.
@@ -309,7 +309,7 @@ unsafe extern "C" {
 }
 
 /// The x87 and SSE state now.
-fn store_fp() -> FpState {
+pub(crate) fn store_fp() -> FpState {
     let mut s = FpState::ZERO;
     // SAFETY: the function writes the 280 bytes of `s` and changes no
     // register the C ABI preserves; it only reads x87 and SSE state.
@@ -319,11 +319,25 @@ fn store_fp() -> FpState {
 
 /// `fs:[0]` and `gs:[0]`. Only for a thread whose FS and GS bases name
 /// mapped words.
-fn segment_marks() -> [u64; 2] {
+pub(crate) fn segment_marks() -> [u64; 2] {
     let mut m = [0; 2];
     // SAFETY: writes `m` only; the caller's bases point at its markers.
     unsafe { isolation_segment_marks(&mut m) };
     m
+}
+
+/// Loads `state` into the x87 and SSE registers (from M11 also for
+/// `test=smp-fpu`).
+///
+/// # Safety
+///
+/// The caller's code must keep no value of its own in the x87 and SSE
+/// registers: in this program, built for a target without SSE, only these
+/// functions touch them.
+pub(crate) unsafe fn load_fp(state: &FpState) {
+    // SAFETY: loads the registers from `state`, which the caller allows;
+    // the function changes no register the C ABI preserves.
+    unsafe { isolation_load_fp(state) }
 }
 
 pub fn run(bi: &BootInfo) -> ! {

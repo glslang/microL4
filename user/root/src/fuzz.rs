@@ -384,7 +384,29 @@ pub struct Gen {
     pub dumped: bool,
     pub good: [Inv; GOOD],
     pub goods: usize,
+    /// The cores `TCB_SetAffinity` (M11) names, which it issues only when
+    /// this is not 0 (`test=smp-fuzz`); 0 keeps M10's stream.
+    pub cores: u64,
+    /// The first port of the IOPort in slot [`slot::IOPORT`]: one of
+    /// [`IO_BASES`].
+    pub io_base: u64,
 }
+
+/// The ports of the IOPort each of `test=smp-fuzz`'s fuzzers holds, eight
+/// from each: COM2's, which `test=redteam-fuzz` uses, then COM3's, COM4's
+/// and LPT2's, none a device the machine has but COM2, and none the PIT's,
+/// COM1's, the keyboard controller's, PCI's or an exit port.
+pub const IO_BASES: [u64; 4] = [0x2F8, 0x3E8, 0x2E8, 0x278];
+
+/// Fuzzer `world`'s seed in a run whose seed is `seed`: `seed` itself for
+/// the first, so `test=redteam-fuzz`'s seeds replay as world 0's, and the
+/// others apart.
+pub const fn world_seed(seed: u64, world: u64) -> u64 {
+    seed ^ world.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// `TCB_SetAffinity`'s label (`docs/abi.md`, M11).
+pub const SET_AFFINITY: u64 = 0x2E;
 
 /// Successes kept for mutation.
 pub const GOOD: usize = 32;
@@ -422,7 +444,18 @@ impl Gen {
             dumped: false,
             good: [Inv::NONE; GOOD],
             goods: 0,
+            cores: 0,
+            io_base: IO_BASES[0],
         }
+    }
+
+    /// Itself for one of several fuzzers on a machine with `cores` cores
+    /// (`test=smp-fuzz`): it issues `TCB_SetAffinity` too, and names the
+    /// ports from `io_base` on.
+    pub const fn smp(mut self, cores: u64, io_base: u64) -> Gen {
+        self.cores = cores;
+        self.io_base = io_base;
+        self
     }
 
     /// Records a call that returned `NoError`.
@@ -661,6 +694,12 @@ impl Gen {
                 w[0] = x!(0x7000_0000);
                 (1, 0)
             }
+            // A core, or the first past the last; with no cores, the last
+            // arm's words, as M10's stream has them.
+            SET_AFFINITY if self.cores > 0 => {
+                w[0] = x!(self.rng.below(self.cores + 1));
+                (1, 0)
+            }
             0x40 | 0x42 | 0x44 => {
                 w[0] = self.vaddr();
                 caps[0] = self.cptr_of(m, &[Kind::Pml4]);
@@ -679,11 +718,11 @@ impl Gen {
                 (2, 0)
             }
             0x71..=0x73 => {
-                w[0] = x!(0x2F8 + self.rng.below(10));
+                w[0] = x!(self.io_base + self.rng.below(10));
                 (1, 0)
             }
             0x74..=0x76 => {
-                w[0] = x!(0x2F6 + self.rng.below(12));
+                w[0] = x!(self.io_base - 2 + self.rng.below(12));
                 w[1] = self.rng.bits();
                 (2, 0)
             }
@@ -760,6 +799,13 @@ impl Gen {
             0..=16 => self.rng.pick(kind.labels()),
             17 | 18 => self.rng.below(0x90),
             _ => self.rng.bits() >> 12,
+        };
+        // One TCB call in four moves the thread, on more than one core;
+        // on none the stream draws nothing here.
+        let label = if self.cores > 0 && kind == Kind::Tcb && self.rng.chance(1, 4) {
+            SET_AFFINITY
+        } else {
+            label
         };
         let (mrs, mut caps, len, extra) = self.args(m, label);
         for c in caps.iter_mut().skip(extra as usize) {
@@ -1121,6 +1167,88 @@ mod tests {
             assert_eq!(x, y);
             a.succeeded(x);
             b.succeeded(y);
+        }
+    }
+
+    #[test]
+    fn the_m10_stream_is_unchanged_by_the_smp_fields() {
+        // `test=redteam-fuzz`'s generator is `smp`'s on COM2 with no
+        // cores: no label-0x2E words of SetAffinity's, and the same
+        // stream as M10's generator, whose hash this is (taken from it
+        // before M11's fields).
+        let mut m = Model::start(false);
+        let (mut a, mut b) = (Gen::new(1, false), Gen::new(1, false).smp(0, 0x2F8));
+        let mut h = 0u64;
+        for i in 0..20_000u64 {
+            let (x, y) = (a.next(&m), b.next(&m));
+            assert_eq!(x, y);
+            let words = [
+                x.number,
+                x.rdi,
+                x.rsi,
+                x.mrs[0],
+                x.mrs[1],
+                x.mrs[7],
+                x.caps[0],
+                x.recv[1],
+                x.other[2],
+                x.rsp.unwrap_or(1),
+                x.flags,
+            ];
+            for w in words {
+                h = (h ^ w).wrapping_mul(0x100_0000_01B3);
+            }
+            if i % 3 == 0 {
+                a.succeeded(x);
+                b.succeeded(y);
+            }
+            if i % 1000 == 999 {
+                m = Model::start(i % 2000 == 999);
+            }
+        }
+        assert_eq!(h, 0x258_243C_A5C5_37E8);
+    }
+
+    #[test]
+    fn smp_streams_move_tcbs_and_name_their_own_ports() {
+        let m = Model::start(true);
+        for (w, &base) in IO_BASES.iter().enumerate() {
+            let mut g = Gen::new(world_seed(3, w as u64), false).smp(4, base);
+            let (mut moves, mut in_range, mut ports) = (0, 0, 0);
+            for _ in 0..20_000 {
+                let inv = g.next(&m);
+                if inv.label() == SET_AFFINITY && inv.number == 1 {
+                    moves += 1;
+                    in_range += u32::from(inv.mrs[0] < 4);
+                }
+                if matches!(inv.label(), 0x71..=0x76) && inv.mrs[0] >> 3 == base >> 3 {
+                    ports += 1;
+                }
+                g.succeeded(inv);
+            }
+            assert!(moves >= 20, "world {w}: {moves} SetAffinity calls");
+            assert!(
+                in_range * 2 >= moves,
+                "world {w}: {in_range} of {moves} in range"
+            );
+            assert!(ports >= 20, "world {w}: {ports} calls on its ports");
+        }
+    }
+
+    #[test]
+    fn the_worlds_ports_and_seeds_are_apart() {
+        assert_eq!(world_seed(7, 0), 7);
+        for (i, &a) in IO_BASES.iter().enumerate() {
+            assert_eq!(a % 8, 0);
+            // Not COM1, the PIT, the keyboard controller, PCI or an exit
+            // port.
+            for bad in [0x3F8, 0x40, 0x60, 0x64, 0xCF8, 0xCFC, 0x501, 0xF4] {
+                assert!(!(a..a + 8).contains(&bad), "{a:#x}");
+            }
+            for (j, &b) in IO_BASES.iter().enumerate().skip(i + 1) {
+                assert!(a + 8 <= b || b + 8 <= a, "{a:#x} and {b:#x}");
+                assert_ne!(world_seed(1, i as u64), world_seed(1, j as u64));
+            }
         }
     }
 

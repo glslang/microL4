@@ -1,6 +1,6 @@
 //! The verdicts of `test=threads` and `test=fault`, from what the threads
-//! recorded and the messages they received; M6's, M7's, M8's and M9's tests
-//! have a module each.
+//! recorded and the messages they received; M6's, M7's, M8's, M9's and
+//! M11's tests have a module each.
 
 use core::fmt;
 
@@ -15,6 +15,7 @@ pub mod net;
 pub mod pingpong;
 #[cfg(test)]
 mod redteam;
+pub mod smp;
 pub mod tui;
 
 /// The names of `test=threads`' threads, by index.

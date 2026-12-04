@@ -59,7 +59,9 @@
 //!   echoes the harness's UDP datagrams, then both servers' `Stats` and
 //!   their verdict ([`net`]);
 //! - `test=virtio_net_fault` (review): once `net` is up, the driver
-//!   faults, and the run ends with failure through `watch` ([`net`]).
+//!   faults, and the run ends with failure through `watch` ([`net`]);
+//! - `test=smp-*`: M11's multi-core tests, each on four cores or more
+//!   ([`smp`]).
 //!
 //! Every test ends the run with `libsys::exit`: status 0 after `TEST
 //! PASS`, 1 after a `TEST FAIL` line, through `DebugHalt` unless the test
@@ -85,6 +87,7 @@ mod redteam;
 mod release;
 mod release_fault;
 mod servers;
+mod smp;
 mod spawn;
 mod threads;
 mod tlb;
@@ -151,6 +154,7 @@ fn main(bi: &'static BootInfo) -> ! {
         Some("net") => net::run(bi),
         Some("virtio_net_fault") => net::fault(bi),
         Some(name) if name.starts_with("redteam-") => redteam::run(bi, name),
+        Some(name) if name.starts_with("smp-") => smp::run(bi, name),
         Some(other) => fail!("unknown test {other:?}"),
     }
 }
