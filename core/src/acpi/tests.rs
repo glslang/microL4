@@ -15,6 +15,7 @@ use proptest::sample::Index;
 
 use super::dump::{self, DumpMemory, Line};
 use super::*;
+use crate::smp::MAX_CORES;
 
 const Q35: &str = include_str!("../../tests/acpi/q35.dump");
 const Q35_HPET_OFF: &str = include_str!("../../tests/acpi/q35-hpet-off.dump");
@@ -168,17 +169,39 @@ fn madt(entries: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn lapic(id: u8, flags: u32) -> Vec<u8> {
-    let mut e = vec![0, 8, id, id];
+    lapic_uid(id, id, flags)
+}
+
+/// A Processor Local APIC entry: UID at 2, APIC ID at 3, flags at 4.
+fn lapic_uid(uid: u8, id: u8, flags: u32) -> Vec<u8> {
+    let mut e = vec![0, 8, uid, id];
     e.extend_from_slice(&flags.to_le_bytes());
     e
 }
 
 fn x2apic(id: u32, flags: u32) -> Vec<u8> {
+    x2apic_uid(id, id, flags)
+}
+
+/// A Processor Local x2APIC entry: x2APIC ID at 4, flags at 8, UID at 12.
+fn x2apic_uid(uid: u32, id: u32, flags: u32) -> Vec<u8> {
     let mut e = vec![9, 16, 0, 0];
     e.extend_from_slice(&id.to_le_bytes());
     e.extend_from_slice(&flags.to_le_bytes());
-    e.extend_from_slice(&id.to_le_bytes());
+    e.extend_from_slice(&uid.to_le_bytes());
     e
+}
+
+fn cpus(p: &Platform) -> Vec<Processor> {
+    p.madt.cpus.iter().copied().collect()
+}
+
+fn cpu(apic_id: u8, uid: u32, flags: u32) -> Processor {
+    Processor {
+        apic_id,
+        uid,
+        flags,
+    }
 }
 
 fn ioapic(id: u8, address: u32, gsi_base: u32) -> Vec<u8> {
@@ -299,6 +322,10 @@ fn check_q35_common(p: &Platform) {
         (0xFEE0_0000, PCAT_COMPAT, 1)
     );
     assert!(p.madt.pcat_compat() && !p.madt.lapic_overridden);
+    // `-smp 1`: one Processor Local APIC entry, UID 0, APIC ID 0, enabled.
+    assert_eq!(cpus(p), [cpu(0, 0, 1)]);
+    assert_eq!((p.madt.cpus_dropped, p.madt.cpus_x2apic), (0, 0));
+    assert_eq!(p.madt.aps(0).count(), 0, "the BSP alone");
     let ioapics: Vec<_> = p.ioapics.iter().copied().collect();
     assert_eq!(
         ioapics,
@@ -397,6 +424,11 @@ fn hyperv_gen2_tables() {
         (0xFEE0_0000, 0, 1)
     );
     assert!(!p.madt.pcat_compat() && !p.madt.lapic_overridden);
+    // One virtual processor, listed last, after the I/O APIC: UID 1, APIC
+    // ID 0, enabled.
+    assert_eq!(cpus(&p), [cpu(0, 1, 1)]);
+    assert_eq!((p.madt.cpus_dropped, p.madt.cpus_x2apic), (0, 0));
+    assert_eq!(p.madt.aps(0).count(), 0);
     assert_eq!(p.hpet, None);
     assert_eq!(p.ecam.iter().count(), 0);
     let ioapics: Vec<_> = p.ioapics.iter().copied().collect();
@@ -855,6 +887,8 @@ fn madt_absent_twice_or_invalid() {
     let p = parse(&machine(&[madt(&[])]), RSDP).unwrap();
     assert!(p.ioapics.is_empty() && p.overrides.is_empty());
     assert_eq!(p.madt.processors, 0);
+    assert!(p.madt.cpus.is_empty());
+    assert_eq!((p.madt.cpus_dropped, p.madt.cpus_x2apic), (0, 0));
 }
 
 #[test]
@@ -903,6 +937,9 @@ fn madt_entry_types() {
     )
     .unwrap();
     assert_eq!(p.madt.processors, 2);
+    // x2APIC ID 300 is enabled but beyond xAPIC's reach.
+    assert_eq!(cpus(&p), [cpu(0, 0, 1)]);
+    assert_eq!((p.madt.cpus_dropped, p.madt.cpus_x2apic), (0, 1));
     assert_eq!(p.madt.lapic, 0x1_FEE0_0000);
     assert!(p.madt.lapic_overridden);
     assert_eq!(p.ioapics.len(), 1);
@@ -926,6 +963,92 @@ fn madt_entry_types() {
     // Reserved fields fall back to ISA's edge, active high.
     let r = p.isa_route(7).unwrap();
     assert_eq!((r.gsi, r.level, r.active_low), (7, false, false));
+}
+
+#[test]
+fn processors_in_madt_order() {
+    let p = parse(
+        &machine(&[madt(&[
+            ioapic(0, 0xFEC0_0000, 0),
+            lapic_uid(0, 0, 1),
+            lapic_uid(1, 2, 0b11),        // enabled and online-capable
+            lapic_uid(2, 4, 0b10),        // online-capable only: ignored
+            lapic_uid(3, 6, 0),           // disabled: ignored
+            x2apic_uid(70_000, 8, 1),     // a small x2APIC ID: listed
+            x2apic_uid(70_001, 0xFF, 1),  // the broadcast ID
+            lapic_uid(5, 0xFF, 1),        // the same, from a type 0 entry
+            x2apic_uid(70_002, 0x100, 1), // past 8 bits
+            lapic_uid(6, 2, 1),           // APIC ID 2 again
+            x2apic_uid(70_003, 8, 0b10),  // online-capable only: not a repeat
+            lapic_uid(7, 0xFE, 1),        // the highest usable ID
+            vec![0, 7, 8, 9, 1, 0, 0],    // short: skipped
+            x2apic_uid(70_004, 0, 1),     // the BSP's x2APIC entry
+            lapic_uid(8, 0x80, 0),        // disabled ...
+            x2apic_uid(70_005, 0x80, 1),  // ... so this is no repeat
+            x2apic_uid(70_006, 0x100, 1), // two x2APIC entries: both count
+        ])]),
+        RSDP,
+    )
+    .unwrap();
+    assert_eq!(
+        cpus(&p),
+        [
+            cpu(0, 0, 1),
+            cpu(2, 1, 0b11),
+            cpu(8, 70_000, 1),
+            cpu(0xFE, 7, 1),
+            cpu(0x80, 70_005, 1)
+        ]
+    );
+    // Every enabled entry counts once: five listed; 0xFF once and 0x100
+    // twice past xAPIC; and 0xFF, 2 and 0 again as repeats.
+    assert_eq!(p.madt.processors, 11);
+    assert_eq!(
+        (
+            p.madt.cpus_dropped,
+            p.madt.cpus_x2apic,
+            p.madt.cpus_repeated
+        ),
+        (0, 3, 3)
+    );
+    assert_eq!(warnings(&p), [Warning::ShortEntry { kind: 0, length: 7 }]);
+    let aps: Vec<u8> = p.madt.aps(0).map(|c| c.apic_id).collect();
+    assert_eq!(aps, [2, 8, 0xFE, 0x80]);
+    // The BSP need not come first.
+    let aps: Vec<u8> = p.madt.aps(8).map(|c| c.apic_id).collect();
+    assert_eq!(aps, [0, 2, 0xFE, 0x80]);
+}
+
+#[test]
+fn processors_past_the_eighth_are_counted() {
+    let mut entries: Vec<_> = (0..12u8).map(|i| lapic_uid(i, 2 * i, 1)).collect();
+    // Each processor's x2APIC entry too, as some firmware lists both: each
+    // counts once, listed or dropped.
+    entries.extend((0..12u8).map(|i| x2apic_uid(100 + u32::from(i), 2 * u32::from(i), 1)));
+    let p = parse(&machine(&[madt(&entries)]), RSDP).unwrap();
+    let ids: Vec<u8> = p.madt.cpus.iter().map(|c| c.apic_id).collect();
+    assert_eq!(ids, [0, 2, 4, 6, 8, 10, 12, 14]);
+    // The first entry of each wins: the Local APIC one, UID = index.
+    assert!(
+        p.madt
+            .cpus
+            .iter()
+            .all(|c| c.uid == u32::from(c.apic_id) / 2)
+    );
+    assert_eq!(p.madt.cpus.len(), MAX_CORES);
+    assert_eq!((p.madt.processors, p.madt.cpus_dropped), (24, 4));
+    assert_eq!((p.madt.cpus_x2apic, p.madt.cpus_repeated), (0, 12));
+    assert_eq!(warnings(&p), []);
+    // The BSP and seven APs.
+    let aps: Vec<u8> = p.madt.aps(0).map(|c| c.apic_id).collect();
+    assert_eq!(aps, [2, 4, 6, 8, 10, 12, 14]);
+    // A BSP the list missed (firmware should list it first): still seven
+    // APs at most, so eight cores.
+    let aps: Vec<u8> = p.madt.aps(22).map(|c| c.apic_id).collect();
+    assert_eq!(aps, [0, 2, 4, 6, 8, 10, 12]);
+    // Through the RSDT as well.
+    let q = parse(&machine_v0(&[madt(&entries)]), RSDP).unwrap();
+    assert_eq!(q.madt, p.madt);
 }
 
 #[test]
@@ -1438,6 +1561,105 @@ fn random_table(sig: &[u8; 4], body: &[u8], fix: bool) -> Vec<u8> {
     t
 }
 
+/// What every parsed MADT's processors satisfy: at most eight, each
+/// enabled, below the broadcast ID and listed once, and no more of them
+/// than enabled entries; at most seven APs whatever the BSP.
+fn check_cpus(m: &Madt) -> Result<(), TestCaseError> {
+    let listed = cpus_of(m);
+    prop_assert!(listed.len() <= MAX_CORES);
+    let mut ids: Vec<u8> = listed.iter().map(|c| c.apic_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    prop_assert_eq!(ids.len(), listed.len(), "an APIC ID listed twice");
+    for c in &listed {
+        prop_assert!(u32::from(c.apic_id) < XAPIC_BROADCAST);
+        prop_assert!(c.flags & PROCESSOR_ENABLED != 0);
+    }
+    let counted = listed.len() as u64
+        + u64::from(m.cpus_dropped)
+        + u64::from(m.cpus_x2apic)
+        + u64::from(m.cpus_repeated);
+    prop_assert_eq!(counted, u64::from(m.processors));
+    prop_assert!(m.cpus_dropped == 0 || listed.len() == MAX_CORES);
+    for bsp in [0, 1, 0xFE, 0xFF] {
+        prop_assert!(m.aps(bsp).count() < MAX_CORES);
+        prop_assert!(m.aps(bsp).all(|c| c.apic_id != bsp));
+    }
+    Ok(())
+}
+
+fn cpus_of(m: &Madt) -> Vec<Processor> {
+    m.cpus.iter().copied().collect()
+}
+
+/// A processor entry: type 0 or 9, UID, APIC ID, flags.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    x2apic: bool,
+    uid: u32,
+    id: u32,
+    flags: u32,
+}
+
+impl Entry {
+    fn bytes(&self) -> Vec<u8> {
+        if self.x2apic {
+            x2apic_uid(self.uid, self.id, self.flags)
+        } else {
+            lapic_uid(self.uid as u8, self.id as u8, self.flags)
+        }
+    }
+}
+
+fn processor_entry() -> impl Strategy<Value = Entry> {
+    (
+        any::<bool>(),
+        any::<u32>(),
+        prop_oneof![0u32..12, 0xF8u32..0x102, any::<u32>()],
+        prop_oneof![0u32..4, any::<u32>()],
+    )
+        .prop_map(|(x2apic, uid, id, flags)| {
+            let (uid, id) = if x2apic {
+                (uid, id)
+            } else {
+                (uid & 0xFF, id & 0xFF)
+            };
+            Entry {
+                x2apic,
+                uid,
+                id,
+                flags,
+            }
+        })
+}
+
+/// The MADT's processors, from the design's words rather than the parser's
+/// code, as counts `[dropped, x2apic, repeated, enabled]`: count every
+/// enabled entry; an ID of 0xFF or below that an earlier enabled entry
+/// named is a repeat; otherwise one of 0xFF or above goes to `x2apic`; the
+/// first eight others are listed and the rest dropped.
+fn model_cpus(entries: &[Entry]) -> (Vec<Processor>, [u32; 4]) {
+    let mut list: Vec<Processor> = Vec::new();
+    let mut seen: Vec<u32> = Vec::new();
+    let [mut dropped, mut x2, mut repeated, mut enabled] = [0; 4];
+    for e in entries.iter().filter(|e| e.flags & 1 == 1) {
+        enabled += 1;
+        if e.id <= 0xFF && seen.contains(&e.id) {
+            repeated += 1;
+            continue;
+        }
+        seen.push(e.id);
+        if e.id >= 0xFF {
+            x2 += 1;
+        } else if list.len() < 8 {
+            list.push(cpu(e.id as u8, e.uid, e.flags));
+        } else {
+            dropped += 1;
+        }
+    }
+    (list, [dropped, x2, repeated, enabled])
+}
+
 fn signature() -> impl Strategy<Value = [u8; 4]> {
     prop_oneof![
         Just(*b"APIC"),
@@ -1502,8 +1724,26 @@ proptest! {
             for irq in 0..=255 {
                 let _ = p.isa_route(irq);
             }
+            check_cpus(&p.madt)?;
         }
         prop_assert!(ram.reads.get() <= read_bound(SIZE));
+    }
+
+    /// Random processor entries, both types, IDs around the limits and
+    /// random flags: the parser agrees with the model.
+    #[test]
+    fn random_processors(entries in prop::collection::vec(processor_entry(), 0..24)) {
+        let bytes: Vec<Vec<u8>> = entries.iter().map(Entry::bytes).collect();
+        let p = parse(&machine(&[madt(&bytes)]), RSDP).unwrap();
+        let (list, counts) = model_cpus(&entries);
+        prop_assert_eq!(cpus_of(&p.madt), list);
+        let m = &p.madt;
+        prop_assert_eq!(
+            [m.cpus_dropped, m.cpus_x2apic, m.cpus_repeated, m.processors],
+            counts
+        );
+        prop_assert_eq!(warnings(&p), []);
+        check_cpus(&p.madt)?;
     }
 
     /// The q35 dump with random bytes changed, its checksums sometimes

@@ -11,6 +11,7 @@
 
 use crate::acpi;
 use crate::handoff::{CMDLINE_MAX, Framebuffer};
+use crate::smp;
 use crate::window;
 
 /// `"uL4BINFO"` read as a little-endian `u64`.
@@ -296,7 +297,11 @@ pub struct BootInfo {
     pub cmdline_len: u64,
     /// The handoff's command line, unchanged.
     pub cmdline: [u8; CMDLINE_MAX],
-    pub reserved0: [u8; 48],
+    /// The number of cores running, at least 1 (M11, ADR 0030). Core 0 is
+    /// the boot processor, on which the root task starts; `TCB_SetAffinity`
+    /// takes 0 to `cores - 1`. A kernel before M11 left it 0.
+    pub cores: u32,
+    pub reserved0: [u8; 44],
     /// The ACPI facts user space needs.
     pub interrupts: InterruptInfo,
     pub reserved1: [u8; 256],
@@ -368,7 +373,8 @@ impl BootInfo {
         phys_addr_bits: 0,
         cmdline_len: 0,
         cmdline: [0; CMDLINE_MAX],
-        reserved0: [0; 48],
+        cores: 0,
+        reserved0: [0; 44],
         interrupts: InterruptInfo::ZERO,
         reserved1: [0; 256],
         untyped_list: [UntypedDesc::new(0, 0, false); MAX_UNTYPED],
@@ -418,7 +424,8 @@ const _: () = {
     assert!(offset_of!(BootInfo, phys_addr_bits) == 196);
     assert!(offset_of!(BootInfo, cmdline_len) == 200);
     assert!(offset_of!(BootInfo, cmdline) == 208);
-    assert!(offset_of!(BootInfo, reserved0) == 464);
+    assert!(offset_of!(BootInfo, cores) == 464);
+    assert!(offset_of!(BootInfo, reserved0) == 468);
     assert!(offset_of!(BootInfo, interrupts) == 512);
     assert!(offset_of!(BootInfo, reserved1) == 768);
     assert!(offset_of!(BootInfo, untyped_list) == 1024);
@@ -465,6 +472,7 @@ const _: () = {
 
     // The kernel's limits fit the block.
     assert!(acpi::MAX_ECAM == MAX_ECAM);
+    assert!(smp::MAX_CORES <= u32::MAX as usize);
     assert!(window::MAX_IOAPICS == MAX_IOAPICS);
     // 16 fixed slots, the second BootInfo frame, the most paging structures
     // and image frames an 8 MiB image needs, and every untyped fit the root
@@ -480,6 +488,23 @@ mod tests {
     #[test]
     fn magic_spells_its_name() {
         assert_eq!(&BOOTINFO_MAGIC.to_le_bytes(), b"uL4BINFO");
+    }
+
+    /// `cores` sits at byte 464 as a little-endian `u32`, and the 44
+    /// reserved bytes after it reach `interrupts` at 512 (`docs/abi.md`,
+    /// BootInfo; ADR 0030). The version is still 1.
+    #[test]
+    fn cores_is_at_464() {
+        use core::mem::{offset_of, size_of_val};
+        assert_eq!(BOOTINFO_VERSION, 1);
+        let bi = BootInfo::ZERO;
+        assert_eq!(size_of_val(&bi.cores), 4);
+        assert_eq!(offset_of!(BootInfo, reserved0) + bi.reserved0.len(), 512);
+        assert_eq!(offset_of!(BootInfo, interrupts), 512);
+        assert_eq!(
+            offset_of!(BootInfo, cmdline) + CMDLINE_MAX,
+            offset_of!(BootInfo, cores)
+        );
     }
 
     #[test]
@@ -506,6 +531,7 @@ mod tests {
     #[test]
     fn untyped_view_stops_at_the_list() {
         let mut bi = BootInfo::ZERO;
+        assert_eq!(bi.cores, 0, "a kernel before M11 wrote 0");
         bi.untyped = SlotRegion {
             start: 20,
             end: 20 + MAX_UNTYPED as u64 + 5,

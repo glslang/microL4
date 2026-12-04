@@ -20,6 +20,7 @@ use crate::bootinfo::{
     CAP_NULL, HYPERVISOR_QEMU_TCG, IsaRoute, ROOT_CNODE_GUARD_SIZE, ROOT_CNODE_SLOTS,
 };
 use crate::handoff::PixelFormat;
+use crate::smp::MAX_CORES;
 use crate::testing::FakeMemory;
 
 const Q35_MAP: &str = include_str!("../../tests/boot/q35.memmap");
@@ -54,9 +55,9 @@ fn span(start: u64, end: u64) -> Span {
 
 /// What a boot log's memory lines give.
 #[derive(Clone, Debug)]
-struct Recorded {
-    regions: Vec<MemoryRegion>,
-    kernel: Span,
+pub(crate) struct Recorded {
+    pub(crate) regions: Vec<MemoryRegion>,
+    pub(crate) kernel: Span,
     direct_map_end: u64,
     framebuffer: Framebuffer,
 }
@@ -123,12 +124,12 @@ fn parse_log(text: &str) -> Recorded {
     rec
 }
 
-fn q35_log() -> &'static Recorded {
+pub(crate) fn q35_log() -> &'static Recorded {
     static R: OnceLock<Recorded> = OnceLock::new();
     R.get_or_init(|| parse_log(Q35_MAP))
 }
 
-fn hyperv_log() -> &'static Recorded {
+pub(crate) fn hyperv_log() -> &'static Recorded {
     static R: OnceLock<Recorded> = OnceLock::new();
     R.get_or_init(|| parse_log(HYPERV_MAP))
 }
@@ -879,6 +880,7 @@ fn bootinfo_fields() {
     assert_eq!((bi.hypervisor_vendor, bi.phys_addr_bits), (1, 40));
     assert_eq!(bi.cmdline(), "test=hello");
     assert_eq!(bi.interrupts, Boot::Q35.interrupts());
+    assert_eq!(bi.cores, 1, "the BSP, until step 11");
     check::check_bootinfo(&plan, bi).unwrap();
     // A long command line is cut at 256 bytes.
     let long = [b'x'; 300];
@@ -1709,11 +1711,20 @@ fn the_checks_catch_broken_bootinfo_and_plans() {
         check::check_bootinfo(&plan, &bi)
     };
     assert_eq!(broken(&|_| {}), Ok(()));
+    // Boot step 11 raises `cores` to the number that started, up to
+    // MAX_CORES.
+    for cores in 1..=MAX_CORES as u32 {
+        assert_eq!(broken(&|bi| bi.cores = cores), Ok(()), "{cores} cores");
+    }
     for f in [
         &(|bi: &mut BootInfo| bi.magic = 0) as &dyn Fn(&mut BootInfo),
         &|bi| bi.phys_addr_bits = 40,
         &|bi| bi.cmdline[200] = 1,
         &|bi| bi.reserved1[3] = 1,
+        &|bi| bi.reserved0[43] = 1,
+        &|bi| bi.cores = 0,
+        &|bi| bi.cores = MAX_CORES as u32 + 1,
+        &|bi| bi.cores = u32::MAX,
         &|bi| bi.interrupts.ecam_count = 5,
         &|bi| bi.untyped.start += 1,
         &|bi| bi.extra_bootinfo_frames.end += 1,
@@ -1761,8 +1772,8 @@ fn config() -> ProptestConfig {
 /// A random machine, as plain data so proptest can shrink and print it.
 #[derive(Clone, Debug)]
 struct Machine {
-    regions: Vec<MemoryRegion>,
-    kernel: Span,
+    pub(crate) regions: Vec<MemoryRegion>,
+    pub(crate) kernel: Span,
     rootimage: Option<Span>,
     direct_map_end: u64,
     bits: u32,

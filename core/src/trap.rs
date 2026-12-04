@@ -43,6 +43,13 @@ pub const DEVICE_BASE: u8 = 0x30;
 pub const DEVICE_LAST: u8 = 0xEF;
 /// The first of the vectors reserved for IPIs, `0xF0`-`0xFC`.
 pub const IPI_BASE: u8 = 0xF0;
+/// The remote call between cores (M11, `docs/design.md`, "Remote calls"):
+/// the lock holder's request is in the mailbox. EOI'd.
+pub const REMOTE_CALL: u8 = 0xF0;
+/// The reschedule IPI between cores (M11, `docs/design.md`, "Per-core
+/// scheduling and affinity"): this core's queues have a thread that should
+/// run. EOI'd. `0xF2` to `0xFC` stay reserved.
+pub const RESCHEDULE: u8 = 0xF1;
 /// The local APIC timer.
 pub const TIMER: u8 = 0xFD;
 /// The local APIC error interrupt.
@@ -83,7 +90,8 @@ pub enum Kind {
     Pic { line: u8 },
     /// A device vector, `0x30`-`0xEF`, and its IRQ number.
     Device { irq: u8 },
-    /// Reserved for IPIs, `0xF0`-`0xFC`.
+    /// Reserved for IPIs, `0xF0`-`0xFC`: from M11 [`REMOTE_CALL`] and
+    /// [`RESCHEDULE`], the rest unused.
     Ipi,
     /// The local APIC timer, `0xFD`.
     Timer,
@@ -222,10 +230,12 @@ pub const GDT_ENTRIES: usize = 7;
 // Code and data descriptors: base 0, limit 0xFFFFF with 4 KiB granularity
 // (ignored in 64-bit mode). The accessed bit is set in each, so the CPU never
 // writes the GDT to set it; it writes only the TSS descriptor's busy bit.
-/// Present, DPL 0, code execute/read accessed, L = 1, D = 0.
-const KERNEL_CODE: u64 = 0x00AF_9B00_0000_FFFF;
-/// Present, DPL 0, data read/write accessed.
-const KERNEL_DATA: u64 = 0x00CF_9300_0000_FFFF;
+/// Present, DPL 0, code execute/read accessed, L = 1, D = 0. The AP
+/// trampoline's GDT has it at the same selector (`crate::trampoline`).
+pub const KERNEL_CODE: u64 = 0x00AF_9B00_0000_FFFF;
+/// Present, DPL 0, data read/write accessed; also flat 32-bit data (D/B =
+/// 1), which the AP trampoline loads in protected mode.
+pub const KERNEL_DATA: u64 = 0x00CF_9300_0000_FFFF;
 /// Present, DPL 3, data read/write accessed.
 const USER_DATA: u64 = 0x00CF_F300_0000_FFFF;
 /// Present, DPL 3, code execute/read accessed, L = 1, D = 0.
@@ -658,6 +668,10 @@ mod tests {
         assert_eq!(kind(DEVICE_LAST), Kind::Device { irq: 191 });
         assert_eq!(kind(0xF0), Kind::Ipi);
         assert_eq!(kind(0xFC), Kind::Ipi);
+        // M11's two IPIs are the first two of the range.
+        assert_eq!((REMOTE_CALL, RESCHEDULE), (IPI_BASE, IPI_BASE + 1));
+        assert_eq!(kind(REMOTE_CALL), Kind::Ipi);
+        assert_eq!(kind(RESCHEDULE), Kind::Ipi);
         assert_eq!(kind(0xFD), Kind::Timer);
         assert_eq!(kind(0xFE), Kind::ApicError);
         assert_eq!(kind(0xFF), Kind::Spurious);

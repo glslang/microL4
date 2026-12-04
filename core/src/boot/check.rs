@@ -26,6 +26,7 @@ use crate::cap::{
 };
 use crate::handoff::{CMDLINE_MAX, RegionKind};
 use crate::slot::SlotMemory;
+use crate::smp::MAX_CORES;
 use crate::vspace::Span;
 
 /// A broken invariant.
@@ -449,8 +450,11 @@ pub fn check_bootinfo(plan: &BootPlan, bi: &BootInfo) -> Result<(), Violation> {
     {
         return bad("command line length or bytes after it");
     }
-    if bi.reserved0 != [0; 48] || bi.reserved1 != [0; 256] || bi.interrupts.reserved != [0; 24] {
+    if bi.reserved0 != [0; 44] || bi.reserved1 != [0; 256] || bi.interrupts.reserved != [0; 24] {
         return bad("reserved bytes not 0");
+    }
+    if bi.cores == 0 || bi.cores as usize > MAX_CORES {
+        return bad("cores not 1 to MAX_CORES");
     }
     let irq = &bi.interrupts;
     if irq.ecam_count as usize > MAX_ECAM
