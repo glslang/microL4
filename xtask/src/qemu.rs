@@ -573,11 +573,15 @@ mod tests {
 
     #[test]
     fn free_udp_ports_are_never_given_twice() {
+        // Only the uniqueness: whether a port given is still free when
+        // someone binds it is a race with every other socket on the host,
+        // `udp.rs`'s tests in this process among them, which bind
+        // ephemeral loopback ports in parallel and can be given one this
+        // test has just let go.
         let ports: Vec<u16> = (0..20).map(|_| free_udp_port().unwrap()).collect();
         for (i, p) in ports.iter().enumerate() {
             assert!(!ports[..i].contains(p), "{p} twice");
-            // Free: it binds.
-            UdpSocket::bind((Ipv4Addr::LOCALHOST, *p)).unwrap();
+            assert_ne!(*p, 0);
         }
     }
 
