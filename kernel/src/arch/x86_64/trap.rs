@@ -22,7 +22,9 @@
 //! interrupt path and idles again on a fresh stack, and two single-step
 //! `#DB`s a thread with TF set can raise in ring 0, which return at once:
 //! a `syscall`'s at `syscall_entry`, and the one `mov ss` defers past an
-//! `int3`, on the first instruction of the `#BP` stub.
+//! `int3`, on the first instruction of the `#BP` stub. An MSI on 8 or 10
+//! to 14, from either ring, never reaches a handler: its stub EOIs it and
+//! returns at once (R24, `trap_stub` below).
 //!
 //! With `selftest`, the test hooks of `tests/qemu/` live here too: the
 //! traps a `test=` raises, the idle and fatal-handler tests, and the resume
