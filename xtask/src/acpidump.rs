@@ -27,12 +27,13 @@ const CMDLINE: &str = "acpidump test=hello";
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runs the command: the dump from `from_log`, or from a QEMU boot with
-/// `qemu_args` added, written to `out` (default
+/// `smp` processors and `qemu_args` added, written to `out` (default
 /// `target/xtask/acpidump/acpi.dump`).
 pub fn run(
     profile: compile::Profile,
     from_log: Option<&Path>,
     out: Option<&Path>,
+    smp: u8,
     qemu_args: &[String],
 ) -> Result<ExitCode> {
     let (log, source) = match from_log {
@@ -46,7 +47,7 @@ pub fn run(
                 format!("a COM1 log, {}", file_name(path)),
             )
         }
-        None => boot(profile, qemu_args)?,
+        None => boot(profile, smp, qemu_args)?,
     };
     let mem = DumpMemory::parse(&log)?;
     mem.check()
@@ -100,12 +101,12 @@ fn file_name(path: &Path) -> String {
 
 /// Boots QEMU with the dump command line and returns COM1 up to the dump's
 /// `end` line, and a description of the machine.
-fn boot(profile: compile::Profile, qemu_args: &[String]) -> Result<(String, String)> {
+fn boot(profile: compile::Profile, smp: u8, qemu_args: &[String]) -> Result<(String, String)> {
     let art = compile::build(profile, &[Kernel::Selftest])?;
     let dir = xtask_dir().join("acpidump");
     let disk = image::build_disk(&dir, &art, Kernel::Selftest, Some(CMDLINE))?;
     let version = qemu::version()?;
-    let mut child = qemu::base_command(&disk)?
+    let mut child = qemu::base_command(&disk, smp)?
         .args(["-display", "none", "-serial", "stdio", "-monitor", "none"])
         .args(qemu_args)
         .stdin(Stdio::null())
@@ -151,15 +152,17 @@ fn boot(profile: compile::Profile, qemu_args: &[String]) -> Result<(String, Stri
         )
         .into());
     }
+    Ok((log, machine_description(&version, smp, qemu_args)))
+}
+
+/// The machine a dump came from, for its first line.
+fn machine_description(version: &str, smp: u8, qemu_args: &[String]) -> String {
     let args = if qemu_args.is_empty() {
         String::new()
     } else {
         format!(" {}", qemu_args.join(" "))
     };
-    Ok((
-        log,
-        format!("{version}: xtask's machine (q35, OVMF, -cpu max,la57=off, 256 MiB){args}"),
-    ))
+    format!("{version}: xtask's machine (q35, OVMF, -cpu max,la57=off, -smp {smp}, 256 MiB){args}")
 }
 
 /// What the parser makes of the dump, as the kernel's boot log will say it.
@@ -205,4 +208,21 @@ fn print_platform(p: &Platform) {
 /// Where the dump goes without `--out`.
 fn default_out() -> PathBuf {
     xtask_dir().join("acpidump/acpi.dump")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dump_names_the_processors() {
+        assert_eq!(
+            machine_description("QEMU emulator version 8.2.2", 2, &[]),
+            "QEMU emulator version 8.2.2: xtask's machine (q35, OVMF, -cpu max,la57=off, -smp 2, 256 MiB)"
+        );
+        assert_eq!(
+            machine_description("Q", 1, &["-machine".into(), "hpet=off".into()]),
+            "Q: xtask's machine (q35, OVMF, -cpu max,la57=off, -smp 1, 256 MiB) -machine hpet=off"
+        );
+    }
 }

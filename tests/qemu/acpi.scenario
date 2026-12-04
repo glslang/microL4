@@ -2,14 +2,16 @@
 # HPET and MCFG (docs/design.md, ACPI and the timer). The summary names each
 # table and what the kernel takes from it. QEMU's q35 has one I/O APIC, IRQ 0
 # on GSI 2, the PCI interrupts level-triggered, an HPET and one ECAM range.
+# Its MADT lists one processor for each that `smp:` gives: two here.
 cmdline: test=hello
+smp: 2
 exit: success
 expect: acpi: RSDP revision 2 at
 expect: acpi:   FACP at
 expect: acpi:   APIC at
 expect: acpi:   HPET at
 expect: acpi:   MCFG at
-expect: acpi: MADT flags 0x1 PCAT_COMPAT, 1 processor, LAPIC 0xfee00000
+expect: acpi: MADT flags 0x1 PCAT_COMPAT, 2 processors, LAPIC 0xfee00000
 expect: acpi: I/O APIC 0: ID 0 at 0xfec00000, GSI base 0
 expect: acpi: override ISA IRQ 0 -> GSI 2, edge, active high (flags 0x0)
 expect: acpi: override ISA IRQ 9 -> GSI 9, level, active high (flags 0xd)
