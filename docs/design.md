@@ -3745,7 +3745,8 @@ whether Hyper-V's virtual APIC refuses them is unchecked. The kernel takes
 interrupts only with
 IF = 1, in ring 3 or the idle loop ([Idle thread](#idle-thread)). A preemption
 point polls the LAPIC IRR words for `0x30`-`0xFE`, masking off `0x20`-`0x2F`
-in the word they share with `0x30`-`0x3F`, as seL4's
+in the word they share with `0x30`-`0x3F`, and from M11 `0xF0` too
+([Interrupts and IPIs](#interrupts-and-ipis)), as seL4's
 `apic_is_interrupt_pending` does (`src/arch/x86/kernel/xapic.c`); it never
 opens an `sti` window. M3 provides the poll as `arch::apic::interrupt_pending`,
 and the `ticks` scenario checks that it sees the timer with IF = 0.
@@ -8455,9 +8456,11 @@ contended and no IPI is sent.
   its number, never by its APIC ID.
 - A Processor Local APIC and a Processor Local x2APIC entry that name the
   same APIC ID are one processor, the first entry's.
-- At most `MAX_CORES` = 8: the BSP and up to seven others. Every other
-  processor is put in wait-for-SIPI by the start-up's first INIT and stays
-  there, and the boot log names the ones past the eighth. The limit sizes
+- At most `MAX_CORES` = 8: the BSP and up to seven others, taken from the
+  first eight usable processors the MADT lists. Every other processor is
+  put in wait-for-SIPI by the start-up's first INIT and stays there, and
+  the boot log counts the ones past the eighth, those with an x2APIC ID and
+  repeated entries. The limit sizes
   the static per-core memory below: each core costs about 128 KiB of
   `.bss`.
 
@@ -8470,7 +8473,9 @@ before step 10 starts the root task. The steps run in the order 6, 9, 7,
 1. **The trampoline's pages.** The BSP takes the first four consecutive
    4 KiB pages in `[0x1000, 0xA0000)` that the memory map gives as `USABLE`
    or `LOADER`: conventional or boot-services memory, free after
-   `ExitBootServices`. No untyped and no boot region lies below 1 MiB
+   `ExitBootServices`, and that hold nothing the kernel still uses: not its
+   image, the handoff block or BootInfo, which the loader may have placed
+   in `LOADER` memory. No untyped and no boot region lies below 1 MiB
    ([What each physical page becomes](#what-each-physical-page-becomes)),
    so these pages are the kernel's. If there are none, the kernel says so
    and runs on the BSP alone. Page 0 holds the code and a data block;
@@ -8485,8 +8490,9 @@ before step 10 starts the root task. The steps run in the order 6, 9, 7,
      executable 2 MiB page, so the trampoline runs on an identity map.
    - The data block: the trampoline's GDT, the far-jump targets patched for
      the page's address, the kernel PML4's physical address, the AP entry's
-     virtual address, and the next core's number, stack top and per-core
-     area.
+     virtual address, the next core's number, APIC ID, stack top and
+     per-core area, and its three flags, `started`, `ready` and `failed`
+     (`l4core::trampoline`).
 3. **Starting each AP.** The BSP first sends INIT (ICR delivery mode 101b,
    level assert) to all processors but itself, by the shorthand, and waits
    10 ms. That takes every other processor out of wherever the firmware
