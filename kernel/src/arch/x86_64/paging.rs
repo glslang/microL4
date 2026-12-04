@@ -35,7 +35,7 @@ use l4core::cap::{Cap, CapType};
 use l4core::cpu::Feature;
 use l4core::handoff::Handoff;
 use l4core::slot::{SlotAddr, SlotMemory};
-use l4core::smp::{CoreMask, MAX_CORES, RemoteCall};
+use l4core::smp::{MAX_CORES, RemoteCall};
 use l4core::vspace::{
     self, ADDR_4K, BACKREFS, BuildInput, ENTRIES, Flush, KERNEL_HALF, KernelLayout, KernelTables,
     PML4, PagingStore, STRUCTURE_LIMIT, Table,
@@ -290,10 +290,12 @@ fn paging_cr4() -> u64 {
 pub fn init_ap() {
     assert!(cpu::read_msr(cpu::IA32_EFER) & EFER_NXE != 0, "EFER.NXE");
     assert!(cpu::read_cr0() & CR0_WP != 0, "CR0.WP");
-    // SAFETY: the CPU has PAT (the AP's CPU check). Nothing is mapped with
-    // a PAT index whose type this changes but the device window, which the
-    // kernel PML4 already maps as the BSP's PAT reads it, and which this
-    // core has not touched yet.
+    // SAFETY: the CPU has PAT (the AP's CPU check). The kernel's PAT
+    // differs from the power-on one INIT leaves only at index 4, WC for
+    // WB, which nothing the kernel PML4 maps uses: the device window and
+    // the direct map's uncached pages use UC, the same index and type in
+    // both, so the reads this core already made through the window (its
+    // local APIC's ID and version) and every later access see one type.
     unsafe { cpu::write_msr(vspace::IA32_PAT, vspace::PAT_MSR) };
     let cr4 = paging_cr4();
     // SAFETY: as in `init`: the AP's CPU check found SMEP, SMAP and PGE,
@@ -390,24 +392,19 @@ impl PagingStore for Objects {
 pub fn apply(flush: Flush) {
     apply_here(flush);
     if flush != Flush::None {
-        let kernel = kernel_pml4().0;
-        let user = |pml4: u64| pml4 != 0 && pml4 != kernel;
-        smp::remote_call(RemoteCall::Flush(flush), other_cores(user));
+        let loaded = loaded();
+        let targets =
+            l4core::smp::flush_targets(&loaded[..smp::cores()], smp::core(), kernel_pml4().0);
+        smp::remote_call(RemoteCall::Flush(flush), targets);
     }
 }
 
-/// The other cores that run and whose recorded PML4 `wanted` accepts. The
-/// lock holder only: another core changes its record only under the lock
-/// or while serving the holder's remote call.
-fn other_cores(wanted: impl Fn(u64) -> bool) -> CoreMask {
-    let me = smp::core();
-    let mut mask = CoreMask::EMPTY;
-    for (k, loaded) in LOADED.iter().enumerate().take(smp::cores()) {
-        if k != me && wanted(loaded.load(Ordering::Relaxed)) {
-            mask.set(k);
-        }
-    }
-    mask
+/// The PML4 each core has recorded (`LOADED`), for `l4core::smp`'s target
+/// rules, which read the first `smp::cores()`. The lock holder only:
+/// another core changes its record only under the lock or while serving
+/// the holder's remote call.
+fn loaded() -> [u64; MAX_CORES] {
+    core::array::from_fn(|k| LOADED[k].load(Ordering::Relaxed))
 }
 
 /// Applies `flush` on this core only: `invlpg` for a page [H5], a CR3
@@ -537,7 +534,14 @@ pub fn finalise<K: SlotMemory + PagingStore + ?Sized>(k: &mut K, cap: Cap, last:
     if cap.cap_type() == CapType::Pml4 && last {
         let pml4 = cap.object();
         unload(pml4);
-        smp::remote_call(RemoteCall::Unload(pml4), other_cores(|l| l == pml4));
+        let loaded = loaded();
+        let targets = l4core::smp::unload_targets(&loaded[..smp::cores()], smp::core(), pml4);
+        smp::remote_call(RemoteCall::Unload(pml4), targets);
+        // No core keeps the PML4 in CR3 once its memory may be reused.
+        debug_assert!(
+            !self::loaded()[..smp::cores()].contains(&pml4),
+            "a core still has the dying PML4 {pml4:#x} loaded"
+        );
     }
     apply(vspace::finalise(k, cap, last));
 }

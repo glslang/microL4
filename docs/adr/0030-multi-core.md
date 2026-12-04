@@ -1,6 +1,6 @@
 # 0030: Multi-core under one big kernel lock, threads pinned to cores, every interrupt on core 0
 
-Status: proposed, M11 (2026-12-04). Amends ADRs 0007, 0008, 0013, 0014,
+Status: accepted, M11 (2026-12-04). Amends ADRs 0007, 0008, 0013, 0014,
 0015, 0020 and 0025 where they say "one core".
 
 ## Context
@@ -96,8 +96,9 @@ The rest of microL4 constrains the choice:
   kernel wait as well as delaying interrupts.
 - Over-flushing every core with a user PML4 loaded costs refills. Naming
   the VSpace in `Flush` would avoid it later.
-- Kernel memory grows by about 128 KiB of stacks per possible core, so
-  about 1 MiB for eight.
+- Kernel memory grows by 116 KiB of stacks per possible core, a kernel
+  stack and four IST stacks, each below a guard page (`kernel/linker.ld`
+  asserts it): 928 KiB for eight.
 - The threat model's "Out of scope: more than one core" becomes in scope.
   Briefs 2, 4 and 5 need a pass over the new code: stalls against revoke
   and delete, shootdown against retype, and the per-core stacks, GS and

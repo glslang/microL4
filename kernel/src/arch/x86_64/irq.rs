@@ -97,6 +97,26 @@ fn tick() {
     let _ = n;
 }
 
+/// An AP's timer tick taken in its idle loop (M11), handled without the
+/// kernel lock: the EOI and the count, and `true`; `false` for any other
+/// vector, or on core 0, whose idle ticks run the self-test hooks under
+/// the lock. An idle core has no current thread for `sched::tick` to
+/// charge, and a thread made runnable for it always brings a reschedule
+/// IPI (`sched::wake_remote`), whose entry takes the lock and schedules;
+/// taking the lock for the tick would only make the holder's preemption
+/// points fire (`smp::contended`), a hundred times a second for each idle
+/// core.
+pub fn idle_tick(vector: u8) -> bool {
+    let core = smp::core();
+    if core == 0 || trap::kind(vector) != Kind::Timer {
+        return false;
+    }
+    // The core's own local APIC and its own counter: no shared state.
+    apic::eoi();
+    TICKS[core].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
 /// Core `core`'s timer ticks so far.
 #[cfg(feature = "selftest")]
 pub fn ticks(core: usize) -> u64 {

@@ -63,6 +63,10 @@ fn kmain(handoff_phys: u64) -> ! {
     let (root, bi) = boot::make_root_space(boot, facts);
     boot::print_root_space(root, bi);
     // Step 11 (M11): the APs, which wait for `go`, and BootInfo's `cores`.
+    #[cfg(feature = "selftest")]
+    if cmdline::value(boot.cmdline(), "test") == Some("smp-late") {
+        arch::late_start_test();
+    }
     let bi = boot::start_cores(boot, facts, root, handoff_phys, bi);
 
     // A `test=` the kernel knows runs instead of the root task; any other
@@ -113,6 +117,7 @@ fn run_test(
         "nmi_stack" => arch::test_nmi_stack(),
         // Multi-core (M11).
         "smp" => arch::test_smp(),
+        "smp-late" => arch::test_smp_late(),
         "stack_overflow" => {
             kprintln!("recursing until the kernel stack overflows");
             let depth = overflow_stack(0);

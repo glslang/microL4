@@ -10,6 +10,8 @@
 //!   mailbox, as two words, and reads back with a total decoder.
 //! - [`CoreMask`]: a set of cores, for the remote call's `pending` mask and
 //!   the reschedule mask.
+//! - Whom a remote call reaches: [`flush_targets`] and [`unload_targets`]
+//!   from each core's recorded PML4, and [`stall_target`].
 //!
 //! `arch` owns the mailbox, the masks' atomics and the IPIs; everything here
 //! is plain values.
@@ -252,12 +254,104 @@ impl fmt::Display for CoreMask {
     }
 }
 
+/// The cores a remote `Flush` reaches (`docs/design.md`, "Translations"):
+/// every core but `me` whose recorded PML4, `loaded[core]`, is a user's,
+/// neither `kernel` nor 0 (none recorded). A core on the kernel PML4, idle
+/// or running a thread with no valid VSpace, holds no user translation.
+/// `loaded` has one entry for each core that runs, at most [`MAX_CORES`].
+pub fn flush_targets(loaded: &[u64], me: usize, kernel: u64) -> CoreMask {
+    targets(loaded, me, |pml4| pml4 != 0 && pml4 != kernel)
+}
+
+/// The cores a remote `Unload(pml4)` reaches, for a PML4 whose last
+/// capability goes (`docs/design.md`, "Deletion"): every core but `me`
+/// whose recorded PML4 is `pml4`.
+pub fn unload_targets(loaded: &[u64], me: usize, pml4: u64) -> CoreMask {
+    targets(loaded, me, |l| l == pml4)
+}
+
+fn targets(loaded: &[u64], me: usize, wanted: impl Fn(u64) -> bool) -> CoreMask {
+    let mut mask = CoreMask::EMPTY;
+    for (core, &pml4) in loaded.iter().enumerate().take(MAX_CORES) {
+        if core != me && wanted(pml4) {
+            mask.set(core);
+        }
+    }
+    mask
+}
+
+/// The core the holder on core `me` sends `Stall(t)` to, before it changes
+/// thread `t` (`docs/design.md`, "Stall"; seL4 `remoteTCBStall`): `t`'s
+/// affinity, if that is another core and it runs `t` (`runs`) or holds
+/// `t`'s FP state (`holds_fp`) or FS and GS bases (`holds_bases`);
+/// otherwise none, and the holder releases what its own core holds. A
+/// thread runs, and its state is held, only on its affinity's core, so no
+/// other core is asked.
+pub const fn stall_target(
+    me: usize,
+    affinity: usize,
+    runs: bool,
+    holds_fp: bool,
+    holds_bases: bool,
+) -> Option<usize> {
+    if affinity != me && (runs || holds_fp || holds_bases) {
+        Some(affinity)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
     use std::string::ToString;
     use std::vec::Vec;
+
+    const KERNEL: u64 = 0x10_0000;
+
+    #[test]
+    fn flushes_reach_the_other_cores_on_user_pml4s() {
+        let (a, b) = (0x20_0000, 0x30_0000);
+        // Core 0 is the holder; 1 runs A, 2 idles, 3 runs B, 4 has not
+        // recorded one yet.
+        let loaded = [a, a, KERNEL, b, 0];
+        assert_eq!(
+            flush_targets(&loaded, 0, KERNEL),
+            CoreMask::from_bits(0b1010)
+        );
+        // The holder is never a target, whatever it has loaded.
+        assert_eq!(
+            flush_targets(&loaded, 1, KERNEL),
+            CoreMask::from_bits(0b1001)
+        );
+        assert_eq!(flush_targets(&[KERNEL; 4], 0, KERNEL), CoreMask::EMPTY);
+        assert_eq!(flush_targets(&[a], 0, KERNEL), CoreMask::EMPTY);
+        assert_eq!(flush_targets(&[], 0, KERNEL), CoreMask::EMPTY);
+        // Only the first eight entries name cores.
+        assert_eq!(flush_targets(&[a; 9], 0, KERNEL), CoreMask::from_bits(0xFE));
+    }
+
+    #[test]
+    fn unloads_reach_the_other_cores_with_the_pml4() {
+        let (a, b) = (0x20_0000, 0x30_0000);
+        let loaded = [a, a, KERNEL, b, a];
+        assert_eq!(unload_targets(&loaded, 0, a), CoreMask::from_bits(0b1_0010));
+        assert_eq!(unload_targets(&loaded, 0, b), CoreMask::from_bits(0b1000));
+        assert_eq!(unload_targets(&loaded, 3, b), CoreMask::EMPTY);
+        assert_eq!(unload_targets(&loaded, 0, 0x40_0000), CoreMask::EMPTY);
+    }
+
+    #[test]
+    fn stalls_go_to_another_core_that_runs_or_holds_the_thread() {
+        // On the holder's own core: never a remote call.
+        for bits in 0..8u8 {
+            let (r, f, b) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            assert_eq!(stall_target(2, 2, r, f, b), None);
+            let want = (bits != 0).then_some(5);
+            assert_eq!(stall_target(2, 5, r, f, b), want, "{bits:03b}");
+        }
+    }
 
     #[test]
     fn vectors_are_the_vector_maps() {
@@ -455,6 +549,30 @@ mod tests {
                         || (kind == 6 && (arg >> 16 != 0 || arg & 0xFF >= 16))
                         || (kind == 7 && arg >= 16)
                 );
+            }
+        }
+
+        /// A flush reaches exactly the other cores on a user PML4, and an
+        /// unload exactly the other cores on the dying one.
+        #[test]
+        fn flush_and_unload_targets_are_exact(
+            loaded in proptest::collection::vec(
+                prop_oneof![Just(0u64), Just(KERNEL), Just(0x20_0000u64), Just(0x30_0000u64)],
+                0..=MAX_CORES,
+            ),
+            me in 0..MAX_CORES,
+            pml4 in prop_oneof![Just(0x20_0000u64), Just(0x30_0000u64)],
+        ) {
+            let flush = flush_targets(&loaded, me, KERNEL);
+            let unload = unload_targets(&loaded, me, pml4);
+            for core in 0..MAX_CORES {
+                let l = loaded.get(core).copied();
+                // After the flush, a core other than the holder may keep a
+                // user translation only if the remote call reached it.
+                let user = l.is_some_and(|l| l != 0 && l != KERNEL);
+                prop_assert_eq!(flush.contains(core), core != me && user);
+                prop_assert_eq!(unload.contains(core), core != me && l == Some(pml4));
+                prop_assert!(!unload.contains(core) || flush.contains(core));
             }
         }
 

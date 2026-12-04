@@ -864,7 +864,7 @@ row overrides an earlier one.
 | the GOP framebuffer, page-rounded | its own device untyped, listed first; none at all, and its pages nothing, if any 2 MiB page it touches is write-back in the direct map, if it reaches below 1 MiB or past `2^phys_addr_bits`, or if it overlaps the kernel image, the boot region, a `kernel_reserved` page, or `ACPI_NVS`, `FIRMWARE`, `BAD` or unknown memory (a debug kernel warns with the reason) | `fb` (M8) gets all of it or none of it, and no untyped may cover the ranges named ([ADR 0024](adr/0024-framebuffer-untyped-rejections.md)) |
 | any 2 MiB page the direct map maps write-back | no device untyped | a device frame would alias a WB mapping ([The kernel half](#the-kernel-half), H8); above the direct map's end nothing is mapped, so the rule stops there |
 | any 2 MiB page holding a kernel device page | no RAM untyped | the direct map maps it UC, so a RAM frame there would alias |
-| `[0, 1 MiB)` | nothing | no kernel object at physical address 0; legacy areas; the AP trampoline of the multi-core stretch goal |
+| `[0, 1 MiB)` | nothing | no kernel object at physical address 0; legacy areas; the AP trampoline (M11, "Start-up") |
 | the boot region | nothing | the root task's objects, outside every untyped as in seL4 |
 | `BootPlan.kernel_reserved`: the pages the kernel device window maps (local APIC, I/O APICs, HPET), the MSI window `[0xFEE0_0000, 0xFEF0_0000)`, a locked Hyper-V hypercall page | nothing | a holder could reprogram the timer, route interrupts, send itself an NMI, or overwrite the hypercall page |
 | RAM at or above the direct map's end, `min(phys_map_size, 64 GiB)` | nothing | the kernel cannot reach it; this row applies last |
@@ -8512,11 +8512,16 @@ before step 10 starts the root task. The steps run in the order 6, 9, 7,
    3. It waits up to 100 ms, by the TSC, for the AP to set `started`, then
       up to 100 ms more for `ready` or `failed`. On a timeout or `failed`,
       it reports the processor, sends it INIT again, which parks it in
-      wait-for-SIPI, and gives it no number. After `failed`, or no
-      `started`, it goes on to the next processor with the same number: an
-      AP's checks that can fail all come before it touches its core's
-      state. An AP that set `started` but neither flag may have begun on
-      that core's tables, so the BSP starts no more processors.
+      wait-for-SIPI, and gives it no number. After `failed` it goes on to
+      the next processor with the same number: an AP's checks that can
+      fail all come before it touches its core's state. After a timeout it
+      starts no more processors: an AP that set `started` but neither flag
+      may have begun on that core's tables, and one that never set
+      `started` may still start, late, from a STARTUP IPI the INIT left
+      pending (KVM and TCG both keep one), and would read the next
+      processor's block and run on its stack. So the block stays its own,
+      and such an AP that starts after all finds at `go` that its number
+      is past the cores, and halts.
 
    This is Intel's MP start-up sequence (SDM vol. 3, "MP Initialization";
    the timings are from memory). seL4's `start_cpu`
@@ -8560,8 +8565,8 @@ before step 10 starts the root task. The steps run in the order 6, 9, 7,
    Then it sets `ready`.
 6. **Waiting.** The BSP waits for `ready` or `failed` before it starts the
    next processor (step 3.3). When all are done it zeroes the trampoline's
-   pages, so no code and no kernel PML4 address stay in low memory, and it
-   prints the cores.
+   pages, so no code and no kernel PML4 address stay in low memory, unless
+   an AP timed out and may still run them; then it prints the cores.
 7. **`go`.** Each AP waits for `go`, which the BSP sets just before step 10,
    or before a kernel self-test that replaces step 10. Then it takes the
    lock and schedules. Its queues are empty, so it idles.
@@ -8617,9 +8622,14 @@ matter.
   before any `Objects::begin`. That is `from_user` (system calls,
   exceptions and interrupts from ring 3) and `interrupt_from_idle`, except
   the remote-call IPI's entry, which takes it only if its call stalled the
-  thread it interrupted ([Remote calls](#remote-calls)). The BSP takes it at
-  boot; an AP first takes it at `go`. The lock records its holder's core,
-  for the debug checks.
+  thread it interrupted ([Remote calls](#remote-calls)), and an AP's timer
+  tick in its idle loop, which only EOIs, counts the tick and idles again.
+  An idle core has no thread to charge, and a thread made runnable for it
+  always brings a reschedule IPI, which takes the lock; taking it for each
+  idle tick would only make the holder's preemption points fire, a hundred
+  times a second for each idle core. Core 0's idle ticks take it, for the
+  self-test hooks. The BSP takes it at boot; an AP first takes it at `go`.
+  The lock records its holder's core, for the debug checks.
 - **Released** at the end of every entry, after its last access to shared
   state.
   - In `exit_to_user`, the release comes after the exit frame is built on
@@ -8660,8 +8670,10 @@ does the same.
   a time. It writes the request, a kind and an argument, to the shared
   mailbox, then sets each target's bit in `pending` with a release store,
   sends each target an IPI on vector `0xF0`, and spins until `pending`,
-  read with acquire loads, is 0. A debug build panics after one second of
-  waiting, by the TSC, and names the cores that did not answer.
+  read with acquire loads, is 0. A debug build panics after ten seconds
+  of waiting, by the TSC, and names the cores that did not answer: long
+  enough that a host which deschedules a virtual processor for a while
+  does not panic the guest, and well inside a scenario's 60 seconds.
 - **Serving.** A target serves the request when it sees its bit (an
   acquire load), then clears the bit with a release store. It polls in
   two places: the lock's spin loop, where every entry waiting for the lock
@@ -8682,9 +8694,9 @@ does the same.
 
 | Kind | Sent to | The target |
 | --- | --- | --- |
-| `Flush(f)` | every other core whose loaded VSpace is a user PML4 | applies `f`: `invlpg`, or a CR3 reload ([Translations](#translations)) |
-| `Unload(pml4)` | every other core whose loaded VSpace is `pml4` | loads the kernel PML4 and records it |
-| `Stall(t)` | the core where `t` is current, or whose registers hold `t`'s FP state or FS/GS bases | makes itself hold nothing of `t` ([Stall](#stall)) |
+| `Flush(f)` | every other core whose loaded VSpace is a user PML4 (`l4core::smp::flush_targets`) | applies `f`: `invlpg`, or a CR3 reload ([Translations](#translations)) |
+| `Unload(pml4)` | every other core whose loaded VSpace is `pml4` (`unload_targets`) | loads the kernel PML4 and records it |
+| `Stall(t)` | the core where `t` is current, or whose registers hold `t`'s FP state or FS/GS bases (`stall_target`) | makes itself hold nothing of `t` ([Stall](#stall)) |
 | `Sint(action)` | core 0, from a holder on another core | performs the SINT write of `IRQControl_GetSint` or of the last SINT handler's deletion on its own SynIC, the only one the kernel sets up ([Interrupts and IPIs](#interrupts-and-ipis)) |
 
 ### Stall
@@ -8926,12 +8938,12 @@ decision of the kernel's depends on two reads agreeing.
 | Invariant | Enforced by | Milestone |
 | --- | --- | --- |
 | Shared kernel state is read or written only by the core holding the lock, or by a core serving the holder's remote call, and then only what the call names | `from_user` and `interrupt_from_idle` take the lock before `Objects::begin`, which checks it in debug builds; the release is the last thing before the exit stub or `sti; hlt` | M11 |
-| The holder's wait for a remote call is bounded: a core with IF = 0 reaches the spin loop, ring 3 or the idle loop in bounded time | every entry spins for the lock, and polls, before any long work; every exit leaves as soon as it releases; debug builds panic after one second | M11 |
+| The holder's wait for a remote call is bounded: a core with IF = 0 reaches the spin loop, ring 3 or the idle loop in bounded time | every entry spins for the lock, and polls, before any long work; every exit leaves as soon as it releases; debug builds panic after ten seconds | M11 |
 | A thread is current on at most one core, its affinity's, and is queued only in its affinity's queues | `sched`'s per-core checks at every exit; proptest over random operations from random cores; the model | M11 |
 | Before the holder touches a thread that another core holds, that core is made to hold nothing of it | `Stall` before every TCB invocation, on each TCB it names, and before suspend and finalisation; `smp-stall` | M11 |
 | A stalled core chooses anew once it holds the lock | the stall sets its action to `ChooseNew` | M11 |
 | Once an unmap, a remap or a table's removal returns, no core holds the removed translation | `paging::apply` sends `Flush` to every core with a user PML4 loaded, and waits; `smp-shootdown` | M11 |
-| No core's CR3 holds a finalised PML4 | `Unload` from PML4 finalisation | M11 |
+| No core's CR3 holds a finalised PML4 | `Unload` from PML4 finalisation, to the cores `l4core::smp::unload_targets` names; debug builds assert afterwards that no core's recorded PML4 is the dying one; `redteam-paging` deletes the PML4 a thread runs in on core 1, which fails that assertion without the `Unload` | M11 |
 | A thread's FP state and bases are in its TCB or held by one core | per-core owners; `Stall` saves them; `smp-fpu` | M11 |
 | Device interrupts, MSIs and SynIC messages arrive on core 0 only | the BSP's APIC ID, stored at boot, in every route | M11 |
 

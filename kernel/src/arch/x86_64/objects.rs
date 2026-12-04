@@ -539,11 +539,13 @@ impl Threads for Objects {
         fpu::release(t);
         thread::release_bases(self, t);
         let k = self.affinity(t);
-        if k != self.core
-            && (self.scheduler_of(k).current() == Some(t)
-                || fpu::holds(k, t)
-                || thread::holds_bases(k, t))
-        {
+        if let Some(k) = l4core::smp::stall_target(
+            self.core,
+            k,
+            self.scheduler_of(k).current() == Some(t),
+            fpu::holds(k, t),
+            thread::holds_bases(k, t),
+        ) {
             smp::remote_call(RemoteCall::Stall(t.get()), CoreMask::single(k));
         }
     }
