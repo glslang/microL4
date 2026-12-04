@@ -12,6 +12,7 @@
 
 use core::fmt;
 
+use crate::smp::MAX_CORES;
 use crate::window::{self, DeviceWindow, MAX_IOAPICS};
 
 pub mod dump;
@@ -44,6 +45,16 @@ pub const MAX_ECAM: usize = 4;
 pub const MAX_WARNINGS: usize = 16;
 /// The MADT flag saying the machine also has dual 8259 PICs.
 pub const PCAT_COMPAT: u32 = 1 << 0;
+/// A Processor Local APIC or x2APIC entry's flag bit 0: the processor is
+/// enabled and can be started.
+pub const PROCESSOR_ENABLED: u32 = 1 << 0;
+/// A processor entry's flag bit 1 (ACPI 6.3 and later): the processor is
+/// not enabled but can be enabled later. The kernel starts no processor
+/// after boot, so it ignores entries with this bit alone.
+pub const PROCESSOR_ONLINE_CAPABLE: u32 = 1 << 1;
+/// The xAPIC broadcast ID: a processor whose local APIC ID is this or above
+/// cannot be addressed in xAPIC mode, in which the kernel stays.
+pub const XAPIC_BROADCAST: u32 = 0xFF;
 
 /// The common table header: signature, length, revision, checksum, OEM and
 /// creator fields.
@@ -366,7 +377,20 @@ pub struct TableInfo {
     pub length: u32,
 }
 
-/// The MADT's fixed fields.
+/// An enabled processor the kernel can start, from a Processor Local APIC
+/// (type 0) or Processor Local x2APIC (type 9) entry (`docs/design.md`,
+/// "Cores and their numbers").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Processor {
+    /// Its local APIC ID, below [`XAPIC_BROADCAST`].
+    pub apic_id: u8,
+    /// Its ACPI processor UID: 8 bits in a type 0 entry, 32 in a type 9.
+    pub uid: u32,
+    /// The entry's flags, [`PROCESSOR_ENABLED`] among them.
+    pub flags: u32,
+}
+
+/// The MADT's fixed fields and its processors.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Madt {
     /// The table's physical address.
@@ -378,13 +402,87 @@ pub struct Madt {
     pub lapic_overridden: bool,
     /// `PCAT_COMPAT` and the reserved bits.
     pub flags: u32,
-    /// Local APIC and local x2APIC entries marked enabled.
+    /// Local APIC and local x2APIC entries marked enabled, whatever their
+    /// APIC ID: `cpus.len() + cpus_dropped + cpus_x2apic + cpus_repeated`.
     pub processors: u32,
+    /// The first [`MAX_CORES`] enabled processors with an APIC ID below
+    /// [`XAPIC_BROADCAST`], in MADT order, each APIC ID once. ACPI asks
+    /// firmware to list the boot processor first ("MADT Processor Local
+    /// APIC / SAPIC Structure Entry Order"), so it is normally `cpus[0]`;
+    /// [`Madt::aps`] does not rely on that.
+    pub cpus: List<Processor, MAX_CORES>,
+    /// Enabled processors with an APIC ID below [`XAPIC_BROADCAST`] that
+    /// came after `cpus` was full, each APIC ID once: they stay in
+    /// wait-for-SIPI, and the boot log says how many.
+    pub cpus_dropped: u32,
+    /// Enabled processors with an APIC ID of [`XAPIC_BROADCAST`] or above,
+    /// which xAPIC mode cannot address: an x2APIC entry with a large ID, or
+    /// a type 0 or 9 entry with ID `0xFF`, which counts once. Not in
+    /// `cpus`; the boot log says how many. Two x2APIC entries naming the
+    /// same ID above `0xFF` (no Local APIC entry can) both count: telling
+    /// them apart would need a set of 32-bit IDs.
+    pub cpus_x2apic: u32,
+    /// Enabled entries skipped because an earlier enabled entry named the
+    /// same APIC ID, of `0xFF` or below: a Local APIC and a Local x2APIC
+    /// entry for one processor, say. The first one counts.
+    pub cpus_repeated: u32,
+}
+
+/// The APIC IDs from 0 to `0xFF` that enabled MADT entries named so far,
+/// so a processor that two entries name counts once.
+#[derive(Clone, Copy, Default)]
+struct ApicIds([u64; 4]);
+
+impl ApicIds {
+    /// Adds `id`; `false` if it was there already.
+    fn insert(&mut self, id: u8) -> bool {
+        let (word, bit) = (usize::from(id / 64), 1u64 << (id % 64));
+        let new = self.0[word] & bit == 0;
+        self.0[word] |= bit;
+        new
+    }
 }
 
 impl Madt {
     pub fn pcat_compat(&self) -> bool {
         self.flags & PCAT_COMPAT != 0
+    }
+
+    /// Counts an enabled processor entry: in `cpus_repeated` if `seen`
+    /// holds its APIC ID, else in `cpus_x2apic` for an ID of `0xFF` or
+    /// above, else in `cpus` or, once that is full, `cpus_dropped`.
+    fn add_processor(&mut self, seen: &mut ApicIds, apic_id: u32, uid: u32, flags: u32) {
+        let count = |n: &mut u32| *n = n.saturating_add(1);
+        count(&mut self.processors);
+        if let Ok(id) = u8::try_from(apic_id)
+            && !seen.insert(id)
+        {
+            return count(&mut self.cpus_repeated);
+        }
+        let id = match u8::try_from(apic_id) {
+            Ok(id) if apic_id < XAPIC_BROADCAST => id,
+            _ => return count(&mut self.cpus_x2apic),
+        };
+        let cpu = Processor {
+            apic_id: id,
+            uid,
+            flags,
+        };
+        if !self.cpus.push(cpu) {
+            count(&mut self.cpus_dropped);
+        }
+    }
+
+    /// The processors to start besides the boot processor, whose local APIC
+    /// ID is `bsp`, in MADT order: every entry of [`Madt::cpus`] but the
+    /// BSP's, at most `MAX_CORES - 1`, so that with the BSP they number at
+    /// most [`MAX_CORES`] even if the BSP is not among `cpus`.
+    pub fn aps(&self, bsp: u8) -> impl Iterator<Item = Processor> + '_ {
+        self.cpus
+            .iter()
+            .filter(move |p| p.apic_id != bsp)
+            .take(MAX_CORES - 1)
+            .copied()
     }
 }
 
@@ -805,8 +903,9 @@ fn parse_madt<M: PhysRead + ?Sized>(t: &Table<'_, M>, p: &mut Platform) -> Resul
         lapic: lapic.into(),
         lapic_overridden: false,
         flags,
-        processors: 0,
+        ..Madt::default()
     };
+    let mut seen = ApicIds::default();
     let mut off = MADT_ENTRIES;
     while off < t.len {
         let (Some(kind), Some(length)) = (t.u8(off), t.u8(off + 1)) else {
@@ -818,7 +917,7 @@ fn parse_madt<M: PhysRead + ?Sized>(t: &Table<'_, M>, p: &mut Platform) -> Resul
         }
         match madt_min_len(kind) {
             Some(min) if len < min => p.warn(Warning::ShortEntry { kind, length }),
-            Some(_) => madt_entry(t, off, kind, p).ok_or(bad(off))??,
+            Some(_) => madt_entry(t, off, kind, p, &mut seen).ok_or(bad(off))??,
             None => {}
         }
         // At least 2, and `off + len` <= `t.len` <= 1 MiB.
@@ -835,13 +934,23 @@ fn madt_entry<M: PhysRead + ?Sized>(
     off: u32,
     kind: u8,
     p: &mut Platform,
+    seen: &mut ApicIds,
 ) -> Option<Result<(), AcpiError>> {
-    const ENABLED: u32 = 1 << 0;
     match kind {
+        // Type 0: UID (8 bits) at 2, APIC ID (8 bits) at 3, flags at 4.
+        // Type 9: two reserved bytes, x2APIC ID at 4, flags at 8, UID at 12.
         MADT_LOCAL_APIC | MADT_LOCAL_X2APIC => {
-            let flags = t.u32(off + if kind == MADT_LOCAL_APIC { 4 } else { 8 })?;
-            if flags & ENABLED != 0 {
-                p.madt.processors = p.madt.processors.saturating_add(1);
+            let (apic_id, flags, uid) = if kind == MADT_LOCAL_APIC {
+                (
+                    t.u8(off + 3)?.into(),
+                    t.u32(off + 4)?,
+                    t.u8(off + 2)?.into(),
+                )
+            } else {
+                (t.u32(off + 4)?, t.u32(off + 8)?, t.u32(off + 12)?)
+            };
+            if flags & PROCESSOR_ENABLED != 0 {
+                p.madt.add_processor(seen, apic_id, uid, flags);
             }
         }
         MADT_IO_APIC => {

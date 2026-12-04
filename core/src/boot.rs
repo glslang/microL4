@@ -936,7 +936,8 @@ pub struct BootFacts<'a> {
 }
 
 /// Writes every BootInfo field except `untyped_list`, which [`untyped`]
-/// writes.
+/// writes. `cores` is 1, the BSP; from M11 boot step 11, which runs after
+/// this step 9, raises it to the number of cores that started.
 pub fn fill_bootinfo(bi: &mut BootInfo, plan: &BootPlan, slots: &SlotPlan, facts: &BootFacts) {
     let cmdline_len = facts.cmdline.len().min(CMDLINE_MAX);
     let mut cmdline = [0; CMDLINE_MAX];
@@ -967,7 +968,10 @@ pub fn fill_bootinfo(bi: &mut BootInfo, plan: &BootPlan, slots: &SlotPlan, facts
     bi.phys_addr_bits = plan.input.phys_addr_bits;
     bi.cmdline_len = cmdline_len as u64;
     bi.cmdline = cmdline;
-    bi.reserved0 = [0; 48];
+    // The BSP alone, until boot step 11 starts the others and writes the
+    // count (M11).
+    bi.cores = 1;
+    bi.reserved0 = [0; 44];
     bi.interrupts = facts.interrupts;
     bi.reserved1 = [0; 256];
 }

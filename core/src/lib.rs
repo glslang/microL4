@@ -5,8 +5,9 @@
 //! handoff ABI, the ELF parser and the command-line parser (M0), the
 //! capability core (M2): capabilities and slots, the derivation list, capability
 //! addressing, the slot operations and untyped retype; from M3 the CPU
-//! feature check and the kernel device window; and from M7 interrupts
-//! ([`irq`]) and I/O ports ([`ioport`]).
+//! feature check and the kernel device window; from M7 interrupts
+//! ([`irq`]) and I/O ports ([`ioport`]); and from M11 the multi-core pieces
+//! ([`smp`], [`trampoline`]).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -45,9 +46,11 @@ pub mod objmem;
 pub mod regs;
 pub mod sched;
 pub mod slot;
+pub mod smp;
 pub mod syscall;
 pub mod tcb;
 pub mod timer;
+pub mod trampoline;
 pub mod trap;
 pub mod untyped;
 pub mod vspace;
