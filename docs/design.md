@@ -8893,7 +8893,9 @@ other, and no decision of the kernel's depends on two reads agreeing.
   beside every earlier test. The kernel test `smp` checks that every AP
   starts and ticks. The root-task tests `smp-parallel`, `smp-ipc`,
   `smp-shootdown`, `smp-stall`, `smp-fpu` and `smp-fuzz` run with
-  `smp: 4`.
+  `smp: 4`. `smp-fuzz` runs M10's fuzzer as four worlds, one a core, whose
+  `F` also issues `TCB_SetAffinity`; `cargo xtask fuzz --smp 4` runs its
+  million, ten seeds of four worlds at 25,000 invocations each.
 
 ### Invariants
 

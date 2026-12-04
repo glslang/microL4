@@ -45,10 +45,14 @@ commands:
                     which only MICROL4_BLESS=1 cargo test -p xtask
                     tui_screendumps writes
   fuzz [--seeds <a>-<b>] [--count <n>] [--kernel release] [--release]
+       [--smp 4]
                     the M10 fuzzer campaign: test=redteam-fuzz, one
                     scenario a seed (default seeds 1-10 at 100000
                     invocations each, the million), two at a time, logs in
-                    target/xtask/scenarios/fuzz-<seed>/; no host tests
+                    target/xtask/scenarios/fuzz-<seed>/; no host tests.
+                    With --smp 4 (M11), test=smp-fuzz on four processors:
+                    four worlds, one a core, each making the count
+                    (default 25000, so 1-10 is the million again)
   clippy            clippy with -D warnings on every crate and target
   gdb [--smp <n>]   boot under QEMU paused, with GDB attached
   acpidump [--smp <n>] [-- <qemu args>]
@@ -65,7 +69,8 @@ options:
   --kernel <name>   the kernel image, run and gdb boot: selftest (the
                     default), or release, built without features
   --smp <n>         the processors run, gdb and acpidump give the machine,
-                    1 to 8 (default 2); a scenario sets them with smp:
+                    1 to 8 (default 2); a scenario sets them with smp:;
+                    fuzz takes only 4, for test=smp-fuzz
   --seeds <a>-<b>   the seeds fuzz runs
   --count <n>       invocations a fuzz seed makes
   --out <file>      where acpidump writes the dump
@@ -236,7 +241,9 @@ fn dispatch(opts: &Options) -> Result<ExitCode> {
         "test" => return test(profile, &opts.rest, opts.bless),
         "fuzz" => {
             let (a, b) = opts.seeds.unwrap_or((1, 10));
-            return fuzz(profile, kernel, a..=b, opts.count.unwrap_or(100_000));
+            let smp = opts.smp.is_some();
+            let count = opts.count.unwrap_or(if smp { 25_000 } else { 100_000 });
+            return fuzz(profile, kernel, a..=b, count, smp);
         }
         "acpidump" => {
             return acpidump::run(
@@ -264,12 +271,18 @@ fn check_options(opts: &Options) -> Result<()> {
     if opts.nic && command != "run" {
         return Err("--nic is only for `run`; a scenario asks for one with `nic:`".into());
     }
-    if opts.smp.is_some() && !matches!(command, "run" | "gdb" | "acpidump") {
+    if opts.smp.is_some() && !matches!(command, "run" | "gdb" | "acpidump" | "fuzz") {
         return Err(
-            "--smp is only for `run`, `gdb` and `acpidump`; a scenario sets its processors \
-             with `smp:`"
+            "--smp is only for `run`, `gdb`, `acpidump` and `fuzz`; a scenario sets its \
+             processors with `smp:`"
                 .into(),
         );
+    }
+    if command == "fuzz" && opts.smp.is_some_and(|n| n != SMP_FUZZ_CORES) {
+        return Err(format!(
+            "fuzz takes only --smp {SMP_FUZZ_CORES}, test=smp-fuzz's {SMP_FUZZ_CORES} worlds"
+        )
+        .into());
     }
     if opts.smp.is_some() && opts.from_log.is_some() {
         return Err("--from-log boots nothing, so it takes no --smp".into());
@@ -357,26 +370,44 @@ fn test(profile: compile::Profile, only: &[String], bless: bool) -> Result<ExitC
     })
 }
 
+/// The processors, and worlds, of `test=smp-fuzz` (M11), the only
+/// `--smp` that `cargo xtask fuzz` takes.
+const SMP_FUZZ_CORES: u8 = 4;
+
 /// The scenario `cargo xtask fuzz` runs for one seed
 /// (`docs/threat-model.md`, "The fuzzer campaign needs one xtask
 /// command"): `test=redteam-fuzz` with the seed and count, the start and
 /// end lines, no `KERNEL PANIC` or `TEST FAIL`, and the success exit; on
 /// the release kernel W prints through COM1's IOPort (`fuzz.release=1`).
-fn fuzz_scenario(seed: u64, count: u64, kernel: Kernel) -> String {
+/// With `smp` (M11), `test=smp-fuzz` on four processors instead, whose
+/// four worlds each make `count` invocations, world 0 from `seed`.
+fn fuzz_scenario(seed: u64, count: u64, kernel: Kernel, smp: bool) -> String {
     let release = kernel == Kernel::Release;
+    let test = if smp { "smp-fuzz" } else { "redteam-fuzz" };
     let mut s = format!(
-        "cmdline: test=redteam-fuzz fuzz.seed={seed} fuzz.count={count}{}\n",
+        "cmdline: test={test} fuzz.seed={seed} fuzz.count={count}{}\n",
         if release { " fuzz.release=1" } else { "" }
     );
     if release {
         s.push_str("kernel: release\n");
     }
-    s.push_str(&format!(
-        "forbid: KERNEL PANIC\nforbid: TEST FAIL\n\
-         expect: redteam: fuzz: seed {seed}: {count} invocations in epochs of\n\
-         expect: redteam: fuzz: seed {seed}: {count} invocations,\n\
-         expect: TEST PASS\nexit: success\n"
-    ));
+    s.push_str("forbid: KERNEL PANIC\nforbid: TEST FAIL\n");
+    if smp {
+        let total = count * u64::from(SMP_FUZZ_CORES);
+        s.push_str(&format!(
+            "smp: {SMP_FUZZ_CORES}\n\
+             expect: redteam: fuzz: smp: {SMP_FUZZ_CORES} worlds on cores 0 to {}\n\
+             expect: redteam: fuzz: core 0: seed {seed}: {count} invocations,\n\
+             expect: redteam: fuzz: smp: {SMP_FUZZ_CORES} worlds, {total} invocations,\n",
+            SMP_FUZZ_CORES - 1
+        ));
+    } else {
+        s.push_str(&format!(
+            "expect: redteam: fuzz: seed {seed}: {count} invocations in epochs of\n\
+             expect: redteam: fuzz: seed {seed}: {count} invocations,\n"
+        ));
+    }
+    s.push_str("expect: TEST PASS\nexit: success\n");
     s
 }
 
@@ -388,9 +419,16 @@ fn fuzz(
     kernel: Kernel,
     seeds: std::ops::RangeInclusive<u64>,
     count: u64,
+    smp: bool,
 ) -> Result<ExitCode> {
+    let name = if smp { "smp-fuzz" } else { "fuzz" };
     let scenarios = seeds
-        .map(|seed| scenario::parse(&format!("fuzz-{seed}"), &fuzz_scenario(seed, count, kernel)))
+        .map(|seed| {
+            scenario::parse(
+                &format!("{name}-{seed}"),
+                &fuzz_scenario(seed, count, kernel, smp),
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     let art = compile::build(profile, &[Kernel::Selftest, Kernel::Release])?;
     let goldens = scenario::Goldens {
@@ -404,9 +442,11 @@ fn fuzz(
         .filter(|r| !r.passed)
         .map(|r| r.name.as_str())
         .collect();
+    let worlds = if smp { u64::from(SMP_FUZZ_CORES) } else { 1 };
     println!(
-        "\nfuzz: {} seeds of {count} invocations: {} passed, {} failed",
+        "\n{name}: {} seeds of {} invocations: {} passed, {} failed",
         results.len(),
+        count * worlds,
         results.len() - failed.len(),
         failed.len()
     );
@@ -490,7 +530,7 @@ mod fuzz_tests {
     #[test]
     fn the_fuzz_scenarios_parse_with_their_checks() {
         for kernel in [Kernel::Selftest, Kernel::Release] {
-            let s = scenario::parse("fuzz-7", &fuzz_scenario(7, 100_000, kernel)).unwrap();
+            let s = scenario::parse("fuzz-7", &fuzz_scenario(7, 100_000, kernel, false)).unwrap();
             assert_eq!(s.kernel, kernel);
             assert!(s.cmdline.contains("fuzz.seed=7 fuzz.count=100000"));
             assert_eq!(
@@ -500,6 +540,26 @@ mod fuzz_tests {
             assert_eq!(s.forbid, ["KERNEL PANIC", "TEST FAIL"]);
             assert_eq!(s.steps.len(), 3);
             assert_eq!(s.smp, qemu::DEFAULT_SMP);
+        }
+    }
+
+    /// `--smp 4` runs `test=smp-fuzz` on four processors, and expects
+    /// world 0's end line and the four worlds' total.
+    #[test]
+    fn the_smp_fuzz_scenarios_parse_with_their_checks() {
+        for kernel in [Kernel::Selftest, Kernel::Release] {
+            let text = fuzz_scenario(3, 25_000, kernel, true);
+            let s = scenario::parse("smp-fuzz-3", &text).unwrap();
+            assert_eq!(s.kernel, kernel);
+            assert_eq!(s.smp, 4);
+            assert!(
+                s.cmdline
+                    .starts_with("test=smp-fuzz fuzz.seed=3 fuzz.count=25000")
+            );
+            assert_eq!(s.forbid, ["KERNEL PANIC", "TEST FAIL"]);
+            assert_eq!(s.steps.len(), 4);
+            assert!(text.contains("expect: redteam: fuzz: core 0: seed 3: 25000 invocations,\n"));
+            assert!(text.contains("expect: redteam: fuzz: smp: 4 worlds, 100000 invocations,\n"));
         }
     }
 }
@@ -559,13 +619,21 @@ mod option_tests {
         }
         let e = parse(&["run", "--smp"]).err().unwrap().to_string();
         assert_eq!(e, "--smp needs a number");
-        for command in ["test", "build", "image", "fuzz", "clippy"] {
+        for command in ["test", "build", "image", "clippy"] {
             let e = refused(&[command, "--smp", "4"]);
             assert!(
-                e.starts_with("--smp is only for `run`, `gdb` and `acpidump`"),
+                e.starts_with("--smp is only for `run`, `gdb`, `acpidump` and `fuzz`"),
                 "{e}"
             );
         }
+        for value in ["1", "2", "8"] {
+            assert_eq!(
+                refused(&["fuzz", "--smp", value]),
+                "fuzz takes only --smp 4, test=smp-fuzz's 4 worlds"
+            );
+        }
+        let o = parse(&["fuzz", "--smp", "4", "--seeds", "1-2"]).unwrap();
+        check_options(&o).unwrap();
         assert_eq!(
             refused(&["acpidump", "--from-log", "com1.log", "--smp", "2"]),
             "--from-log boots nothing, so it takes no --smp"
