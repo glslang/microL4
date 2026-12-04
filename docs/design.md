@@ -44,6 +44,7 @@ source (`manual/parts/*.tex`) and kernel files in
 | [Framebuffer, terminal and TUI](#framebuffer-terminal-and-tui) | (user-space servers: `fb`, `term`, `tui`) | M8 |
 | [Networking](#networking) | (user-space servers: `virtio-net`, `vmbus`, `netvsc`, `net`, `echo`) | M9 |
 | [Red team (M10)](#red-team-m10) | | M10 |
+| [Multi-core (M11)](#multi-core-m11) | (stretch goal made M11) | M11 |
 | [Open questions](#open-questions) | | |
 
 ## Kernel execution model
@@ -1159,7 +1160,9 @@ vectors 32 to 255.
 `this`, its own address (offset 0), `kernel_stack_top` (8), `user_rsp` (16).
 `swapgs` runs once per entry from ring 3 and once per exit to it, so GS
 points at `PerCpu` in ring 0 and at the user's GS base in ring 3.
-Only the stubs use GS; Rust uses the static. seL4's uniprocessor build has no
+Only the stubs use GS; Rust uses the static, until M11, which gives each core
+its own `PerCpu` and has Rust read its core's number through GS
+([Per-core state](#per-core-state)). seL4's uniprocessor build has no
 `swapgs` (`MAYBE_SWAPGS`, `src/arch/x86/64/traps.S`); microL4 keeps it, as
 PLAN.md asks, which readies the stubs for multi-core
 ([ADR 0008](adr/0008-kernel-entry-and-exit.md)). An IDT stub swaps when the
@@ -1368,7 +1371,10 @@ the one to RIP 0 included, whose fetch faults in ring 3).
 These handlers never read GS and never use the interrupted RSP, so an NMI or
 #DB at the first instruction of `syscall_entry`, while RSP is still the
 user's, is safe. The kernel sends no NMIs outside the `nmi_stack` test hook,
-so one means a hardware error, a
+and from M11 a panic's or `DebugHalt`'s halt of the other cores
+([Panics, output and debugging](#panics-and-the-debug-output)), which
+only a core already halting receives. So any other NMI means a hardware
+error, a
 host operator, or a bus-master device whose driver programmed an NMI (or a
 vector-18) MSI, which is as strong as DMA
 ([MSI (M9) and the trust model](#msi-m9-and-the-trust-model)); as it is
@@ -2413,7 +2419,8 @@ caller may not be the target of Read/WriteRegisters nor either side of
 CopyRegisters. Priority setters check an authority TCB's MCP
 ([Priorities and MCP](#priorities-and-mcp)).
 
-Dropped: SetAffinity (one core); SetBreakpoint, GetBreakpoint,
+Dropped: SetAffinity until M11, which adds it as `TCB_SetAffinity`
+([Threads and affinity](#per-core-scheduling-and-affinity)); SetBreakpoint, GetBreakpoint,
 UnsetBreakpoint, ConfigureSingleStepping (no hardware debug API, so DR7 keeps
 its reset value `0x400`, with no breakpoint enabled); SetEPTRoot (no VT-x); SetFlags (every thread has FP state);
 SetTimeoutEndpoint (MCS). Nothing is added.
@@ -2584,7 +2591,7 @@ nothing; the thread stays stopped.
 | Undefined flag bits are ignored; bits 8 and up go to `Arch_decodeTransfer`, which ignores them on x86 (`src/arch/x86/object/tcb.c`) | any undefined bit returns InvalidArgument 0 | explicit errors; a flag added later cannot be silently ignored by an older kernel |
 | Configure and SetSpace take `vspace_root_data`, which x86 ignores (`Arch_updateCapData`) | dropped | dead argument |
 | Configure and SetIPCBuffer need a frame capability even for address 0 | not needed for address 0 | simpler calls |
-| SetFlags, SetAffinity, breakpoint invocations, SetEPTRoot; VCPU objects and `seL4_VMEnter` (manual "Virtualisation") | dropped | always FP, one core, no debug API, no VT-x |
+| SetFlags, SetAffinity, breakpoint invocations, SetEPTRoot; VCPU objects and `seL4_VMEnter` (manual "Virtualisation") | dropped; SetAffinity added in M11 | always FP, one core until M11, no debug API, no VT-x |
 | Non-MCS `cancelIPC` clears a pending fault only for `BlockedOnReply` (`src/object/endpoint.c`) | clears it in every state, as seL4's MCS build does | a thread suspended mid-fault could otherwise send a stale fault on its next Send |
 
 ## Scheduling
@@ -2731,7 +2738,7 @@ the idle loop and the tick glue.
 | Domain scheduler (manual "Domains") | none | one domain, seL4's default too (`KernelNumDomains` 1 in `config.cmake`) |
 | MCS scheduling contexts, budgets, passive threads, donation, timeout faults (manual "MCS Scheduling" to "Scheduling algorithm") | none | PLAN.md: classic scheduler; MCS is a stretch goal |
 | Idle thread is a TCB, `ksIdleThread` | a static kernel context | nothing to invoke, retype or delete |
-| SMP affinity | none | one core |
+| SMP affinity | none until M11; from M11 `tcbAffinity` and per-core queues ([Multi-core (M11)](#multi-core-m11)) | one core until M11 |
 
 ## FP and SIMD
 
@@ -3701,7 +3708,9 @@ its handler ([ADR 0019](adr/0019-irqcontrol.md)).
 | `0x00`-`0x1F` | CPU exceptions | from ring 3: a fault to the thread's handler ([Faults](#faults)), except NMI, #DF and #MC, which panic ([NMI, double fault, machine check and debug](#nmi-double-fault-machine-check-and-debug)); 9, 15, 17 and 20 to 31 cannot occur and panic from either ring; from ring 0: panic with the decoded frame (M3), except a `#DB` at `syscall_entry` or at the #BP stub's first instruction, which returns ([NMI, double fault, machine check and debug](#nmi-double-fault-machine-check-and-debug)); an MSI on 8 or 10 to 14, from either ring: EOI'd by its stub, which returns before reading the frame (R24, [Kernel entry and exit](#kernel-entry-and-exit)) |
 | `0x20`-`0x2F` | 8259 PIC, remapped here and masked | never expected; spurious: no EOI unless the vector's ISR bit is set (an injected MSI) |
 | `0x30`-`0xEF` | 192 device vectors, allocated by the kernel to I/O APIC pins, MSIs and SINTs | IRQ number = vector - `0x30`; see [Delivery](#delivery-1) |
-| `0xF0`-`0xFC` | reserved for IPIs (multi-core stretch goal) | unexpected: logged in debug builds, EOI |
+| `0xF0` | remote call between cores (M11) | served, EOI ([Remote calls](#remote-calls)) |
+| `0xF1` | reschedule between cores (M11) | EOI, then schedule ([Threads and affinity](#per-core-scheduling-and-affinity)) |
+| `0xF2`-`0xFC` | reserved | unexpected: logged in debug builds, EOI |
 | `0xFD` | local APIC timer, 100 Hz | EOI, then the scheduler tick ([Timer tick](#timer-tick)) |
 | `0xFE` | local APIC error | read and clear ESR, log in debug builds, EOI |
 | `0xFF` | local APIC spurious vector | return; EOI only if its ISR bit is set. A real spurious interrupt sets none and must get no EOI (SDM, from memory); an MSI on `0xFF` sets one, which would otherwise stay set and hold back every vector (M10 brief 7; R23's hardening, [`m10-msi-spurious-vector.md`](redteam/m10-msi-spurious-vector.md)) |
@@ -8418,6 +8427,500 @@ each brief's tests and findings, the accepted risks they added (R23 to
 R26) or re-tested, and what waits for the owner's Hyper-V runs
 (`microl4-vhdx-m10-check`). Each brief ends with what its run showed it
 got wrong.
+
+## Multi-core (M11)
+
+From M11 the kernel runs on every core the machine offers, up to
+`MAX_CORES` = 8, under one big kernel lock, as seL4's SMP configuration
+does (`CONFIG_MAX_NUM_NODES` above 1). It is still seL4's classic, non-MCS
+kernel. The sections above describe one core. Where they say so, read
+"the core that holds the lock": every kernel entry still runs to its end
+with interrupts off, and no two run at once. This section says what
+changes with more than one core. With one core (`-smp 1`, or a
+one-processor Hyper-V VM) nothing behaves differently: the lock is never
+contended and no IPI is sent.
+
+### Cores and their numbers
+
+- A *core* is a logical processor that the MADT lists as enabled and that
+  answers start-up. The MADT entry is a Processor Local APIC (type 0) or a
+  Processor Local x2APIC (type 9), with bit 0 of its flags set. Its local
+  APIC ID must be below `0xFF`, the xAPIC broadcast ID; the kernel stays in
+  xAPIC mode on every core. Entries that are only online-capable (bit 1
+  without bit 0) are ignored: the kernel starts no processor after boot.
+- Cores are numbered from 0 to `cores - 1`. Core 0 is the boot processor
+  (BSP), whatever its APIC ID. The others take the next numbers in MADT
+  order as they answer. A processor that does not answer in time gets no
+  number. BootInfo's `cores` gives the count. User space names a core by
+  its number, never by its APIC ID.
+- A Processor Local APIC and a Processor Local x2APIC entry that name the
+  same APIC ID are one processor, the first entry's.
+- At most `MAX_CORES` = 8: the BSP and up to seven others. Every other
+  processor is put in wait-for-SIPI by the start-up's first INIT and stays
+  there, and the boot log names the ones past the eighth. The limit sizes
+  the static per-core memory below: each core costs about 128 KiB of
+  `.bss`.
+
+### Start-up
+
+Boot step 11 (M11) runs after step 8, once the kernel half is final, and
+before step 10 starts the root task. The steps run in the order 6, 9, 7,
+8, 11, 10. Step 11 ends by writing BootInfo's `cores`.
+
+1. **The trampoline's pages.** The BSP takes the first four consecutive
+   4 KiB pages in `[0x1000, 0xA0000)` that the memory map gives as `USABLE`
+   or `LOADER`: conventional or boot-services memory, free after
+   `ExitBootServices`. No untyped and no boot region lies below 1 MiB
+   ([What each physical page becomes](#what-each-physical-page-becomes)),
+   so these pages are the kernel's. If there are none, the kernel says so
+   and runs on the BSP alone. Page 0 holds the code and a data block;
+   pages 1 to 3 hold a PML4, a PDPT and a page directory.
+2. **Filling them**, through the direct map:
+   - The code. It is assembled into `.rodata.trampoline` as data and only
+     ever executed at its copy. The release kernel's disassembly check reads
+     only executable sections, so it never decodes 16-bit code as 64-bit.
+   - The PML4. Entries 256 to 511 are copied from the kernel PML4. Entry 0
+     points to the PDPT, whose entry 0 points to the directory. The
+     directory's entry 0 maps `[0, 2 MiB)` as one present, writable,
+     executable 2 MiB page, so the trampoline runs on an identity map.
+   - The data block: the trampoline's GDT, the far-jump targets patched for
+     the page's address, the kernel PML4's physical address, the AP entry's
+     virtual address, and the next core's number, stack top and per-core
+     area.
+3. **Starting each AP.** The BSP first sends INIT (ICR delivery mode 101b,
+   level assert) to all processors but itself, by the shorthand, and waits
+   10 ms. That takes every other processor out of wherever the firmware
+   parked it and leaves it in wait-for-SIPI. Then it takes every enabled
+   MADT processor other than itself, in MADT order, until there are
+   `MAX_CORES` cores:
+   1. It writes the data block for the next number, with that processor's
+      APIC ID.
+   2. It sends a STARTUP IPI whose vector is the code page's number, waits
+      200 µs, and sends a second STARTUP IPI. Before each write of the ICR
+      it waits for the previous IPI's delivery status to read idle.
+   3. It waits up to 100 ms, by the TSC, for the AP to set `started`, then
+      up to 100 ms more for `ready` or `failed`. On a timeout or `failed`,
+      it reports the processor, sends it INIT again, which parks it in
+      wait-for-SIPI, gives it no number, and goes on to the next.
+
+   This is Intel's MP start-up sequence (SDM vol. 3, "MP Initialization";
+   the timings are from memory). seL4's `start_cpu`
+   (`src/arch/x86/kernel/smp_sys.c`) differs: it sends INIT assert, INIT
+   de-assert and one STARTUP IPI per AP, with no delays, to a fixed page
+   at `0x1000` that runs on seL4's own boot PML4.
+4. **The trampoline** runs in real mode at `vector × 4096`:
+   - `cli`, then it loads its GDT (null, 32-bit flat code and data, 64-bit
+     code with L = 1) and sets CR0.PE.
+   - It far-jumps to 32-bit code, loads DS, ES and SS with the flat data
+     selector, and sets CR4.PAE.
+   - It loads CR3 with its own PML4. The PML4 is below 1 MiB, so a 32-bit
+     load reaches it.
+   - It writes EFER whole, with LME and NXE set (the kernel half uses NX),
+     then CR0 whole, with PE, PG, WP, NE and ET set and CD and NW clear,
+     which INIT leaves set.
+   - It far-jumps to the 64-bit code segment, loads RSP with the stack top
+     from the data block, and jumps through the copied kernel half to the
+     kernel's AP entry in the upper half.
+   - The AP entry loads the kernel PML4, which may be anywhere in physical
+     memory now that the load is 64-bit. The identity map is never used
+     again.
+5. **The AP entry** (`ap_start`, in `kernel/src/arch/x86_64/smp.rs`)
+   compares its local APIC ID with the data block's and halts if they
+   differ, so a processor that starts late never takes another's block.
+   It sets `started`. Then it runs the per-core part of steps 2 to 5 on
+   itself:
+   - The CPU check. An AP must have every feature the BSP checked; one that
+     lacks any sets `failed` and halts, and the BSP reports it.
+   - Its GDT, TSS and per-core area, and the shared IDT.
+   - CR4.MCE, DR7, the syscall MSRs and `IA32_TSC_AUX` = 0.
+   - CR0, CR4 and XCR0 for x87 and SSE.
+   - The BSP's PAT, then CR4.SMEP, SMAP, PGE and UMIP.
+   - Hyper-V's per-processor leftovers turned off.
+   - Its local APIC, in xAPIC mode, left through the disabled state if the
+     firmware put it in x2APIC mode, as the BSP's is: LINT0 masked, LINT1
+     as NMI, the error and spurious vectors, and the timer at 100 Hz with
+     the BSP's calibrated count.
+
+   Then it sets `ready`.
+6. **Waiting.** The BSP waits for `ready` or `failed` before it starts the
+   next processor (step 3.3). When all are done it zeroes the trampoline's
+   pages, so no code and no kernel PML4 address stay in low memory, and it
+   prints the cores.
+7. **`go`.** Each AP waits for `go`, which the BSP sets just before step 10,
+   or before a kernel self-test that replaces step 10. Then it takes the
+   lock and schedules. Its queues are empty, so it idles.
+
+The BSP holds the lock throughout boot. Until `go`, an AP touches only its
+own per-core state, whose records start as "the kernel PML4, no FP owner,
+no bases owner", so no remote call is ever sent to it. Before
+`ExitBootServices`, the firmware parks the APs in memory it reserves:
+OVMF's `MpInitLib` moves them into a loop in reserved pages (from memory),
+which may become device untyped. The first INIT of step 3 takes every AP
+out of that loop before step 10 hands anything out.
+
+### Per-core state
+
+| State | Where |
+| --- | --- |
+| The kernel stack (64 KiB) and IST1 to IST4 (8 KiB each), each above a guard page | `.stacks`, one set for each of `MAX_CORES` |
+| A GDT with its own TSS descriptor, so `ltr` marks only its own busy; a TSS whose RSP0 is its kernel stack's top, with its own IST1 to IST4 | `gdt.rs`, arrays |
+| The per-core area that `IA32_GS_BASE` names in ring 0: `this`, `kernel_stack_top`, `user_rsp` and, from M11, `core`, its number | `gdt.rs`, an array |
+| The scheduler: 256 ready queues, the bitmap, the action, the current thread | `objects.rs`, `[Scheduler; MAX_CORES]` |
+| The FP owner and the FS/GS-base owner | `fpu.rs`, `thread.rs`, arrays |
+| The loaded VSpace: the PML4 in CR3, recorded at every CR3 write | `paging.rs`, an array |
+| The local APIC timer and its tick count | the core's LAPIC; `irq.rs`, an array |
+| The entry in progress, for a stall, and the stalled flag ([Stall](#stall)) | `smp.rs`, an array |
+
+Shared state is reached only under the lock: every kernel object, through
+the direct map; the IRQ table and the port bitmap; the IRQ node; the
+hypercall input page; `PREEMPTED`; the debug TCB list; and the exit
+warnings. Some state is written once at boot and only read afterwards: the
+IDT, `FACTS`, the platform, `ROUTING`, the clock, and the I/O APICs with
+the BSP's APIC ID.
+
+Rust finds its core's number through GS (`gs:[core]`), which every ring-0
+path holds except the IST handlers (NMI, `#DF`, `#MC`, `#DB`). Those can
+interrupt ring 3, where GS is the user's, so they find the number from the
+local APIC ID instead. Every core's TSS has no I/O permission bitmap, as
+the BSP's has none.
+
+Each core has its own idle thread, which is the kernel's, as before. A core
+with no current thread idles on its own kernel stack, on the kernel PML4.
+
+### The big kernel lock
+
+One ticket lock, `next` and `serving`, serves cores in the order they
+arrive, as seL4's CLH lock does (`clh_lock_acquire`, `src/smp/lock.c`). A
+CLH waiter spins on a line of its own, while every ticket-lock waiter
+spins on one line. With at most eight cores, under TCG, that cost does not
+matter.
+
+- **Taken** at the start of every kernel entry that may touch shared state,
+  before any `Objects::begin`. That is `from_user` (system calls,
+  exceptions and interrupts from ring 3) and `interrupt_from_idle`, except
+  the remote-call IPI's entry, which takes it only if its call stalled the
+  thread it interrupted ([Remote calls](#remote-calls)). The BSP takes it at
+  boot; an AP first takes it at `go`. The lock records its holder's core,
+  for the debug checks.
+- **Released** at the end of every entry, after its last access to shared
+  state.
+  - In `exit_to_user`, the release comes after the exit frame is built on
+    the core's stack from the thread's saved registers, and after the
+    switch's CR3 write, FS/GS-base load and `XRSTOR64`. It is the last thing
+    before the exit stub. The stub pops the frame from the core's own stack,
+    so nothing after the release reads a TCB.
+  - In `idle`, the release is the last thing before `sti; hlt`.
+- `Objects::begin` panics in debug builds unless this core holds the lock
+  or is serving a remote call for the holder.
+- Every kernel entry runs to its end under the lock with interrupts off, as
+  it did on one core. A preemption point preempts when an interrupt is
+  pending at the holder, as before, and also when another core is waiting
+  for the lock (`next - serving > 1`). So a long operation's preemption
+  points bound how long the other cores wait, as they bound interrupt
+  latency on one core; seL4's `preemptionPoint` looks only at the
+  holder's own interrupts. The worst case is the IPC queue-cancel loops:
+  up to 2^18 TCBs, with no preemption point, accepted in M10 as R2. Every
+  core that enters the kernel meanwhile waits for them.
+- **Not taken** by:
+  - the NMI, `#DF` and `#MC` handlers, which panic, and a panic stops every
+    core ([Panics and the debug output](#panics-and-the-debug-output));
+  - a `#DB` that returns, which touches nothing shared ([NMI, double fault,
+    machine check and debug](#nmi-double-fault-machine-check-and-debug));
+  - the error-code stubs' MSI path ([Kernel entry and
+    exit](#kernel-entry-and-exit)), which only EOIs.
+
+### Remote calls
+
+Sometimes the lock holder needs another core to act on that core's own
+registers: drop a translation, load another PML4, stop running a thread,
+or save a thread's FP state or FS/GS bases. seL4 does this with remote
+calls (`doRemoteMaskOp`, `src/smp/ipi.c`): the lock holder issues them and
+waits while holding the lock, and the target serves them without it. M11
+does the same.
+
+- **Issuing.** Only the lock holder issues a remote call, and only one at
+  a time. It writes the request, a kind and an argument, to the shared
+  mailbox, then sets each target's bit in `pending` with a release store,
+  sends each target an IPI on vector `0xF0`, and spins until `pending`,
+  read with acquire loads, is 0. A debug build panics after one second of
+  waiting, by the TSC, and names the cores that did not answer.
+- **Serving.** A target serves the request when it sees its bit (an
+  acquire load), then clears the bit with a release store. It polls in
+  two places: the lock's spin loop, where every entry waiting for the lock
+  spins, and the `0xF0` IPI's own entry from ring 3 or the idle loop,
+  before it takes a ticket. Every kernel path with IF = 0 is short and
+  ends in one of three places: an entry reaches the spin loop; an exit
+  reaches ring 3 or the idle loop, where the pending IPI is taken at once
+  and its entry serves the call. So the holder's wait is bounded.
+- **Authority.** The holder waits while the target serves and touches
+  nothing meanwhile. So the target may read and write what the request
+  names as if it held the lock, as seL4's `ipiStallCoreCallback` does.
+- **The `0xF0` entry** serves the request, EOIs, and goes back to ring 3 or
+  the idle loop without the lock, as seL4's `c_handle_interrupt` does with
+  `NODE_LOCK_IF(irq != int_remote_call_ipi)`. The exception is a `Stall`
+  that took its core's current thread: that entry takes the lock and
+  schedules. An `0xF0` that finds no request (the spin loop already
+  served it, while its IPI was pending) costs only the EOI.
+
+| Kind | Sent to | The target |
+| --- | --- | --- |
+| `Flush(f)` | every other core whose loaded VSpace is a user PML4 | applies `f`: `invlpg`, or a CR3 reload ([Translations](#translations)) |
+| `Unload(pml4)` | every other core whose loaded VSpace is `pml4` | loads the kernel PML4 and records it |
+| `Stall(t)` | the core where `t` is current, or whose registers hold `t`'s FP state or FS/GS bases | makes itself hold nothing of `t` ([Stall](#stall)) |
+
+### Stall
+
+Before the holder reads or changes a thread that another core holds, it
+stalls the thread there (seL4's `remoteTCBStall`). The stall moves the
+thread's registers, FP state and bases into its TCB and makes sure it is
+not running. `Stall(t)` does three things on the core that holds `t`:
+
+1. **If `t` is current there**, its registers go to its TCB from the frame
+   of the entry the core is in. The core records that entry before it
+   spins.
+   - If the IPI interrupted `t` in ring 3, `t` is saved as an interrupt
+     saves it and stays `Running`.
+   - If the core is waiting for the lock in one of `t`'s system call or
+     exception entries, that entry is given up. `t` is saved as the entry
+     would have saved it and, if it was `Running`, made `Restart`, so the
+     system call or the faulting instruction runs again when `t` next
+     runs. seL4 makes a `Running` thread `Restart` the same way. The
+     entry, once it has the lock, only schedules.
+   - An interrupt entry keeps its interrupt, which is handled once the core
+     has the lock.
+
+   Then `t` goes to the head of its queue if it is runnable (seL4's
+   `SCHED_ENQUEUE_CURRENT_TCB`). The core has no current thread, its
+   action becomes `ChooseNew`, and it loads the kernel PML4. Once the core
+   holds the lock, its entry chooses anew. seL4 instead leaves the core
+   idle with `ResumeCurrentThread` and marks it for a reschedule IPI
+   (`remoteTCBStall`); here the core is always on its way into the lock,
+   so the action alone is enough. A stalled entry never saves its frame
+   into a TCB afterwards, and a timer tick it handles charges nobody.
+2. **If the core's FP registers hold `t`'s state**, it saves them into
+   `t`'s area with `XSAVE64` and owns no FP state.
+3. **If its FS and GS base MSRs hold `t`'s bases**, it saves them into
+   `t`'s registers and holds no bases.
+
+The holder does parts 2 and 3 on its own core too, when its registers hold
+`t`'s state: `t` is the caller, or ran there last. Afterwards `t`'s whole
+state is in its TCB, and no core holds any of it. seL4 does the same for
+the FPU with `fpuRelease` in `migrateTCB`.
+
+The holder stalls every TCB an invocation names before touching it: the
+invoked TCB, as seL4 stalls in `decodeTCBInvocation`, and
+`TCB_CopyRegisters`' source too, which seL4 does not stall. It stalls a
+TCB it suspends or finalises as well. A thread is current only on its
+affinity's core, and its FP state and bases are held only by the core it
+last ran on, which is its affinity's core: only `TCB_SetAffinity` changes
+the affinity, and it stalls first. So a stall goes to at most one other
+core, the thread's affinity's.
+
+A re-run of a faulting instruction faults again. `int3` and a single-step
+`#DB` are traps, though, and re-running from `fault_ip` does not raise
+them again. seL4's stall has the same gap.
+
+### Per-core scheduling and affinity
+
+- **Per-core schedulers.** Each core has its own `Scheduler`: ready
+  queues, bitmap, action and current thread. Each TCB has an **affinity**,
+  a core number, in a word of its own (`AFFINITY`). A runnable thread is
+  queued only in its affinity's queues and is current only there. Within a
+  core, everything in [Scheduling](#scheduling) holds unchanged. Only
+  `TCB_SetAffinity` moves a thread to another core; there is no load
+  balancing, as in seL4.
+- **New threads.** A new TCB's affinity is the core that retypes it; seL4
+  sets `tcbAffinity` to `getCurrentCPUIndex()` at creation. The root task
+  starts on core 0, so everything it makes is on core 0 until it moves it.
+  The servers, the drivers and the tests that relied on one core keep
+  running on one; `vmbus` stays on the core whose SynIC is set up.
+- **`TCB_SetAffinity(core)`** stalls the thread, on every core the
+  holder's own included, takes it off its old core's queues and sets the
+  affinity (seL4's `invokeTCB_SetAffinity`). The stall left the thread's
+  FP state and bases in its TCB, so they follow it. Then, if the thread is
+  runnable:
+  - If it is the caller, it joins the tail of its new core's queue, and
+    the caller's core chooses anew. Moving the caller to its own core is a
+    yield, as in seL4.
+  - Otherwise it is made runnable on its new core as a woken thread is:
+    for another core by the rule below, for the holder's own core by
+    [Scheduler action and decision](#scheduler-action-and-decision). seL4
+    appends it in both cases, so a higher-priority thread moved onto the
+    holder's core waits for the next tick there.
+- **A thread made runnable for another core.** `make_runnable`, and every
+  IPC and notification path that wakes a thread, may wake a thread whose
+  affinity is not this core. It appends that thread to its core's queue. If
+  the thread's priority is above the priority of that core's current
+  thread, or that core is idle, it sets that core's action to `ChooseNew`
+  and marks the core. Before it releases the lock, the holder sends a
+  **reschedule IPI** (`0xF1`) to every core it marked; this is seL4's
+  `ipiReschedulePending` mask and `doMaskReschedule`. The target EOIs,
+  takes the lock and schedules. A thread woken for this core follows
+  [Scheduler action and decision](#scheduler-action-and-decision), as
+  before.
+- **Time.** Each core's timer ticks at 100 Hz and charges its current
+  thread. `Yield` and the tick act on the caller's core.
+- **Priorities.** `TCB_SetPriority` on a thread queued on another core
+  moves it within that core's queues, and may mark that core.
+- **Checks.** The debug checks at exit cover every core's scheduler:
+  - every queued thread is in its affinity's queues;
+  - each core's current thread has that core's affinity;
+  - another core's action is `ResumeCurrent`, or `ChooseNew` on a core
+    marked for a reschedule IPI or stalled, never `SwitchTo`;
+  - no queued thread outranks its core's current thread, and no thread is
+    queued on an idle core, unless that core's action is `ChooseNew`.
+
+  The holder clears its mask of marked cores once it has sent their IPIs.
+
+### Translations
+
+PCID is off, so a core's TLB holds user translations only for the PML4 in
+its CR3 ([TLB maintenance](#tlb-maintenance)). Every core records that
+PML4 whenever it writes CR3, under the lock or while serving a stall or
+`Unload` for the holder. Three rules follow from that:
+
+- **Flushes.** This core applies every flush that `l4core::vspace` returns.
+  As `Flush(f)`, every other core whose recorded PML4 is a user PML4
+  applies it too, before the invocation returns. `Flush` does not name its
+  VSpace, so a core running another user VSpace flushes as well. That costs
+  only a refill, as a local flush already may. The holder waits for all of
+  them, so once an unmap returns, no core can use the old translation, and
+  the frame may be retyped.
+- **PML4 finalisation.** It sends `Unload(pml4)` to every other core that
+  has the PML4 loaded, so no core's CR3 points at a dead PML4 whose page
+  might be retyped while the core still walks it. A thread that was running
+  in that VSpace there then runs on the kernel PML4. It faults at its next
+  user access, as a thread does on one core when its VSpace is deleted
+  while it waits.
+- **The kernel half** never changes after the APs start, because step 8
+  ends before step 11. No kernel-half flush is ever sent.
+
+### FP state and FS/GS bases
+
+Each core keeps its own FP owner and FS/GS-base owner, as the one core did
+([Switching (M5)](#switching-m5), [FS and GS base](#fs-and-gs-base)). A
+thread's FP state and bases are in its TCB, or in the registers of exactly
+one core. That core is the one the thread runs on, or the last one it ran
+on, as long as that core has run no other thread since: A, idle, A still
+costs nothing. Finalising a thread clears, without saving, every core's
+records that name it; the stall comes first. `TCB_SetTLSBase` on a thread
+whose bases another core holds stalls it first, as every TCB invocation
+does.
+
+### Interrupts and IPIs
+
+- **Routing.** As before M11, everything is routed to the BSP:
+  - the I/O APICs send every pin to the BSP's APIC ID;
+  - MSIs (`IRQControl_GetMSI`) and the HPET's FSB route are addressed to it;
+  - the SynIC (SIMP, SIEFP, SINT 2) is set up on the BSP only.
+
+  The BSP's APIC ID is stored at boot rather than read from the running
+  core. Device interrupts are always taken on core 0, and they wake their
+  handlers' threads on whatever core those threads' affinity names.
+- **Hyper-V.** The Hypervisor capability's `Eom` and `VpIndex` act on the
+  BSP's virtual processor. On any other core they return
+  `IllegalOperation`, after every check the invocation made before M11.
+  Hypercalls (`PostMessage`, `SignalEvent`) work from any core, because
+  the hypercall page and the guest OS ID belong to the partition.
+- **New vectors.** `0xF0` is the remote call and `0xF1` the reschedule
+  IPI; both are EOI'd. `0xF2` to `0xFC` stay reserved.
+- **Preemption points** poll `0x30` to `0xFE` except `0xF0`, and the lock
+  ([The big kernel lock](#the-big-kernel-lock)). A remote-call IPI pending
+  at the holder is always stale: only the holder sends one, and never to
+  itself. A pending reschedule IPI does preempt, as a device interrupt
+  would: a higher-priority thread is waiting for this core.
+- **The APs' local APICs.** Every AP masks LINT0, takes LINT1 as NMI, and
+  sets its error and spurious vectors as the BSP does.
+
+### Panics and the debug output
+
+- A panic on any core first sets `PANICKING` with a swap. A core that
+  finds it already set, a second panic or an NMI, halts at once without
+  printing. The first then sends an NMI (delivery mode NMI) to each other
+  started core by its APIC ID, never by shorthand, so no processor the
+  kernel did not start gets one. It then prints and ends the run as
+  before.
+- Kernel output takes a spin lock of its own around each line, so lines
+  from two cores never interleave. A panic waits at most 10 ms for it, by
+  the TSC, then prints anyway. `DebugPutChar` takes it per character, so
+  two threads' characters can still interleave.
+- `DebugHalt` ends the run from any core. Outside QEMU it halts the other
+  started cores by NMI first, as a panic does. `DebugDumpScheduler` prints
+  every core's queues.
+
+### User memory
+
+On one core no user code ran while the kernel did. Now a thread on another
+core may write a frame while the kernel reads it. The kernel reads each IPC
+buffer word once, as an atomic 64-bit load, and acts on the value it read:
+it looks up a capability pointer from that value and never reads it again.
+Its writes are atomic 64-bit stores. A racing user gets one value or the
+other, and no decision of the kernel's depends on two reads agreeing.
+
+### Code and tests
+
+- `core/`:
+  - `sched` takes the core: `Scheduling::core()`, `scheduler_of(core)`,
+    the rules for another core and the per-core checks;
+  - `tcb` gains `AFFINITY` and `TCB_SetAffinity`'s decoding;
+  - `smp` holds the remote-call kinds, the reschedule mask and the stall's
+    decisions, as pure functions;
+  - `acpi`'s `Madt` keeps up to `MAX_CORES` processors (APIC ID, UID and
+    flags), one per APIC ID, and counts the rest; the kernel starts the BSP
+    and at most `MAX_CORES - 1` others from it;
+  - `apic` encodes the INIT, STARTUP, fixed and NMI IPIs;
+  - `trampoline` lays out the trampoline's pages, with host tests that its
+    tables map what step 11 says and nothing else.
+- `model/`: the IPC model learns cores and affinity, so its harness checks
+  the per-core queues and the wake-up rule against `l4core` after every
+  step.
+- The kernel: `smp.rs` (start-up, the lock, the mailbox and the IPIs), and
+  the per-core arrays in `gdt.rs`, `objects.rs`, `fpu.rs`, `thread.rs`,
+  `paging.rs`, `irq.rs` and `timer.rs`.
+- Scenarios. xtask gains an `smp: <n>` key. Every scenario runs with
+  `smp: 2` unless it says otherwise, so a second core idles and ticks
+  beside every earlier test. The kernel test `smp` checks that every AP
+  starts and ticks. The root-task tests `smp-parallel`, `smp-ipc`,
+  `smp-shootdown`, `smp-stall`, `smp-fpu` and `smp-fuzz` run with
+  `smp: 4`.
+
+### Invariants
+
+| Invariant | Enforced by | Milestone |
+| --- | --- | --- |
+| Shared kernel state is read or written only by the core holding the lock, or by a core serving the holder's remote call, and then only what the call names | `from_user` and `interrupt_from_idle` take the lock before `Objects::begin`, which checks it in debug builds; the release is the last thing before the exit stub or `sti; hlt` | M11 |
+| The holder's wait for a remote call is bounded: a core with IF = 0 reaches the spin loop, ring 3 or the idle loop in bounded time | every entry spins for the lock, and polls, before any long work; every exit leaves as soon as it releases; debug builds panic after one second | M11 |
+| A thread is current on at most one core, its affinity's, and is queued only in its affinity's queues | `sched`'s per-core checks at every exit; proptest over random operations from random cores; the model | M11 |
+| Before the holder touches a thread that another core holds, that core is made to hold nothing of it | `Stall` before every TCB invocation, on each TCB it names, and before suspend and finalisation; `smp-stall` | M11 |
+| A stalled core chooses anew once it holds the lock | the stall sets its action to `ChooseNew` | M11 |
+| Once an unmap, a remap or a table's removal returns, no core holds the removed translation | `paging::apply` sends `Flush` to every core with a user PML4 loaded, and waits; `smp-shootdown` | M11 |
+| No core's CR3 holds a finalised PML4 | `Unload` from PML4 finalisation | M11 |
+| A thread's FP state and bases are in its TCB or held by one core | per-core owners; `Stall` saves them; `smp-fpu` | M11 |
+| Device interrupts, MSIs and SynIC messages arrive on core 0 only | the BSP's APIC ID, stored at boot, in every route | M11 |
+
+### Compared with seL4
+
+seL4 references are to its SMP sources at the commit named at the top of
+this note: `src/smp/lock.c`, `src/smp/ipi.c`, `src/arch/x86/smp/ipi.c`,
+`src/arch/x86/kernel/smp_sys.c`, `src/object/tcb.c` and
+`src/kernel/thread.c`.
+
+| seL4 | microL4 | Why |
+| --- | --- | --- |
+| a CLH queue lock, each waiter spinning on its own line | a ticket lock | at most 8 cores, under TCG; just as fair, and simpler |
+| remote calls as an IPI with a bitmask of targets, several kinds (`IpiRemoteCall_*`); on x86 a stall, a TLB or ASID invalidation, and the FPU release | the same, with three kinds: `Flush`, `Unload` and `Stall` | the stall also saves FP state and bases, so no separate FPU call |
+| the remote-call IPI's handler serves the call without the lock (`NODE_LOCK_IF`) | the same, but an entry whose thread the call stalled takes the lock and schedules | the stalled core must choose anew |
+| no counterpart to `Unload`: with PCID off, `IpiRemoteCall_InvalidateASID` only reloads CR3 | `Unload` loads the kernel PML4 on every core that has a dying PML4 in CR3 | no core's CR3 ever names a page that may be retyped |
+| `remoteTCBStall` on the invoked TCB only; `ipiStallCoreCallback` switches to idle, makes a `Running` thread `Restart`, and the holder marks the core for a reschedule IPI | the same, on `TCB_CopyRegisters`' source too; the stall also saves FP state and bases and sets the core's action to `ChooseNew` | one call leaves the whole state in the TCB, so `SetAffinity` needs nothing more; the core is already on its way into the lock |
+| a thread woken for another core is enqueued (`SCHED_ENQUEUE`), with a reschedule IPI if it outranks that core's current thread or that core is idle; the target core calls `rescheduleRequired` when it takes the IPI | appended to the tail, and the holder sets that core's action to `ChooseNew` itself before the IPI | ADR 0013: a woken thread that does not run at once joins the tail, on every core; the exit checks then hold on every core |
+| `TCB_SetAffinity` appends the thread (`SCHED_APPEND`) on any core | the same on another core; on the holder's core, the wake-up rule | a higher-priority thread moved onto the holder's core runs at once |
+| a new TCB's affinity is the creating core | the same | |
+| `TCB_SetAffinity` out of range is `IllegalOperation` | `RangeError` 0 to `cores - 1` | as `TCB_SetPriority` reports its range |
+| translation shootdown to the cores a VSpace was loaded on | to every core with a user PML4 loaded | `Flush` does not name its VSpace; over-flushing costs only refills |
+| every I/O APIC pin to the first core (`ioapic_target_cpu`); MSIs as user space programs them | every interrupt, MSIs and the HPET's FSB route included, to core 0 | the lock serialises the handling anyway, and routing stays as it was |
+| `preemptionPoint` looks at the holder's interrupts only | also at the lock's waiters | bounds how long other cores wait |
+| APs started at a fixed `0x1000` on seL4's boot PML4, by INIT assert, INIT de-assert and one STARTUP IPI | a trampoline in the first free low pages with its own identity-mapped PML4, by INIT and two STARTUP IPIs with the SDM's delays | the kernel PML4 may lie above 4 GiB, and low memory is the firmware's to place |
+| BootInfo's `numNodes` and `nodeID` | `cores` | the root task always starts on core 0 |
 
 ## Open questions
 
