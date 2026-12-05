@@ -165,7 +165,9 @@ impl<'m> Racing<'m> {
                 break;
             }
         }
-        let attach = bus.attached().expect("vmbus opened netvsc's channel");
+        let attach = bus
+            .attached(vmbus::Kind::Netvsc)
+            .expect("vmbus opened netvsc's channel");
         let cap = Restriction::from_data(sys.mints[0]).expect("a restriction");
         sys.netvsc = false;
         let start = Start {

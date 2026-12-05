@@ -70,21 +70,24 @@ const fn guid(s: &str) -> Guid {
 
 /// The synthetic network adapter (FreeBSD's `hn_guid`, `if_hn.c`).
 pub const NETVSC: Guid = guid("f8615163-df3e-46c5-913f-f2d2f965ed0e");
+/// The synthetic keyboard (FreeBSD's `hv_kbd_id`, `hv_kbdc.c`; Linux's
+/// `HV_KBD_GUID`, `include/linux/hyperv.h`), from M12.
+pub const KEYBOARD: Guid = guid("f912ad6d-2b17-48ea-bd65-f927a61c7684");
+/// The synthetic video (Linux's `HV_SYNTHVID_GUID`), from M12.
+pub const VIDEO: Guid = guid("da0a7802-e377-4aac-8e77-0558eb1073f8");
 
 /// The device types vmbus names in its offer lines. From FreeBSD's
 /// drivers (read 2026-11-27): netvsc (`if_hn.c`), storvsc
 /// (`hv_storvsc_drv_freebsd.c`), mouse (`hv_hid.c`), heartbeat, shutdown
 /// and time sync (`vmbus_heartbeat.c`, `vmbus_shutdown.c`,
 /// `vmbus_timesync.c`), KVP (`hv_kvp.c`) and VSS (`hv_snapshot.c`); the
-/// synthetic video's and the keyboard's from memory.
+/// keyboard's (`hv_kbdc.c`) and the synthetic video's (Linux's
+/// `hyperv.h`) confirmed in M12.
 pub const KNOWN: [(Guid, &str); 10] = [
     (NETVSC, "netvsc"),
     (guid("ba6163d9-04a1-4d29-b605-72e2ffb1dc7f"), "storvsc"),
-    (
-        guid("da0a7802-e377-4aac-8e77-0558eb1073f8"),
-        "synthetic video",
-    ),
-    (guid("f912ad6d-2b17-48ea-bd65-f927a61c7684"), "keyboard"),
+    (VIDEO, "synthetic video"),
+    (KEYBOARD, "keyboard"),
     (guid("cfa8b69e-5b4a-4cc0-b98b-8ba1a1f3f95a"), "mouse"),
     (guid("57164f39-9115-4e78-ab55-382f3bd5422d"), "heartbeat"),
     (guid("0e0b6031-5213-4934-818b-38d90ced39db"), "shutdown"),
@@ -126,6 +129,9 @@ pub struct Offer {
     /// `chm_connid`: the connection the guest signals the channel on,
     /// below 2^24.
     pub connection: u32,
+    /// `chm_mmio_sz`: the MMIO space the host set aside for the device,
+    /// in MiB (Linux's `mmio_megabytes`); `Attach`'s MR8 from M12.
+    pub mmio: u16,
 }
 
 impl Offer {
@@ -142,7 +148,12 @@ impl Offer {
 
     /// Whether it is a primary netvsc channel: the one vmbus opens.
     pub fn is_netvsc(&self) -> bool {
-        self.kind == NETVSC && self.subchannel == 0
+        self.is_primary(NETVSC)
+    }
+
+    /// Whether it is a primary channel of device type `kind`.
+    pub fn is_primary(&self, kind: Guid) -> bool {
+        self.kind == kind && self.subchannel == 0
     }
 }
 
@@ -234,7 +245,13 @@ impl Offers {
 
     /// The first primary netvsc offer.
     pub fn netvsc(&self) -> Option<&Offer> {
-        self.iter().find(|o| o.is_netvsc())
+        self.primary(NETVSC)
+    }
+
+    /// The first primary offer of device type `kind`, in the order the
+    /// offers came.
+    pub fn primary(&self, kind: Guid) -> Option<&Offer> {
+        self.iter().find(|o| o.is_primary(kind))
     }
 
     /// The highest channel ID kept.

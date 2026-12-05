@@ -28,7 +28,7 @@ fn a_channel_s_rings_wrap_through_the_loopback() {
     r.host.attach(NETVSC, Box::new(Loopback::default()));
     r.start();
     r.honest();
-    let a = r.bus.attached().unwrap();
+    let a = r.bus.attached(Kind::Netvsc).unwrap();
     let cap = Restriction::from_data(r.sys.mints[0]).unwrap();
     let (out, inb) = rings(&m);
     let data = out.size();
@@ -122,7 +122,7 @@ fn the_host_takes_a_monitor_page_signal() {
     let mut r = Rig::new(&m, Config::default());
     r.host.attach(NETVSC, Box::new(Loopback::default()));
     r.start();
-    let a = r.bus.attached().unwrap();
+    let a = r.bus.attached(Kind::Netvsc).unwrap();
     assert!(a.has_mnf());
     let (out, inb) = rings(&m);
     out.write(kind::INBAND, 0, 9, b"monitored").unwrap();

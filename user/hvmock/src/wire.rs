@@ -233,7 +233,7 @@ pub fn offer(o: &OfferSpec) -> Vec<u8> {
         .u32(0)
         .u32(0)
         .u16(0)
-        .u16(0)
+        .u16(o.mmio)
         .bytes(&[0; 120])
         .u16(o.subchannel)
         .u16(0)

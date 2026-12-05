@@ -630,6 +630,8 @@ mod tests {
             eoms: 0,
             retries: 0,
             ignored: 0,
+            keyboard_channel: 0,
+            video_channel: 0,
         }
     }
 
@@ -691,7 +693,7 @@ mod tests {
         let v = VmbusLine(bus()).to_string();
         assert_eq!(
             v,
-            "vmbus: stats: version 4.0, 9 offers, netvsc channel 14, 24 messages, 310 events relayed, 0 stray events, 0 Eoms, 0 post retries, 0 ignored messages"
+            "vmbus: stats: version 4.0, 9 offers, netvsc channel 14, no keyboard channel, no video channel, 24 messages, 310 events relayed, 0 stray events, 0 Eoms, 0 post retries, 0 ignored messages"
         );
         let n = NetvscLine(netvsc_stats()).to_string();
         assert!(n.starts_with("netvsc: stats: NVSP 5, NDIS 6.30, "), "{n}");
@@ -797,8 +799,9 @@ mod tests {
         ] {
             assert_eq!(f.to_string(), text);
         }
-        // The replies root asks for on Hyper-V: 9, 15 and 41 words.
-        assert_eq!((VmbusStats::WORDS, NetvscStats::WORDS), (9, 16));
+        // The replies root asks for on Hyper-V: vmbus's 11 words (9 until
+        // M12 added the keyboard's and video's channels) and netvsc's 16.
+        assert_eq!((VmbusStats::WORDS, NetvscStats::WORDS), (11, 16));
     }
 
     #[test]

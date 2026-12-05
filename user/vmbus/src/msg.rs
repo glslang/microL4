@@ -342,9 +342,11 @@ impl Msg {
         match *self {
             Msg::ChOffer(ref of) => {
                 o.bytes(&of.kind.0).bytes(&of.instance.0);
-                // chm_chlat, chm_chrev, chm_svrctx_sz, chm_chflags,
-                // chm_mmio_sz and the user data: 0.
-                o.zeros(8 + 4 + 4 + 2 + 2 + 120);
+                // chm_chlat, chm_chrev, chm_svrctx_sz and chm_chflags:
+                // 0; then chm_mmio_sz; the user data: 0.
+                o.zeros(8 + 4 + 4 + 2);
+                o.u16(of.mmio);
+                o.zeros(120);
                 o.u16(of.subchannel).u16(0).u32(of.channel);
                 o.u8(of.montrig).u8(of.flags1).u16(of.flags2);
                 o.u32(of.connection);
@@ -459,6 +461,7 @@ impl Msg {
                 flags1: b[189],
                 flags2: u16_at(b, 190),
                 connection: w(192),
+                mmio: u16_at(b, 58),
             }),
             kind::CHRESCIND => Msg::ChRescind { channel: w(8) },
             kind::CHREQUEST => Msg::ChRequest,

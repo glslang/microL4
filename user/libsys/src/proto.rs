@@ -168,8 +168,12 @@ pub const SINT: u64 = 1 << 32;
 /// The badge with which `vmbus` signals `netvsc` an event on its channel
 /// (M9).
 pub const CHANNEL: u64 = 1 << 32;
-/// The badge of `vmbus`'s one client, `netvsc`; `Attach` needs it (M9).
+/// The badge of `vmbus`'s first client, `netvsc`; `Attach` needs it (M9).
 pub const VMBUS_CLIENT: u64 = 1;
+/// The badges of `vmbus`'s M12 clients, `hvkbd` and `synthvid`; root's
+/// capability keeps 2, for `Stats`.
+pub const VMBUS_KEYBOARD: u64 = 3;
+pub const VMBUS_VIDEO: u64 = 4;
 /// The badge of console's capability to term's notification NT, which it
 /// signals once per uart `Read` that put bytes in its raw queue: bit 32,
 /// above term's client badges, as [`RX_READY`] is above console's.
@@ -702,7 +706,7 @@ mod tests {
             (1 << 33, 1 << 32, 1 << 32, 1 << 32)
         );
         assert_eq!(FRAMES & (IRQ | CHANNEL), 0);
-        assert_eq!(VMBUS_CLIENT, 1);
+        assert_eq!((VMBUS_CLIENT, VMBUS_KEYBOARD, VMBUS_VIDEO), (1, 3, 4));
     }
 
     #[test]

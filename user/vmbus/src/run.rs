@@ -12,7 +12,7 @@ use libsys::mem::Memory;
 use libsys::proto::{MAX_BYTES, Refusal, SINT};
 use libsys::{CPtr, Event, Ipc, Message, MessageInfo, Rights, recv, reply_recv, send, signal};
 
-use crate::{Answer, Bus, Hypervisor, Note, Start, Status, System, decode, slot};
+use crate::{Answer, Bus, Hypervisor, Kind, Note, Start, Status, System, decode, slot};
 
 /// The unrestricted Hypervisor capability in slot 3.
 struct Kernel {
@@ -40,7 +40,7 @@ impl Hypervisor for Kernel {
     }
 }
 
-/// console, netvsc's notification and vmbus's own CNode.
+/// console, the drivers' notifications and vmbus's own CNode.
 struct Os<'a> {
     ipc: Ipc,
     console: &'a libsys::console::Client,
@@ -59,25 +59,25 @@ impl System for Os<'_> {
             .unwrap_or_else(|e| panic!("vmbus: console Write: {e}"));
     }
 
-    fn signal_netvsc(&mut self) {
-        signal(slot::NETVSC_NTFN);
+    fn signal(&mut self, kind: Kind) {
+        signal(kind.notification());
     }
 
-    fn mint(&mut self, data: u64) {
+    fn mint(&mut self, kind: Kind, data: u64) {
         cnode_mint(
             self.ipc,
-            own(slot::MINTED),
+            own(kind.minted()),
             own(slot::HYPERVISOR),
             Rights::ALL,
             data,
         )
-        .unwrap_or_else(|e| panic!("vmbus: CNode_Mint of netvsc's capability: {e}"));
+        .unwrap_or_else(|e| panic!("vmbus: CNode_Mint of {kind}'s capability: {e}"));
     }
 
-    fn revoke(&mut self) {
-        cnode_revoke(own(slot::MINTED))
-            .and_then(|()| cnode_delete(own(slot::MINTED)))
-            .unwrap_or_else(|e| panic!("vmbus: revoking netvsc's capability: {e}"));
+    fn revoke(&mut self, kind: Kind) {
+        cnode_revoke(own(kind.minted()))
+            .and_then(|()| cnode_delete(own(kind.minted())))
+            .unwrap_or_else(|e| panic!("vmbus: revoking {kind}'s capability: {e}"));
     }
 
     /// Spins on the time-stamp counter, yielding to any thread of
@@ -104,8 +104,9 @@ impl System for Os<'_> {
 /// [`Start::from_words`].
 ///
 /// It blocks only in its receive, in calls to console, which always
-/// answer, and in `Yield` (spinning between `PostMessage` retries); it answers its clients by `ReplyRecv`, or a
-/// saved `Attach` by `Send` on slot 7, never waiting for them.
+/// answer, and in `Yield` (spinning between `PostMessage` retries); it
+/// answers its clients by `ReplyRecv`, or a saved `Attach` by `Send` on
+/// its kind's saved slot, never waiting for them.
 pub fn run<M: Memory>(start: Start, sim: M, sief: M) -> ! {
     // The statics are a copy of the root task's, which name its slots.
     libsys::output::reset();
@@ -125,7 +126,6 @@ pub fn run<M: Memory>(start: Start, sim: M, sief: M) -> ! {
     };
     let mut bus = Bus::new(start, sim, sief);
     bus.start(&mut hv, &mut os);
-    let saved = own(slot::SAVED);
     let mut r = recv(slot::ENDPOINT);
     loop {
         let answer = match Event::classify(r, SINT) {
@@ -134,12 +134,12 @@ pub fn run<M: Memory>(start: Start, sim: M, sief: M) -> ! {
                 None
             }
             Event::Message(m) => Some(match decode(m.msg.info.label(), m.badge) {
-                Ok(req) => bus.request(req, || cnode_save_caller(saved).is_ok()),
+                Ok(req) => bus.request(req, |k| cnode_save_caller(own(k.saved())).is_ok()),
                 Err(refused) => Answer::Refused(refused),
             }),
         };
-        if let Some(a) = bus.release() {
-            send(slot::SAVED, &message(ipc, a));
+        while let Some((k, a)) = bus.release() {
+            send(k.saved(), &message(ipc, a));
         }
         r = match answer {
             None | Some(Answer::Saved) => recv(slot::ENDPOINT),
@@ -148,10 +148,10 @@ pub fn run<M: Memory>(start: Start, sim: M, sief: M) -> ! {
     }
 }
 
-/// The reply an answer sends: `Attach`'s carries netvsc's capability.
+/// The reply an answer sends: `Attach`'s carries the kind's capability.
 fn message(ipc: Ipc, a: Answer) -> Message {
     match a {
-        Answer::Attach(w) => ipc.compose(0, &w.to_words(), &[slot::MINTED]),
+        Answer::Attach(k, w) => ipc.compose(0, &w.to_words(), &[k.minted()]),
         Answer::Stats(s) => ipc.compose(0, &s.to_words(), &[]),
         Answer::Refused(r) => refusal(r),
         Answer::Saved => unreachable!("a saved Attach has no reply yet"),

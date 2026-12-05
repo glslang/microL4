@@ -354,9 +354,11 @@ fn a_connect_naming_another_page_fails_the_test() {
 fn a_gpadl_naming_another_page_fails_the_test() {
     let m = Machine::new();
     let mut h = contacted(&m, Config::default());
-    let first = CHANNEL / PAGE;
+    // From M12 root's three channel frames fill the machine's memory
+    // above `CHANNEL`, so the GPADL reaches below them instead.
+    let first = CHANNEL / PAGE - 2;
     h.post_message(1, 1, &gpadl_conn(14, 7, first, 30, 26));
-    h.post_message(1, 1, &gpadl_subconn(7, first + 511..first + 515));
+    h.post_message(1, 1, &gpadl_subconn(7, first + 26..first + 30));
 }
 
 #[test]

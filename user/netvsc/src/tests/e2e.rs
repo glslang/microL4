@@ -103,13 +103,15 @@ impl vmbus::System for Sys {
     fn say(&mut self, note: &vmbus::Note) {
         self.lines.push(note.to_string());
     }
-    fn signal_netvsc(&mut self) {
+    fn signal(&mut self, kind: vmbus::Kind) {
+        assert_eq!(kind, vmbus::Kind::Netvsc);
         self.netvsc = true;
     }
-    fn mint(&mut self, data: u64) {
+    fn mint(&mut self, kind: vmbus::Kind, data: u64) {
+        assert_eq!(kind, vmbus::Kind::Netvsc);
         self.mints.push(data);
     }
-    fn revoke(&mut self) {
+    fn revoke(&mut self, _: vmbus::Kind) {
         panic!("vmbus revoked netvsc's capability");
     }
     fn back_off(&mut self, _ms: u32) {}
@@ -278,7 +280,10 @@ impl<'m> World<'m> {
                 break;
             }
         }
-        let attach = vmbus.bus.attached().expect("vmbus opened netvsc's channel");
+        let attach = vmbus
+            .bus
+            .attached(vmbus::Kind::Netvsc)
+            .expect("vmbus opened netvsc's channel");
         let cap = Restriction::from_data(vmbus.sys.mints[0]).expect("a restriction");
         vmbus.sys.netvsc = false;
         let start = Start {

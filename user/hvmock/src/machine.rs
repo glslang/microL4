@@ -26,8 +26,13 @@ pub const EVENT_FLAGS: u64 = 0x6000;
 /// netvsc's channel frame: 2 MiB, 2 MiB-aligned.
 pub const CHANNEL: u64 = 0x20_0000;
 pub const CHANNEL_SIZE: u64 = 0x20_0000;
-/// The guest's memory: 4 MiB.
-pub const RAM: u64 = 0x40_0000;
+/// From M12, the keyboard's and the video's channel frames follow
+/// netvsc's, as root's three do.
+pub const KEYBOARD_CHANNEL: u64 = CHANNEL + CHANNEL_SIZE;
+pub const VIDEO_CHANNEL: u64 = CHANNEL + 2 * CHANNEL_SIZE;
+pub const FRAMES_SIZE: u64 = 3 * CHANNEL_SIZE;
+/// The guest's memory: 8 MiB.
+pub const RAM: u64 = CHANNEL + FRAMES_SIZE;
 
 /// SINT 2's slot in either SynIC page.
 pub const SLOT: usize = 512;

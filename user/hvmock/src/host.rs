@@ -58,6 +58,18 @@ pub mod guid {
         0x39, 0x4f, 0x16, 0x57, 0x15, 0x91, 0x78, 0x4e, 0xab, 0x55, 0x38, 0x2f, 0x3b, 0xd5, 0x42,
         0x2d,
     ];
+    /// The synthetic keyboard, `hv_kbdc.c`'s `vmbus_kbd_ids`:
+    /// `f912ad6d-2b17-48ea-bd65-f927a61c7684` (M12).
+    pub const KEYBOARD: [u8; 16] = [
+        0x6d, 0xad, 0x12, 0xf9, 0x17, 0x2b, 0xea, 0x48, 0xbd, 0x65, 0xf9, 0x27, 0xa6, 0x1c, 0x76,
+        0x84,
+    ];
+    /// The synthetic video, Linux's `HV_SYNTHVID_GUID`:
+    /// `da0a7802-e377-4aac-8e77-0558eb1073f8` (M12).
+    pub const VIDEO: [u8; 16] = [
+        0x02, 0x78, 0x0a, 0xda, 0x77, 0xe3, 0xac, 0x4a, 0x8e, 0x77, 0x05, 0x58, 0xeb, 0x10, 0x73,
+        0xf8,
+    ];
 }
 
 /// An offer the host makes.
@@ -71,9 +83,15 @@ pub struct OfferSpec {
     pub montrig: u8,
     pub flags2: u16,
     pub connection: u32,
+    /// `chm_mmio_sz`: the MMIO space set aside for the device, in MiB.
+    pub mmio: u16,
 }
 
 impl OfferSpec {
+    /// The video offer's `chm_mmio_sz`: 8 MiB, Linux's
+    /// `SYNTHVID_FB_SIZE_WIN8`.
+    pub const VIDEO_MMIO: u16 = 8;
+
     /// `chm_flags1`'s `HASMNF`.
     pub const HAS_MNF: u8 = 1;
 
@@ -93,6 +111,7 @@ impl OfferSpec {
             montrig: (channel % 128) as u8,
             flags2: 0,
             connection,
+            mmio: 0,
         }
     }
 
@@ -102,6 +121,23 @@ impl OfferSpec {
 
     pub fn storvsc(channel: u32, connection: u32) -> OfferSpec {
         OfferSpec::new(guid::STORVSC, channel, connection)
+    }
+
+    /// The synthetic keyboard (M12), unmonitored as Hyper-V's is.
+    pub fn keyboard(channel: u32, connection: u32) -> OfferSpec {
+        OfferSpec {
+            flags1: 0,
+            ..OfferSpec::new(guid::KEYBOARD, channel, connection)
+        }
+    }
+
+    /// The synthetic video (M12), with [`OfferSpec::VIDEO_MMIO`].
+    pub fn video(channel: u32, connection: u32) -> OfferSpec {
+        OfferSpec {
+            flags1: 0,
+            mmio: Self::VIDEO_MMIO,
+            ..OfferSpec::new(guid::VIDEO, channel, connection)
+        }
     }
 
     pub fn heartbeat(channel: u32, connection: u32) -> OfferSpec {
@@ -152,6 +188,8 @@ pub struct Config {
     pub gpadl_status: Vec<u32>,
     /// CHOPEN's status.
     pub open_status: u32,
+    /// CHOPEN's status for these channels, in place of `open_status`.
+    pub open_status_of: Vec<(u32, u32)>,
     /// Request types the host takes and never answers: a host that
     /// leaves the guest waiting.
     pub unanswered: Vec<u32>,
@@ -180,6 +218,7 @@ impl Default for Config {
             busy_posts: 0,
             gpadl_status: Vec::new(),
             open_status: 0,
+            open_status_of: Vec::new(),
             unanswered: Vec::new(),
             hold_from: None,
         }
@@ -187,15 +226,33 @@ impl Default for Config {
 }
 
 impl Config {
-    /// The standard machine's pages root gives vmbus to name: the channel
-    /// frame, the two monitor pages and the event-flags page.
+    /// The standard machine's pages root gives vmbus to name: the three
+    /// channel frames, the two monitor pages and the event-flags page.
     pub fn root_pages() -> Vec<Range<u64>> {
         let channel = machine::CHANNEL / PAGE;
         let monitor = machine::MONITOR / PAGE;
         vec![
-            channel..channel + machine::CHANNEL_SIZE / PAGE,
+            channel..channel + machine::FRAMES_SIZE / PAGE,
             monitor..EVENT_FLAGS / PAGE + 1,
         ]
+    }
+
+    /// M12's offers: the default's with the video on channel 4 and the
+    /// keyboard on 9, offered before netvsc, so that the order vmbus
+    /// sets them up in is its own.
+    pub fn with_keyboard_and_video() -> Config {
+        let mut c = Config::default();
+        c.offers.insert(1, OfferSpec::video(4, 4));
+        c.offers.insert(3, OfferSpec::keyboard(9, 9));
+        c
+    }
+
+    /// The status CHOPEN of `channel` gets.
+    pub fn open_status(&self, channel: u32) -> u32 {
+        self.open_status_of
+            .iter()
+            .find(|&&(c, _)| c == channel)
+            .map_or(self.open_status, |&(_, s)| s)
     }
 }
 
@@ -856,7 +913,7 @@ impl<'m> Host<'m> {
             return;
         }
         let i = found.expect("found");
-        let status = self.cfg.open_status;
+        let status = self.cfg.open_status(channel);
         if status == 0 {
             self.channels[i].open = Some(Opened {
                 gpadl,

@@ -398,6 +398,7 @@ pub fn vmbus_start(
     }
     let words = vmbus::Start {
         channel,
+        kinds: vmbus::Kinds::NETVSC,
         monitor,
         event_flags,
         tsc_hz,
@@ -875,7 +876,7 @@ mod tests {
         let m = 0x0FF3_D000;
         let pages = [m, m + PAGE, m + 2 * PAGE];
         let s = vmbus_start(channel, pages, 2_400_000_000).unwrap();
-        assert_eq!(s.to_words(), [channel, m, m + 2 * PAGE, 2_400_000_000]);
+        assert_eq!(s.to_words(), [channel | 1, m, m + 2 * PAGE, 2_400_000_000]);
         assert_eq!(vmbus::Start::from_words(s.to_words()), Some(s));
         assert_eq!(s.monitor2(), m + PAGE);
         // netvsc's monitor window: monitor page 2, then the event flags,
@@ -919,7 +920,7 @@ mod tests {
         for bad in [0, channel + PAGE, channel + (1 << 20), 1 << 52] {
             assert_eq!(
                 vmbus_start(bad, pages, 0),
-                Err(HyperVError::Vmbus([bad, m, m + 2 * PAGE, 0])),
+                Err(HyperVError::Vmbus([bad | 1, m, m + 2 * PAGE, 0])),
                 "{bad:#x}"
             );
         }
