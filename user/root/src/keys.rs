@@ -6,7 +6,8 @@
 //! Root starts `uart`, `console` with the keyboard as client 7, and the
 //! keyboard driver. It holds console's raw client 4 itself, attached as
 //! `keys`, and notification NT, which console signals with `KEYS`, as its
-//! own. It prints `keys: type; Ctrl-D ends`, then on each signal reads the
+//! own. Once the keyboard driver answers a first `Stats`, after its
+//! set-up, it prints `keys: type; Ctrl-D ends`, then on each signal reads the
 //! raw queue (`ReadRaw`) and appends the bytes. The harness focuses client
 //! 4 with Ctrl-T 4, typed on the keyboard like every other key. Once the
 //! bytes end in Ctrl-D, root prints them, escaped as tui's report is, the
@@ -68,6 +69,9 @@ pub fn run(bi: &BootInfo) -> ! {
     }
 
     let devices = servers::start_devices(bi, ipc, &mut objects, &s, platform, Video::Gop);
+    // The harness types once the prompt is out: not before the driver's
+    // set-up is done.
+    crate::tui::keyboard_ready(ipc, &devices.keyboard);
     println!("{PROMPT}");
     let mut t = Transcript::new();
     let mut buf = [0u8; MAX_RAW];

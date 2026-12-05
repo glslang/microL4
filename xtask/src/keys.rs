@@ -629,7 +629,7 @@ mod tests {
             .iter()
             .skip_while(|s| **s != Step::Expect("ps2: stats:".into()))
             .collect();
-        for t in [", 0 mouse bytes dropped,", ", 0 unknown codes", "TEST PASS"] {
+        for t in [", 0 mouse bytes dropped", ", 0 unknown codes", "TEST PASS"] {
             assert!(rest.contains(&&Step::Expect(t.into())), "keys: no {t:?}");
         }
 

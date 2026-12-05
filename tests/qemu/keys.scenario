@@ -42,7 +42,7 @@ keys: pause                                    # nothing
 keys: ctrl-d                                   # ends the read
 expect: keys: read 183 bytes: hello worldAZQABcd1234567890-=!@#$%^&*()_+[];'`\\,./{}:"~|<>?\x01\e\x00\x1a\x1c\x1e\x1f\ex\ey\e\x18\eOP\t\e[Z\x7f\e\r\e[A\e[B\e[C\e[D\e[H\e[F\e[2~\e[3~\e[5~\e[6~\eOP\e[15~\e[24~789-456+1230.*/\r\e[H\e[A\e[5~\e[D\e[C\e[F\e[B\e[6~\e[2~\e[3~-5\x04
 expect: ps2: stats:
-expect: , 0 mouse bytes dropped,
+expect: , 0 mouse bytes dropped
 expect: , 185 bytes typed,
 expect: , 0 unknown codes
 expect: TEST PASS

@@ -30,9 +30,8 @@ expect: tui: read 8 bytes: \e[B\e[B\rq
 expect: term: stats:
 expect: , 0 ignored,
 expect: , 0 dropped
-expect: root: the TUI has quit; Ctrl-T 1 and Enter end the test
-send: \x141\r                      # Ctrl-T 1, Enter: root's line
-expect: [console] focus 1 (root)
+expect: uart: stats:
+expect: ps2: stats:
 expect: damage:
 expect: rectangles; the first 0,0 to 1280,800; the rest's union 0,0 to 1280,800
 expect: TEST PASS

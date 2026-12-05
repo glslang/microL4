@@ -9647,8 +9647,11 @@ owner's check read what the host did.
 keyboard driver, but no term, so on Hyper-V no `synthvid` either: `vmbus`
 sets up the keyboard's kind alone, whatever `video=` says, and the screen
 stays the firmware's. Root holds console's raw client 4 itself, and
-notification NT as its own. It prints `keys: type; Ctrl-D ends`, then on
-each `KEYS` signal calls `ReadRaw` and appends the bytes. When the bytes
+notification NT as its own. Once the keyboard driver answers a first
+`Stats`, which it does only after its set-up (`ps2` flushes the
+controller there, and would drop a key typed before), root prints `keys:
+type; Ctrl-D ends`, then on each `KEYS` signal calls `ReadRaw` and
+appends the bytes. When the bytes
 end in `0x04` (Ctrl-D), it prints `keys: read <n> bytes: <the bytes,
 escaped as tui's report is>`, then the keyboard driver's `Stats` line
 (on Hyper-V, how many unicode units came, which settles how `TypeText`

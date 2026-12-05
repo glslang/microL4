@@ -361,7 +361,11 @@ fn the_damage_scenario_expects_the_host_renders_union() {
             })
             .collect()
     };
-    assert_eq!(sends(&damage), sends(&tui));
+    // All but tui's last, Ctrl-T 1 and Enter for root's line, which
+    // test=damage does not wait for.
+    let tui_sends = sends(&tui);
+    assert_eq!(tui_sends.last().map(Vec::as_slice), Some(&b"\x141\r"[..]));
+    assert_eq!(sends(&damage), tui_sends[..tui_sends.len() - 1]);
     let (_, reads) = MOMENTS[MOMENTS.len() - 1];
     assert_eq!(
         sends(&tui)[1..3]

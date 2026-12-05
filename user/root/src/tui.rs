@@ -204,6 +204,20 @@ pub(crate) fn keyboard_stats(ipc: Ipc, k: &KeyboardServer) {
     }
 }
 
+/// Returns once the keyboard driver answers a `Stats` call, which it does
+/// only after its set-up: `ps2` flushes the controller there, and so would
+/// drop a key the harness typed before. Prints nothing.
+pub(crate) fn keyboard_ready(ipc: Ipc, k: &KeyboardServer) {
+    let name = k.kind.name();
+    let answered = match k.kind {
+        Keyboard::Ps2 => stats::<{ Ps2Stats::WORDS }>(ipc, k.stats, label::PS2_STATS).map(drop),
+        Keyboard::Hvkbd => {
+            stats::<{ HvkbdStats::WORDS }>(ipc, k.stats, label::HVKBD_STATS).map(drop)
+        }
+    };
+    answered.unwrap_or_else(|e| fail!("{name}'s Stats: {e}"));
+}
+
 /// A `Stats` call on `cap` with `label`: `N` words, label 0.
 fn stats<const N: usize>(ipc: Ipc, cap: CPtr, label: u64) -> Result<[u64; N], BadReply> {
     let answer = call(cap, &ipc.compose(label, &[], &[]));
