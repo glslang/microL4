@@ -13,16 +13,27 @@ log is written to -LogPath for pasting into the PR.
 
 With -Scenario, a scenario file in the QEMU harness's format (from M8,
 tools/hyperv/m8-*.scenario) replaces -Expect: its expect:, next:, send:,
-forbid:, screendump: and udp_echo: lines are followed as `cargo xtask
-test` follows them, over the named pipe. An expect: must appear after the
+forbid:, screendump:, udp_echo:, keys: and type: lines are followed as
+`cargo xtask test` follows them, over the named pipe. An expect: must appear after the
 one before it, on a later line or further along the same one; a next: must
 start the line right after its step's; a send: is typed into COM1 once
 every expect: above it has matched, and the expects after it match from
 the next line on; no line may contain a forbid: text. At a screendump:,
 once the line above it has matched and before any later send:, the VM's
-screen is saved through Hyper-V's thumbnail API at 1024x768 as
-l4-<name>.png beside the log, with the API's raw RGB 565 bytes as
-l4-<name>.rgb565. At a udp_echo: <n> (M9), once the line above it has
+screen is saved through Hyper-V's thumbnail API as l4-<name>.png beside
+the log, with the API's raw RGB 565 bytes as l4-<name>.rgb565, at the
+size of the last 'fb: <w>x<h>' line COM1 has shown, or 1024x768 before
+one (M12). At a keys: (M12), once every expect: above it has matched,
+each word is a key, names joined by '-' as -KeyTable lists them, and is
+typed through the VM's Msvm_Keyboard.TypeScancodes: its names' make
+scancodes in order, then their break scancodes in reverse; a type: <text>
+(M12, Hyper-V's alone) types printable ASCII through
+Msvm_Keyboard.TypeText. Both act as a send: does, and before the first
+the script logs the keyboard's UnicodeSupported; a call that fails fails
+the run, which goes on to the end. Nothing reads the pipe while the keys
+go: what the guest prints meanwhile waits in the pipe, and the M12
+scenarios' guests print little until a keys: line's keys are all typed. At a
+udp_echo: <n> (M9), once the line above it has
 matched and before any later step, Send-L4Udp.ps1 pings the guest and
 sends it n datagrams to echo, at the address of the net.ip= word in the
 scenario's cmdline:; its lines are logged as l4: lines, and a datagram
@@ -68,6 +79,9 @@ Exit status 0 means pass, 1 means fail.
 
 .EXAMPLE
 .\Test-L4Vhdx.ps1 -VhdxPath .\m9-com1\release-burst15\disk.vhdx -Scenario .\m9-com1\m9-release-burst15.scenario -LogPath m9-burst15-raw.log -Raw m9-burst15-raw.com1
+
+.EXAMPLE
+.\Test-L4Vhdx.ps1 -VhdxPath .\m12-check\keys\disk.vhdx -Scenario .\m12-check\m12-keys.scenario -KeyTable .\m12-check\L4Keys.psd1 -TimeoutSeconds 120 -LogPath m12-keys.log
 #>
 [CmdletBinding()]
 param(
@@ -98,7 +112,10 @@ param(
     [string] $Raw,
     # The VM's virtual processors for this boot (M11), set while it is off;
     # 0 takes the scenario's smp:, or with none leaves the VM as it is.
-    [ValidateRange(0, 8)] [int] $ProcessorCount = 0
+    [ValidateRange(0, 8)] [int] $ProcessorCount = 0,
+    # The key names a keys: may use and their scancodes (M12), generated
+    # from xtask's table (xtask/src/keys.rs).
+    [string] $KeyTable = (Join-Path $PSScriptRoot 'L4Keys.psd1')
 )
 $ErrorActionPreference = 'Stop'
 
@@ -134,13 +151,15 @@ function ConvertFrom-L4Escape([string] $Text) {
 }
 
 # The steps of a scenario file: expect, next, send (with its bytes),
-# screendump and udp_echo (with its count), in order, the forbid texts and
-# the cmdline, checked as the QEMU harness checks them.
-function Read-L4Scenario([string] $Path) {
+# screendump, udp_echo (with its count), keys (with each key's scancodes,
+# from $KeyTable) and type, in order, the forbid texts and the cmdline,
+# checked as the QEMU harness checks them.
+function Read-L4Scenario([string] $Path, [string] $KeyTable) {
     $steps = [System.Collections.Generic.List[object]]::new()
     $forbid = [System.Collections.Generic.List[string]]::new()
     $smp = 0
     $cmdline = ''
+    $table = $null
     $n = 0
     foreach ($raw in Get-Content -LiteralPath $Path) {
         $n++
@@ -171,7 +190,7 @@ function Read-L4Scenario([string] $Path) {
             $smp = [int] $value
         } elseif ($key -in 'kernel', 'exit', 'timeout', 'qemu_args', 'nic') {
             # QEMU's: the VHDX has its own kernel, and the VM its adapter.
-        } elseif ($value -eq '' -and $key -in 'expect', 'next', 'send', 'forbid', 'screendump') {
+        } elseif ($value -eq '' -and $key -in 'expect', 'next', 'send', 'forbid', 'screendump', 'keys', 'type') {
             throw "${Path}:${n}: empty $key line"
         } elseif ($key -eq 'expect') {
             $steps.Add([pscustomobject]@{ Kind = 'expect'; Text = $value })
@@ -194,6 +213,39 @@ function Read-L4Scenario([string] $Path) {
                 throw "${Path}:${n}: udp_echo's count must be a number from 1 to 1000"
             }
             $steps.Add([pscustomobject]@{ Kind = 'udp_echo'; Text = $value; Count = [int] $value })
+        } elseif ($key -eq 'keys') {
+            # M12: each word a key, its names joined by '-', pressed in
+            # order and released in reverse, as xtask's keys: (Chord).
+            if (-not ($steps | Where-Object Kind -eq 'expect')) { throw "${Path}:${n}: a keys: needs an expect: above it" }
+            if ($null -eq $table) {
+                try { $table = Import-PowerShellDataFile -LiteralPath $KeyTable } catch { throw "${Path}:${n}: a keys: needs the key table ${KeyTable}: $_" }
+            }
+            $chords = @(foreach ($spec in $value -split '\s+') {
+                    $names = @($spec -split '-')
+                    $seen = @{}
+                    $bytes = [System.Collections.Generic.List[byte]]::new()
+                    foreach ($name in $names) {
+                        if ($name -eq '') { throw "${Path}:${n}: '$spec': a key is names joined by '-', none of them empty" }
+                        # The table's keys are lowercase; a hashtable's
+                        # lookup ignores case, xtask's does not.
+                        if ($name -cnotmatch '^[a-z0-9_]+$' -or -not $table.ContainsKey($name)) {
+                            throw "${Path}:${n}: unknown key name '$name' in '$spec'; $KeyTable lists the names"
+                        }
+                        if ($seen.ContainsKey($name)) { throw "${Path}:${n}: '$spec' presses '$name' twice" }
+                        $seen[$name] = $true
+                        foreach ($b in $table[$name].Make) { $bytes.Add([byte] $b) }
+                    }
+                    for ($i = $names.Count - 1; $i -ge 0; $i--) {
+                        foreach ($b in $table[$names[$i]].Break) { $bytes.Add([byte] $b) }
+                    }
+                    [pscustomobject]@{ Spec = $spec; Bytes = $bytes.ToArray() }
+                })
+            $steps.Add([pscustomobject]@{ Kind = 'keys'; Text = $value; Keys = $chords })
+        } elseif ($key -eq 'type') {
+            # M12, Hyper-V's alone: Msvm_Keyboard.TypeText types the text.
+            if (-not ($steps | Where-Object Kind -eq 'expect')) { throw "${Path}:${n}: a type: needs an expect: above it" }
+            if ($value -cnotmatch '^[\x20-\x7E]+$') { throw "${Path}:${n}: a type: text is printable ASCII" }
+            $steps.Add([pscustomobject]@{ Kind = 'type'; Text = $value })
         } else {
             throw "${Path}:${n}: unknown key '$key'"
         }
@@ -276,6 +328,25 @@ function Save-L4Screen([string] $VMName, [string] $Path, [int] $Width = 1024, [i
     }
 }
 
+# The VM's synthetic keyboard (M12): the Msvm_Keyboard associated with its
+# Msvm_ComputerSystem.
+function Get-L4Keyboard([string] $VMName) {
+    $ns = 'root\virtualization\v2'
+    $id = (Get-VM -Name $VMName).Id.ToString()
+    $vm = Get-CimInstance -Namespace $ns -ClassName Msvm_ComputerSystem -Filter "Name='$id'"
+    $keyboard = @(Get-CimAssociatedInstance -InputObject $vm -ResultClassName Msvm_Keyboard)
+    if ($keyboard.Count -ne 1) { throw "VM '$VMName' has $($keyboard.Count) Msvm_Keyboard instances, not 1" }
+    $keyboard[0]
+}
+
+# Whether an Msvm_Keyboard method failed: its documentation gives a
+# uint32, 0 on success. A boolean, should a host return one, is taken as
+# the verdict itself.
+function Test-L4Failed($ReturnValue) {
+    if ($ReturnValue -is [bool]) { return -not $ReturnValue }
+    return $ReturnValue -ne 0
+}
+
 $logDir = Split-Path -Parent $LogPath
 if (-not $logDir) { $logDir = '.' }
 # Absolute, since .NET (WriteAllBytes, Bitmap.Save) resolves a relative
@@ -288,7 +359,7 @@ $onConnect = $null
 $onLine = $null
 $onIdle = $null
 if ($Scenario) {
-    $parsed = Read-L4Scenario $Scenario
+    $parsed = Read-L4Scenario $Scenario $KeyTable
     $scn = @{
         Steps = $parsed.Steps; Forbid = $parsed.Forbid; Next = 0
         Broken = $null; Forbidden = $null
@@ -298,6 +369,10 @@ if ($Scenario) {
         # The guest's address for a udp_echo:, and the first exchange that
         # failed, which fails the run the same way.
         Guest = $parsed.Guest; Udp = $null
+        # M12: the VM's keyboard, found at the first keys: or type:, and
+        # the first of them that failed, which fails the run the same way;
+        # the screen's size for a screendump, from the last fb: line.
+        Keyboard = $null; Typed = $null; Width = 1024; Height = 768
         # With -ConnectAfterSeconds: the texts of uart's expects above the
         # first send, whether each arrived, the first send's step, when the
         # last line came (or the pipe connected), the seconds with no line
@@ -312,18 +387,62 @@ if ($Scenario) {
         $pipe.Flush()
         "l4: sent $($step.Text)"
     }
-    # Takes the screen for a screendump step.
+    # Takes the screen for a screendump step, at the last fb: line's size.
     $dump = {
         param($step)
         $png = Join-Path $logDir "l4-$($step.Text).png"
+        $w = $scn.Width
+        $h = $scn.Height
         try {
-            Save-L4Screen -VMName $VMName -Path $png
+            Save-L4Screen -VMName $VMName -Path $png -Width $w -Height $h
             $raw = [System.IO.Path]::ChangeExtension($png, '.rgb565')
-            $extra = (Get-Item -LiteralPath $raw).Length - 2 * 1024 * 768
-            "l4: screendump $($step.Text) saved as $png ($extra header bytes before the pixels, kept in $raw)"
+            $extra = (Get-Item -LiteralPath $raw).Length - 2 * $w * $h
+            "l4: screendump $($step.Text) saved at ${w}x${h} as $png ($extra header bytes before the pixels, kept in $raw)"
         } catch {
             if ($null -eq $scn.Unsaved) { $scn.Unsaved = "could not save screendump $($step.Text): $_" }
             "l4: screendump $($step.Text) failed: $_"
+        }
+    }
+    # Finds the VM's keyboard before the first keys: or type: (M12) and
+    # logs whether it takes unicode keystrokes, which bears on how TypeText
+    # arrives: as scancodes or as unicode units (hvkbd's Stats count both).
+    $keyboard = {
+        if ($null -eq $scn.Keyboard) {
+            $scn.Keyboard = Get-L4Keyboard -VMName $VMName
+            "l4: Msvm_Keyboard.UnicodeSupported = $($scn.Keyboard.UnicodeSupported)"
+        }
+    }
+    # Types a keys step: one TypeScancodes call a key, its names' makes in
+    # order, then their breaks in reverse.
+    $typeKeys = {
+        param($step)
+        try {
+            & $keyboard
+            foreach ($chord in $step.Keys) {
+                $out = Invoke-CimMethod -InputObject $scn.Keyboard -MethodName TypeScancodes -Arguments @{
+                    Scancodes = [byte[]] $chord.Bytes
+                }
+                if (Test-L4Failed $out.ReturnValue) {
+                    throw "TypeScancodes of $($chord.Spec) ($(($chord.Bytes | ForEach-Object { '{0:X2}' -f $_ }) -join ' ')) returned $($out.ReturnValue)"
+                }
+            }
+            "l4: keys $($step.Text)"
+        } catch {
+            if ($null -eq $scn.Typed) { $scn.Typed = "could not type keys: $($step.Text): $_" }
+            "l4: keys $($step.Text) failed: $_"
+        }
+    }
+    # Types a type step's text through TypeText.
+    $typeText = {
+        param($step)
+        try {
+            & $keyboard
+            $out = Invoke-CimMethod -InputObject $scn.Keyboard -MethodName TypeText -Arguments @{ asciiText = $step.Text }
+            if (Test-L4Failed $out.ReturnValue) { throw "TypeText returned $($out.ReturnValue)" }
+            "l4: typed $($step.Text)"
+        } catch {
+            if ($null -eq $scn.Typed) { $scn.Typed = "could not type: $($step.Text): $_" }
+            "l4: type $($step.Text) failed: $_"
         }
     }
     # Pings the guest and has it echo a udp_echo step's datagrams.
@@ -409,6 +528,11 @@ if ($Scenario) {
             }
         }
         $scn.Quiet = Get-Date
+        # M12: root's 'fb: <w>x<h> ...' line, the screen a screendump takes.
+        if ($line -cmatch '(?:^|\s)fb: (\d{1,5})x(\d{1,5})\s') {
+            $scn.Width = [int] $Matches[1]
+            $scn.Height = [int] $Matches[2]
+        }
         for ($i = 0; $i -lt $scn.Early.Count; $i++) {
             if (-not $scn.Seen[$i] -and $line.Contains($scn.Early[$i])) { $scn.Seen[$i] = $true }
         }
@@ -447,6 +571,13 @@ if ($Scenario) {
                 # As a send: what comes after it answers it.
                 $sent = $true
                 & $udp $step
+            } elseif ($step.Kind -eq 'keys') {
+                # M12: as a send, on the VM's keyboard.
+                $sent = $true
+                & $typeKeys $step
+            } elseif ($step.Kind -eq 'type') {
+                $sent = $true
+                & $typeText $step
             } else {
                 & $dump $step
             }
@@ -501,6 +632,8 @@ if ($scn) {
         $why = $scn.Unsaved
     } elseif ($scn.Udp) {
         $why = $scn.Udp
+    } elseif ($scn.Typed) {
+        $why = $scn.Typed
     } else {
         $waiting = @($scn.Steps | Select-Object -Skip $scn.Next | Where-Object Kind -in 'expect', 'next')
         if ($waiting.Count -gt 0) { $missing = $waiting[0].Text }
