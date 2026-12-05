@@ -84,8 +84,11 @@ const CNODE_MOVE: u64 = 0x15;
 const TCB_SET_SPACE: u64 = 0x28;
 const FRAME_MAP: u64 = 0x50;
 const CAP_FAULT: u64 = 1;
+const INVALID_ARGUMENT: u64 = 1;
 const INVALID_CAPABILITY: u64 = 2;
 const ILLEGAL_OPERATION: u64 = 3;
+/// `IOPort_In8`'s label (`docs/abi.md`, "IOPort").
+const IOPORT_IN8: u64 = 0x71;
 
 /// The helper threads' priority, below the root task's 255.
 const HELPER_PRIORITY: u64 = 200;
@@ -143,7 +146,12 @@ fn occupied(ipc: Ipc, s: Slot) -> bool {
 
 /// The reply label and MR0 of a `Call` on `cap` with an empty message.
 fn call_label(cap: CPtr) -> (u64, u64) {
-    let r = call(cap, &Message::new(MessageInfo::new(0, 0, 0, 0), [0; 4]));
+    call_label_of(cap, &Message::new(MessageInfo::new(0, 0, 0, 0), [0; 4]))
+}
+
+/// The label and MR0 of `msg`'s `Call` on `cap`.
+fn call_label_of(cap: CPtr, msg: &Message) -> (u64, u64) {
+    let r = call(cap, msg);
     (r.info.label(), r.mr[0])
 }
 
@@ -1352,6 +1360,10 @@ const ODD: u64 = 1 << 10;
 /// endpoint with Write that nobody receives on leaves the probe blocked,
 /// and the scenario fails by its time limit.)
 const ANSWERED: u64 = 1 << 11;
+/// `IOPort_In8` of port `0x1_0000` failed with `InvalidArgument(0)`: an
+/// IOPort, whatever its range, and no port was read (from M12, for ps2's
+/// ports 0x60 and 0x64).
+const ANY_IOPORT: u64 = 1 << 12;
 
 /// Sets the probe up; `fill` probes from now on.
 fn enable_probe(bi: &BootInfo, a: &mut Alloc<'_, '_>) {
@@ -1444,6 +1456,10 @@ extern "C" fn probe_main(first: u64, buffer: u64, _: u64, _: u64) -> ! {
             } else {
                 if ioport_in8(n, 0x3FF).is_ok() {
                     seen |= IOPORT;
+                }
+                let past = Message::new(MessageInfo::new(IOPORT_IN8, 0, 0, 1), [0x1_0000, 0, 0, 0]);
+                if call_label_of(n, &past) == (INVALID_ARGUMENT, 0) {
+                    seen |= ANY_IOPORT;
                 }
                 if irq_handler_ack(n).is_ok() {
                     seen |= IRQ;
@@ -1549,6 +1565,8 @@ fn describe(seen: u64) -> &'static str {
     if seen & IPC_LIKE == 0 {
         if seen & IOPORT != 0 {
             "an IOPort over COM1's scratch register"
+        } else if seen & ANY_IOPORT != 0 {
+            "an IOPort, not over COM1"
         } else if seen & IRQ != 0 {
             "an IRQHandler"
         } else {
@@ -1565,8 +1583,9 @@ fn describe(seen: u64) -> &'static str {
 /// slots full and unlisted ones empty; a badged entry refuses a new badge
 /// and Read; an entry "with Read" is unbadged, with Read, and its badged
 /// copy cannot Call, so it has no Write (with GrantReply) to send with;
-/// no slot has all four rights; only uart's IOPort and IRQHandler are
-/// neither endpoints nor notifications.
+/// no slot has all four rights; only the drivers' IOPorts and IRQHandlers
+/// are neither endpoints nor notifications, and only uart's IOPort covers
+/// COM1.
 fn check_slot(n: u64, seen: u64, what: Option<&str>) -> Result<(), &'static str> {
     if seen & MINTABLE != 0 && seen & ANSWERED != 0 {
         return Err("an unbadged capability with Write: any badge mints from it");
@@ -1612,11 +1631,18 @@ fn check_slot(n: u64, seen: u64, what: Option<&str>) -> Result<(), &'static str>
         }
         return Ok(());
     }
-    if what.contains("IOPort") {
+    if what.contains("COM1") && what.contains("IOPort") {
         return if seen & IOPORT != 0 {
             Ok(())
         } else {
             Err("not COM1's IOPort")
+        };
+    }
+    if what.contains("IOPort") {
+        return match (seen & ANY_IOPORT != 0, seen & IOPORT != 0) {
+            (true, false) => Ok(()),
+            (true, true) => Err("an IOPort over COM1"),
+            (false, _) => Err("not an IOPort"),
         };
     }
     if what.contains("IRQ") {
@@ -1640,7 +1666,15 @@ pub fn servers(bi: &BootInfo) -> ! {
             objects: &mut objects,
         },
     );
-    let s = servers::start(bi, ipc, &mut objects, None);
+    // From M12 on QEMU, ps2 runs as test=tui starts it, so console takes
+    // Type from client 7; on Hyper-V netvsc holds badge 7 and no keyboard
+    // runs (hvkbd would need a second vmbus beside test=net's).
+    let platform = servers::platform(bi);
+    let keyboard = match platform {
+        root::network::Platform::Qemu => root::devices::KEYBOARD_CLIENT,
+        root::network::Platform::HyperV => 0,
+    };
+    let s = servers::start(bi, ipc, &mut objects, None, keyboard);
     let me = Client::new(s.client, Some(ipc));
     match me.attach("root") {
         Ok(ROOT) => {}
@@ -1656,9 +1690,11 @@ pub fn servers(bi: &BootInfo) -> ! {
     let d = objects
         .retype(ipc, ObjectType::Endpoint, 0, 1)
         .unwrap_or_else(|e| fail!("redteam: caps: retyping D: {e}"));
-    servers::start_terminal(bi, ipc, &mut objects, &s, &plan, &fbo, d);
+    servers::start_terminal(bi, ipc, &mut objects, &s, &plan, &fbo, d, None);
+    if platform == root::network::Platform::Qemu {
+        servers::start_ps2(bi, ipc, &mut objects, &s);
+    }
     // virtio-net and net, as test=net starts them.
-    let platform = servers::platform(bi);
     let config = net::Config::parse(bi.cmdline(), root::network::default_config(platform))
         .unwrap_or_else(|e| fail!("{e}"));
     servers::start_network(bi, ipc, &mut objects, &s, platform, Peer::Net(config));

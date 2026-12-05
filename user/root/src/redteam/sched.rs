@@ -923,7 +923,7 @@ fn exit_cost(ipc: Ipc, objects: &mut ObjectAlloc<'_>, w: &Waiters) -> (u64, u64)
 fn release(bi: &'static BootInfo, ipc: Ipc, objects: &mut ObjectAlloc<'static>) -> ! {
     let exit = crate::servers::exit_port(ipc, objects, bi);
     libsys::output::set_exit_port(exit);
-    let s = crate::servers::start(bi, ipc, objects, exit);
+    let s = crate::servers::start(bi, ipc, objects, exit, 0);
     let me = libsys::console::Client::new(s.client, Some(ipc));
     if me.attach("root").is_err() {
         fail!("redteam: sched: root's Attach failed");

@@ -1,0 +1,50 @@
+# M12's keymap end to end on QEMU's PS/2 keyboard (user/root/; docs/design.md,
+# "Root" and "Scenarios" under "Keyboard and video (M12)"): root starts
+# uart, console (with keyboard client 7) and ps2, but no term; it holds
+# console's raw client 4 itself and prints its prompt. Each keys: below is
+# typed through QMP's send-key on q35's i8042, whose translation gives ps2
+# set 1; ps2 feeds keymap and Types its bytes into console. Ctrl-T 4
+# focuses root's raw client, which reads the bytes until Ctrl-D, then root
+# prints them escaped as tui's report is, ps2's Stats and TEST PASS. The
+# keys cover the keymap: letters with and without Shift (left and right)
+# and Caps Lock (Shift-C under it is c); the digit row and the punctuation,
+# shifted and not; Ctrl with a letter, [, Space, \, 6 and -, and the right
+# Ctrl; Alt (left and right, and with Ctrl) putting ESC before one byte but
+# not before F1's three; Tab, Shift-Tab, Backspace, Esc, Enter; the
+# arrows, Home, End, Insert, Delete, Page Up and Down; F1, F5, F12; the
+# keypad with Num Lock on (it starts on), then off (navigation, nothing for
+# 5, and - always), then on again; and Pause, which gives nothing. The read
+# line is what keymap gives for exactly these keys: xtask's host test
+# the_keys_scenarios_read_what_the_keymap_types computes it from the keys:
+# lines, so neither can drift, and ps2's bytes typed count the focus keys'
+# 2 bytes too. Nothing comes over COM1.
+cmdline: test=keys
+exit: success
+expect: root: cmdline "test=keys"
+expect: keys: type; Ctrl-D ends
+keys: ctrl-t 4                                 # focus root's raw client 4
+expect: [console] focus 4
+keys: h e l l o spc w o r l d
+keys: shift-a shift-z shift_r-q
+keys: caps_lock a b shift-c caps_lock d
+keys: 1 2 3 4 5 6 7 8 9 0 minus equal
+keys: shift-1 shift-2 shift-3 shift-4 shift-5 shift-6 shift-7 shift-8 shift-9 shift-0 shift-minus shift-equal
+keys: bracket_left bracket_right semicolon apostrophe grave_accent backslash comma dot slash
+keys: shift-bracket_left shift-bracket_right shift-semicolon shift-apostrophe shift-grave_accent shift-backslash shift-comma shift-dot shift-slash
+keys: ctrl-a ctrl-bracket_left ctrl-spc ctrl_r-z ctrl-backslash ctrl-6 ctrl-minus
+keys: alt-x alt_r-y ctrl-alt-x alt-f1
+keys: tab shift-tab backspace esc ret
+keys: up down right left home end insert delete pgup pgdn
+keys: f1 f5 f12
+keys: kp_7 kp_8 kp_9 kp_subtract kp_4 kp_5 kp_6 kp_add kp_1 kp_2 kp_3 kp_0 kp_decimal kp_multiply kp_divide kp_enter
+keys: num_lock kp_7 kp_8 kp_9 kp_4 kp_5 kp_6 kp_1 kp_2 kp_3 kp_0 kp_decimal kp_subtract num_lock kp_5
+keys: pause                                    # nothing
+keys: ctrl-d                                   # ends the read
+expect: keys: read 183 bytes: hello worldAZQABcd1234567890-=!@#$%^&*()_+[];'`\\,./{}:"~|<>?\x01\e\x00\x1a\x1c\x1e\x1f\ex\ey\e\x18\eOP\t\e[Z\x7f\e\r\e[A\e[B\e[C\e[D\e[H\e[F\e[2~\e[3~\e[5~\e[6~\eOP\e[15~\e[24~789-456+1230.*/\r\e[H\e[A\e[5~\e[D\e[C\e[F\e[B\e[6~\e[2~\e[3~-5\x04
+expect: ps2: stats:
+expect: , 0 mouse bytes dropped
+expect: , 185 bytes typed,
+expect: , 0 unknown codes
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB
+forbid: TEST FAIL

@@ -1,0 +1,30 @@
+[package]
+name = "hvkbd"
+description = "microL4's Hyper-V synthetic keyboard driver: protocol 1.0 over the keyboard's VMBus channel, keystrokes into keymap and unicode keystrokes as UTF-8, the bytes to console, host-tested against the mock VMBus host's keyboard, and the hvkbd server the root task runs in a VSpace of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+bench = false
+doctest = false
+
+[dependencies]
+# The Memory trait the channel frame is reached through, the Stats reply,
+# console's Type, and on the target the invocations.
+libsys = { path = "../libsys" }
+# The channel's rings, the Attach reply's check and the Signal trait.
+vmchan = { path = "../vmchan" }
+# Set-1 scancodes to a VT terminal's bytes.
+keymap = { path = "../keymap" }
+
+[dev-dependencies]
+# The mock VMBus host and its keyboard, which the tests run hvkbd against,
+# and vmbus, which opens the keyboard's channel on it as on Hyper-V.
+hvmock = { path = "../hvmock" }
+vmbus = { path = "../vmbus" }
+# The proptest of hostile host packets. `std` alone: no forking, timeouts
+# or failure files, which Miri forbids.
+proptest = { version = "1", default-features = false, features = ["std"] }

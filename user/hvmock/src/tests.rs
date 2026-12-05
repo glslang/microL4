@@ -2,7 +2,9 @@
 //! message codec, the message slot's delivery and `MessagePending`, GPADL
 //! reassembly and its checks, the hypercalls' checks, and the devices.
 
+mod keyboard;
 mod netvsc;
+mod video;
 
 use core::sync::atomic::Ordering::Relaxed;
 
@@ -12,7 +14,7 @@ use libsys::mem::Memory;
 use crate::machine::{self, CHANNEL, Machine, PAGE, SIM};
 use crate::ring::{self, Broken, Ring};
 use crate::wire::{self, Request, kind};
-use crate::{Config, Host, Loopback, OfferSpec, REFUSED, version};
+use crate::{Config, Device, Host, Loopback, OfferSpec, REFUSED, version};
 
 const SLOT: usize = SIM as usize + 512;
 
@@ -118,6 +120,93 @@ fn contacted(m: &Machine, cfg: Config) -> Host<'_> {
 }
 
 const RING_PAGES: u64 = 32;
+
+/// The guest's side of an open channel: its two rings, as a driver maps
+/// them, and the connection it signals.
+struct Side<'m> {
+    connection: u32,
+    out: Ring<machine::Page<'m>>,
+    inb: Ring<machine::Page<'m>>,
+}
+
+impl<'m> Side<'m> {
+    /// A host in contact with M12's offers and `device` on `channel`
+    /// (whose connection has the same number), the channel open on a ring
+    /// GPADL of `pages` pages from `base`, half each way.
+    fn open(
+        m: &'m Machine,
+        channel: u32,
+        base: u64,
+        pages: u64,
+        device: Box<dyn Device + 'm>,
+    ) -> (Host<'m>, Side<'m>) {
+        let mut h = contacted(m, Config::with_keyboard_and_video());
+        h.attach(channel, device);
+        let (first, handle) = (base / PAGE, 0x40 + channel);
+        let n = pages.min(26);
+        h.post_message(1, 1, &gpadl_conn(channel, handle, first, pages, n));
+        let mut at = first + n;
+        while at < first + pages {
+            let end = (at + 28).min(first + pages);
+            h.post_message(1, 1, &gpadl_subconn(handle, at..end));
+            at = end;
+        }
+        assert_eq!(
+            take(m, &mut h),
+            Some(wire::gpadl_connresp(channel, handle, 0))
+        );
+        h.post_message(1, 1, &chopen(channel, handle, (pages / 2) as u32));
+        assert_eq!(
+            take(m, &mut h),
+            Some(wire::chopen_resp(channel, channel, 0))
+        );
+        assert!(h.log().is_empty(), "{:?}", h.log());
+        let half = pages / 2 * PAGE;
+        let side = Side {
+            connection: channel,
+            out: Ring::new(m.window(base, half)),
+            inb: Ring::new(m.window(base + half, half)),
+        };
+        (h, side)
+    }
+
+    /// Writes a packet in the outbound ring and signals the host, which
+    /// takes it on its next step.
+    fn send(&self, h: &mut Host<'_>, kind: u16, flags: u16, xid: u64, body: &[u8]) {
+        self.out.write(kind, flags, xid, body).unwrap();
+        h.signal_event(self.connection, 0);
+    }
+
+    /// Lets the host run, then reads every packet it wrote, signalling it
+    /// after a read as the ring's rule asks, as a driver does; again until
+    /// the host writes nothing more.
+    fn drain(&self, h: &mut Host<'_>) -> Vec<ring::Packet> {
+        let mut got = Vec::new();
+        loop {
+            while h.step() {}
+            let before = got.len();
+            while let Some(p) = self.inb.read().unwrap() {
+                let n = p.bytes.len() + ring::TRAILER;
+                got.push(p);
+                if self.inb.reader_should_signal(n) {
+                    h.signal_event(self.connection, 0);
+                }
+            }
+            if got.len() == before {
+                return got;
+            }
+        }
+    }
+}
+
+/// Bytes, joined.
+fn cat(parts: &[&[u8]]) -> Vec<u8> {
+    parts.concat()
+}
+
+fn le32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
 
 /// `contacted`, with channel 14's ring GPADL made from the channel
 /// frame's first 32 pages and the channel open, 16 pages outbound.
@@ -354,9 +443,11 @@ fn a_connect_naming_another_page_fails_the_test() {
 fn a_gpadl_naming_another_page_fails_the_test() {
     let m = Machine::new();
     let mut h = contacted(&m, Config::default());
-    let first = CHANNEL / PAGE;
+    // From M12 root's three channel frames fill the machine's memory
+    // above `CHANNEL`, so the GPADL reaches below them instead.
+    let first = CHANNEL / PAGE - 2;
     h.post_message(1, 1, &gpadl_conn(14, 7, first, 30, 26));
-    h.post_message(1, 1, &gpadl_subconn(7, first + 511..first + 515));
+    h.post_message(1, 1, &gpadl_subconn(7, first + 26..first + 30));
 }
 
 #[test]

@@ -15,11 +15,19 @@
 //! drew. `MICROL4_BLESS=1` writes each golden that differs, through
 //! xtask's encoder; otherwise a failure keeps the host render and a
 //! difference image under `target/xtask/host-render/`.
+//!
+//! From M12 the same replay keeps the damage term publishes after each
+//! frame ([`term::Session::take_damage`], what the guest's term swaps into
+//! the damage page), and `the_damage_scenario_expects_the_host_renders_union`
+//! requires the `damage` scenario's line to name the union of the
+//! rectangles after the first, which root, playing `synthvid`, prints.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::scenario;
+use libsys::proto::Rect;
+
+use crate::scenario::{self, Platform, Step};
 use crate::screen::{self, Image};
 
 /// The `tui` scenario's moments: each screendump's name and the bytes
@@ -50,16 +58,20 @@ struct ToTerm<'s, 'a> {
     session: &'s mut term::Session<'a>,
     buf: Vec<u8>,
     replies: Vec<u8>,
+    /// What each frame drew, as term publishes it, the first included.
+    damage: Vec<Rect>,
 }
 
 impl ToTerm<'_, '_> {
-    /// Sends what is gathered, as one `Write`.
+    /// Sends what is gathered, as one `Write`, and takes its frame's
+    /// damage as term does before it answers.
     fn flush(&mut self) {
         if !self.buf.is_empty() {
             let replies = &mut self.replies;
             self.session
                 .write(&self.buf, |r| replies.extend_from_slice(r));
             self.buf.clear();
+            self.damage.push(self.session.take_damage());
         }
     }
 }
@@ -82,19 +94,29 @@ impl tui::Out for ToTerm<'_, '_> {
 /// if term ignored a sequence or owed tui a reply, or if the frames term
 /// drew by damage differ from a full render of its final screen.
 pub fn render(width: u32, height: u32, reads: &[&[u8]]) -> Image {
+    replay(width, height, reads).0
+}
+
+/// [`render`]'s screen, and the damage of each frame term drew, in order:
+/// first the session's start, then each `Write`'s, an empty rectangle for
+/// a frame that drew nothing.
+fn replay(width: u32, height: u32, reads: &[&[u8]]) -> (Image, Vec<Rect>) {
     let geometry = fb::Geometry::new(width, height, width, fb::Format::Bgr).unwrap();
     let mut pixels = vec![0u32; geometry.pixels()];
     let mut full = vec![0u32; geometry.pixels()];
     let mut state = vec![0u64; term::STATE_WORDS];
+    let damage;
     {
         let surface = fb::Surface::new(geometry, &mut pixels).unwrap();
         let mut session = term::Session::start(surface, &mut state);
         let (cols, rows) = session.size();
         let mut app = tui::App::new(cols as u64, rows as u64).unwrap();
+        let first = session.take_damage();
         let mut out = ToTerm {
             session: &mut session,
             buf: Vec::new(),
             replies: Vec::new(),
+            damage: vec![first],
         };
         app.start(&mut out);
         out.flush();
@@ -108,6 +130,7 @@ pub fn render(width: u32, height: u32, reads: &[&[u8]]) -> Image {
             }
         }
         let replies = std::mem::take(&mut out.replies);
+        damage = std::mem::take(&mut out.damage);
         assert!(replies.is_empty(), "term owed tui {replies:?}");
         assert_eq!(session.ignored(), 0, "term ignored a sequence of tui's");
         let mut whole = term::Pixels(fb::Surface::new(geometry, &mut full).unwrap());
@@ -122,7 +145,8 @@ pub fn render(width: u32, height: u32, reads: &[&[u8]]) -> Image {
         let c = fb::Format::Bgr.colour(p);
         rgb.extend_from_slice(&[c.r(), c.g(), c.b()]);
     }
-    Image::new(width as usize, height as usize, rgb).unwrap()
+    let image = Image::new(width as usize, height as usize, rgb).unwrap();
+    (image, damage)
 }
 
 /// Why the golden at `path` is not the host render `image`, if it is not.
@@ -202,38 +226,55 @@ fn tui_screendumps_are_the_host_render() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The moments are the `tui` scenario's screendumps, and the Hyper-V
-/// check's: each golden here belongs to a step that takes the screen. The
-/// Hyper-V check's scenarios are in the harness's format, which
-/// `Test-L4Vhdx.ps1 -Scenario` follows; the M9 COM1 runs' are checked
-/// against `m8-release`'s in `scenario.rs`.
+/// The moments are the `tui` and `tui-keys` scenarios' screendumps, and
+/// the Hyper-V checks': each golden here belongs to a step that takes the
+/// screen. The Hyper-V checks' scenarios are in the harness's format,
+/// which `Test-L4Vhdx.ps1 -Scenario` follows; the M9 COM1 runs' are
+/// checked against `m8-release`'s in `scenario.rs`. `m8-tui` and
+/// `m12-tui` take the 1024x768 goldens' names; `m12-tui-1280`'s thumbnails,
+/// at 1280x800, are compared with `tests/qemu/golden/`'s, and named
+/// `tui-1280-*` so that its screens beside the log are not `m12-tui`'s.
 #[test]
 fn the_moments_are_the_scenarios_screendumps() {
     let names: Vec<&str> = MOMENTS.iter().map(|(n, _)| *n).collect();
     let hyperv = |name: &str| {
         let path = crate::root().join(format!("tools/hyperv/{name}.scenario"));
-        scenario::parse(name, &fs::read_to_string(&path).unwrap()).unwrap()
+        scenario::parse_on(name, &fs::read_to_string(&path).unwrap(), Platform::HyperV).unwrap()
     };
-    let tui = hyperv("m8-tui");
-    assert_eq!(tui.screendumps().collect::<Vec<_>>(), names, "m8-tui");
-    assert_eq!(tui.cmdline, "test=tui");
+    for name in ["m8-tui", "m12-tui"] {
+        let tui = hyperv(name);
+        assert_eq!(tui.screendumps().collect::<Vec<_>>(), names, "{name}");
+        assert_eq!(tui.cmdline, "test=tui");
+    }
+    let tui1280 = hyperv("m12-tui-1280");
+    let names1280: Vec<String> = names
+        .iter()
+        .map(|n| n.replace("tui-", "tui-1280-"))
+        .collect();
+    assert_eq!(
+        tui1280.screendumps().collect::<Vec<_>>(),
+        names1280,
+        "m12-tui-1280"
+    );
     let release = hyperv("m8-release");
     assert_eq!(release.screendumps().count(), 0);
     assert_eq!(
         (release.cmdline.as_str(), release.kernel),
         ("test=release", crate::compile::Kernel::Release)
     );
-    // The QEMU scenario takes these screendumps, at the 1280x800 the
+    // The QEMU scenarios take these screendumps, at the 1280x800 the
     // goldens are drawn at.
-    let text = fs::read_to_string(crate::root().join("tests/qemu/tui.scenario")).unwrap();
-    let sc = scenario::parse("tui", &text).unwrap();
-    assert_eq!(sc.screendumps().collect::<Vec<_>>(), names, "tui.scenario");
-    assert!(
-        sc.qemu_args
-            .join(" ")
-            .contains("-global VGA.xres=1280 -global VGA.yres=800"),
-        "tui.scenario pins the 1280x800 the goldens are drawn at"
-    );
+    for name in ["tui", "tui-keys"] {
+        let path = crate::root().join(format!("tests/qemu/{name}.scenario"));
+        let sc = scenario::parse(name, &fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(sc.screendumps().collect::<Vec<_>>(), names, "{name}");
+        assert!(
+            sc.qemu_args
+                .join(" ")
+                .contains("-global VGA.xres=1280 -global VGA.yres=800"),
+            "{name}.scenario pins the 1280x800 the goldens are drawn at"
+        );
+    }
     // Nothing else lives in tools/hyperv/golden/.
     let dir = crate::root().join(SIZES[1].2);
     let mut files: Vec<String> = fs::read_dir(&dir)
@@ -281,4 +322,76 @@ fn the_host_render_fills_the_framebuffer_and_its_margins() {
     for (x, y) in [(1280, 0), (1283, 0), (0, 800), (1283, 804)] {
         assert_eq!(px(x, y), [0, 0, 0], "{x},{y}");
     }
+}
+
+/// The start of the `damage` scenario's line that names the union, which
+/// root prints after `damage: <n> rectangles` (`docs/design.md`, "Root",
+/// `test=damage`); `n` depends on when root takes the word, so the
+/// scenario expects the line from here on.
+const UNION: &str = "rectangles; the first 0,0 to 1280,800; the rest's union ";
+
+/// The `damage` scenario (`test=damage`, QEMU) is the `tui` scenario's
+/// flow at the same pinned 1280x800 with root playing `synthvid`, and
+/// expects the union of the rectangles term published after its first,
+/// which is the whole screen. Replaying tui's bytes for the `tui`
+/// scenario's keys through a term session on the host, as the screendump
+/// goldens' render does, gives term's own damage after each frame
+/// ([`term::Session::take_damage`]); every one lies inside the screen, and
+/// the scenario's numbers must be their union. Root may take several
+/// frames' rectangles in one swap, which changes how many it counts but
+/// not their union.
+#[test]
+fn the_damage_scenario_expects_the_host_renders_union() {
+    let parse = |name: &str| {
+        let path = crate::root().join(format!("tests/qemu/{name}.scenario"));
+        scenario::parse(name, &fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let damage = parse("damage");
+    let tui = parse("tui");
+    assert_eq!(damage.cmdline, "test=damage");
+    assert_eq!(damage.qemu_args, tui.qemu_args, "tui's pinned 1280x800");
+    assert_eq!(damage.screendumps().count(), 0);
+    // The same keys as tui's, over COM1: the replay's reads.
+    let sends = |sc: &scenario::Scenario| -> Vec<Vec<u8>> {
+        sc.steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Send(b) => Some(b.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    // All but tui's last, Ctrl-T 1 and Enter for root's line, which
+    // test=damage does not wait for.
+    let tui_sends = sends(&tui);
+    assert_eq!(tui_sends.last().map(Vec::as_slice), Some(&b"\x141\r"[..]));
+    assert_eq!(sends(&damage), tui_sends[..tui_sends.len() - 1]);
+    let (_, reads) = MOMENTS[MOMENTS.len() - 1];
+    assert_eq!(
+        sends(&tui)[1..3]
+            .iter()
+            .map(Vec::as_slice)
+            .collect::<Vec<_>>(),
+        reads,
+        "the last moment's reads are tui's keys after the focus keys"
+    );
+
+    let (_, rects) = replay(1280, 800, reads);
+    assert_eq!(rects[0], Rect::screen(1280, 800), "the first frame's");
+    // Only a frame that drew something publishes.
+    let published: Vec<Rect> = rects.into_iter().filter(|r| !r.is_empty()).collect();
+    assert!(published.len() > 2);
+    for r in &published {
+        assert!(r.inside(1280, 800), "{r}");
+    }
+    let union = published[1..].iter().fold(Rect::NONE, |u, r| u.union(*r));
+    let want = format!("{UNION}{union}");
+    let at = damage
+        .steps
+        .iter()
+        .position(|s| matches!(s, Step::Expect(t) if t.starts_with(UNION)))
+        .expect("damage.scenario expects the union");
+    assert_eq!(damage.steps[at], Step::Expect(want));
+    assert_eq!(damage.steps[at - 1], Step::Expect("damage:".into()));
+    assert_eq!(damage.steps[at + 1], Step::Expect("TEST PASS".into()));
 }

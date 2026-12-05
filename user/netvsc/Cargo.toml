@@ -16,6 +16,9 @@ doctest = false
 # driver side, the netvsc protocol's label and Stats, vmbus's Attach reply,
 # and on the target the invocations.
 libsys = { path = "../libsys" }
+# The channel's rings, the Attach reply's check and the Signal trait, which
+# M12 moved here from netvsc to share them with hvkbd and synthvid.
+vmchan = { path = "../vmchan" }
 
 [dev-dependencies]
 # The mock VMBus host and its netvsc device, which the tests run netvsc

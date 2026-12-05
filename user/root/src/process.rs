@@ -327,6 +327,11 @@ pub mod fault_badge {
     pub const VMBUS: u64 = 5;
     pub const NETVSC: u64 = 6;
     pub const NET: u64 = 7;
+    /// From M12, the keyboard and video drivers (`docs/design.md`,
+    /// "Capabilities" under "Keyboard and video (M12)").
+    pub const HVKBD: u64 = 8;
+    pub const SYNTHVID: u64 = 9;
+    pub const PS2: u64 = 10;
 
     /// The server a badge names.
     pub const fn name(badge: u64) -> &'static str {
@@ -338,6 +343,9 @@ pub mod fault_badge {
             VMBUS => "vmbus",
             NETVSC => "netvsc",
             NET => "net",
+            HVKBD => "hvkbd",
+            SYNTHVID => "synthvid",
+            PS2 => "ps2",
             _ => "an unknown server",
         }
     }
@@ -718,7 +726,20 @@ mod tests {
             ),
             "TEST FAIL: virtio-net fault 5 (VMFault), MR0 to MR3 0x0 0x0 0x1 0x14"
         );
-        for badge in [0, 8, 1 << 32] {
+        // From M12, the keyboard and video drivers.
+        assert_eq!(
+            line(8, 5),
+            "TEST FAIL: hvkbd fault 5 (VMFault), MR0 to MR3 0x401234 0xdead 0x0 0x6"
+        );
+        assert_eq!(
+            line(9, 5),
+            "TEST FAIL: synthvid fault 5 (VMFault), MR0 to MR3 0x401234 0xdead 0x0 0x6"
+        );
+        assert_eq!(
+            line(10, 5),
+            "TEST FAIL: ps2 fault 5 (VMFault), MR0 to MR3 0x401234 0xdead 0x0 0x6"
+        );
+        for badge in [0, 11, 1 << 32] {
             assert_eq!(
                 line(badge, 0x130),
                 "TEST FAIL: an unknown server fault 304, MR0 to MR3 0x401234 0xdead 0x0 0x6"

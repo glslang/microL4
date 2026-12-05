@@ -211,48 +211,56 @@ fn only_client_4_reads_raw_and_it_never_reads_lines() {
     let none = |_: usize| 0;
     let words = |i: usize| [5u64, 0][i.min(1)];
     assert_eq!(
-        decode(label::CONSOLE_READ_RAW, 4, 0, none, &mut buf),
+        decode(label::CONSOLE_READ_RAW, 4, 0, none, &mut buf, 0),
         Ok((RAW, Request::ReadRaw))
     );
     // Words sent with it are ignored, whatever their length.
     assert_eq!(
-        decode(label::CONSOLE_READ_RAW, 4, 2, words, &mut buf),
+        decode(label::CONSOLE_READ_RAW, 4, 2, words, &mut buf, 0),
         Ok((RAW, Request::ReadRaw))
     );
     for badge in [0, 1, 2, 3, 5, 6, 7, 8, 9, 1 << 32] {
         assert_eq!(
-            decode(label::CONSOLE_READ_RAW, badge, 0, none, &mut buf),
+            decode(label::CONSOLE_READ_RAW, badge, 0, none, &mut buf, 0),
             Err(Refusal::BadBadge),
             "badge {badge}"
         );
     }
     assert_eq!(
-        decode(label::CONSOLE_READ, 4, 0, none, &mut buf),
+        decode(label::CONSOLE_READ, 4, 0, none, &mut buf, 0),
         Err(Refusal::BadBadge)
     );
     for badge in [1, 2, 3, 5, 8] {
         assert_eq!(
-            decode(label::CONSOLE_READ, badge, 0, none, &mut buf),
+            decode(label::CONSOLE_READ, badge, 0, none, &mut buf, 0),
             Ok((badge as usize - 1, Request::Read))
         );
     }
-    // The label first, then the badge.
-    assert_eq!(decode(0x126, 4, 0, none, &mut buf), Err(Refusal::BadLabel));
+    // The label first, then the badge: 0x127 is no label, and 0x126,
+    // M12's `Type`, is the keyboard's alone, none here.
+    assert_eq!(
+        decode(0x126, 4, 0, none, &mut buf, 0),
+        Err(Refusal::BadBadge)
+    );
+    assert_eq!(
+        decode(0x127, 4, 0, none, &mut buf, 0),
+        Err(Refusal::BadLabel)
+    );
     // Client 4's other requests work as any client's.
     let name = |i: usize| [4u64, u64::from_le_bytes(*b"term\0\0\0\0")][i];
     assert_eq!(
-        decode(label::CONSOLE_ATTACH, 4, 2, name, &mut buf),
+        decode(label::CONSOLE_ATTACH, 4, 2, name, &mut buf, 0),
         Ok((RAW, Request::Attach(b"term")))
     );
     assert_eq!(
-        decode(label::CONSOLE_WRITE, 4, 2, name, &mut buf),
+        decode(label::CONSOLE_WRITE, 4, 2, name, &mut buf, 0),
         Ok((RAW, Request::Write(b"term")))
     );
     for (l, r) in [
         (label::CONSOLE_FLUSH, Request::Flush),
         (label::CONSOLE_SYNC, Request::Sync),
     ] {
-        assert_eq!(decode(l, 4, 0, none, &mut buf), Ok((RAW, r)));
+        assert_eq!(decode(l, 4, 0, none, &mut buf, 0), Ok((RAW, r)));
     }
 }
 

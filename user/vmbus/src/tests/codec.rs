@@ -14,47 +14,75 @@ fn start_words_round_trip_and_refuse_what_root_never_passes() {
     assert_eq!(Start::from_words(START.to_words()), Some(START));
     let page = layout::PAGE;
     let good = START.to_words();
+    // M9's runs pass netvsc alone: the base ORed with bit 0.
+    assert_eq!(good[0], machine::CHANNEL | 1);
+    let rdi = good[0];
     let bad = |i: usize, v: u64| {
         let mut w = good;
         w[i] = v;
         w
     };
+    let frames = Start::FRAMES_SIZE;
     for w in [
         bad(0, 0),
-        bad(0, 0x10_0000),
-        bad(0, Start::PHYSICAL - 0x10_0000),
-        bad(0, Start::PHYSICAL),
+        bad(0, 1),
+        // No kind, or a bit above the kinds'.
+        bad(0, machine::CHANNEL),
+        bad(0, rdi | 8),
+        bad(0, rdi | 0x10_0000),
+        bad(0, 0x10_0000 | 1),
+        bad(0, (Start::PHYSICAL - 0x10_0000) | 1),
+        // The three frames reaching 2^52.
+        bad(0, (Start::PHYSICAL - 2 * Start::CHANNEL_SIZE) | 1),
+        bad(0, Start::PHYSICAL | 1),
         bad(1, 0),
         bad(1, machine::MONITOR + 8),
         bad(2, machine::MONITOR + page),
         bad(2, machine::MONITOR + 3 * page),
-        // The three pages inside the channel frame, at its start, middle
-        // and end.
-        [START.channel, START.channel, START.channel + 2 * page, 0],
+        // The three pages inside the channel frames: at their start, in
+        // the middle of each and at their end.
+        [rdi, START.channel, START.channel + 2 * page, 0],
+        [rdi, START.channel + 0x1000, START.channel + 0x3000, 0],
         [
-            START.channel,
-            START.channel + 0x1000,
-            START.channel + 0x3000,
-            0,
-        ],
-        [
-            START.channel,
+            rdi,
             START.channel + Start::CHANNEL_SIZE - page,
             START.channel + Start::CHANNEL_SIZE + page,
             0,
         ],
-        [START.channel, START.channel - 2 * page, START.channel, 0],
+        [
+            rdi,
+            START.channel + Start::CHANNEL_SIZE + 0x8000,
+            START.channel + Start::CHANNEL_SIZE + 0xA000,
+            0,
+        ],
+        [
+            rdi,
+            START.channel + frames - page,
+            START.channel + frames + page,
+            0,
+        ],
+        [rdi, START.channel - 2 * page, START.channel, 0],
     ] {
         assert_eq!(Start::from_words(w), None, "{w:x?}");
     }
-    // Just outside the frame, either side.
-    for monitor in [
-        START.channel - 3 * page,
-        START.channel + Start::CHANNEL_SIZE,
-    ] {
-        let w = [START.channel, monitor, monitor + 2 * page, 0];
+    // Just outside the frames, either side.
+    for monitor in [START.channel - 3 * page, START.channel + frames] {
+        let w = [rdi, monitor, monitor + 2 * page, 0];
         assert!(Start::from_words(w).is_some(), "{w:x?}");
     }
+    // Every set of kinds but the empty one, and the frames just below
+    // 2^52.
+    for bits in 1..=7 {
+        let s = Start::from_words(bad(0, machine::CHANNEL | bits)).unwrap();
+        assert_eq!(s.kinds.bits(), bits as u8);
+        assert_eq!(s.channel, machine::CHANNEL);
+        assert_eq!(s.to_words()[0], machine::CHANNEL | bits);
+    }
+    let top = Start::PHYSICAL - frames;
+    assert_eq!(
+        Start::from_words(bad(0, top | 7)).map(|s| s.channel),
+        Some(top)
+    );
     // rcx is BootInfo's tsc_hz, whatever it is: 0 when the kernel did not
     // measure it.
     for hz in [0, 1, 2_400_000_000, u64::MAX] {
@@ -63,6 +91,13 @@ fn start_words_round_trip_and_refuse_what_root_never_passes() {
         assert_eq!(Start::from_words(w).map(|s| s.tsc_hz), Some(hz));
     }
     assert_eq!(START.channel_page(3), machine::CHANNEL / page + 3);
+    assert_eq!(START.frame(Kind::Netvsc), machine::CHANNEL);
+    assert_eq!(START.frame(Kind::Keyboard), machine::KEYBOARD_CHANNEL);
+    assert_eq!(START.frame(Kind::Video), machine::VIDEO_CHANNEL);
+    assert_eq!(
+        START.frame_page(Kind::Video, 31),
+        machine::VIDEO_CHANNEL / page + 31
+    );
     assert_eq!(START.monitor2(), machine::MONITOR + page);
 }
 
@@ -77,6 +112,7 @@ fn every_message() -> Vec<Msg> {
         montrig: 0x41,
         flags2: 0xBEEF,
         connection: 0x00AB_CDEF,
+        mmio: 0x1234,
     };
     vec![
         Msg::ChOffer(offer),
@@ -295,7 +331,24 @@ fn the_mock_reads_what_vmbus_writes_and_vmbus_what_the_mock_writes() {
             montrig: spec.montrig,
             flags2: spec.flags2,
             connection: 0x12_3457,
+            mmio: 0,
         })
+    );
+    // M12's: the video's, whose chm_mmio_sz vmbus now keeps.
+    let spec = hvmock::OfferSpec::video(4, 4);
+    assert_eq!(
+        Msg::decode(&wire::offer(&spec)),
+        Ok(Msg::ChOffer(Offer {
+            channel: 4,
+            kind: crate::offer::VIDEO,
+            instance: Guid(spec.instance),
+            subchannel: 0,
+            flags1: 0,
+            montrig: 4,
+            flags2: 0,
+            connection: 4,
+            mmio: 8,
+        }))
     );
     let cases: [(Vec<u8>, Msg); 7] = [
         (wire::connect_resp(true), Msg::ConnectResp { done: true }),
@@ -333,6 +386,22 @@ fn guids_print_as_freebsd_does_and_name_their_devices() {
     assert_eq!(format!("{NETVSC}"), "f8615163-df3e-46c5-913f-f2d2f965ed0e");
     assert_eq!(NETVSC.0, hvmock::guid::NETVSC);
     assert_eq!(NETVSC.name(), Some("netvsc"));
+    assert_eq!(
+        format!("{}", crate::offer::KEYBOARD),
+        "f912ad6d-2b17-48ea-bd65-f927a61c7684"
+    );
+    assert_eq!(crate::offer::KEYBOARD.0, hvmock::guid::KEYBOARD);
+    assert_eq!(
+        format!("{}", crate::offer::VIDEO),
+        "da0a7802-e377-4aac-8e77-0558eb1073f8"
+    );
+    assert_eq!(crate::offer::VIDEO.0, hvmock::guid::VIDEO);
+    for k in Kind::ALL {
+        assert_eq!(
+            k.guid().name(),
+            Some(["netvsc", "keyboard", "synthetic video"][k.index()])
+        );
+    }
     for (g, name) in crate::offer::KNOWN {
         let text = format!("{g}");
         assert_eq!(Guid::parse(&text), Some(g), "{name}");
@@ -518,9 +587,22 @@ fn gpadls_split_26_then_28_at_a_time() {
 fn requests_decode_by_label_then_badge() {
     assert_eq!(
         decode(label::VMBUS_ATTACH, libsys::proto::VMBUS_CLIENT),
-        Ok(Request::Attach)
+        Ok(Request::Attach(Kind::Netvsc))
     );
-    for badge in [0, 2, 3, u64::MAX] {
+    // M12's drivers, by their badges.
+    for k in Kind::ALL {
+        assert_eq!(
+            decode(label::VMBUS_ATTACH, k.badge()),
+            Ok(Request::Attach(k))
+        );
+        assert_eq!(Kind::from_badge(k.badge()), Some(k));
+    }
+    assert_eq!(
+        Kind::ALL.map(Kind::badge),
+        [1, libsys::proto::VMBUS_KEYBOARD, libsys::proto::VMBUS_VIDEO]
+    );
+    assert_eq!(Kind::ALL.map(Kind::badge), [1, 3, 4]);
+    for badge in [0, 2, 5, u64::MAX] {
         assert_eq!(decode(label::VMBUS_ATTACH, badge), Err(Refusal::BadBadge));
         assert_eq!(decode(label::VMBUS_STATS, badge), Ok(Request::Stats));
     }

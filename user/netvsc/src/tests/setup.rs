@@ -782,21 +782,22 @@ fn the_attach_reply_is_read_and_refused() {
         attach_reply(0x99, &w, true),
         Err(AttachError::BadReply {
             label: 0x99,
-            length: 8
+            length: 9
         })
     );
+    // M9's eight words are short from M12, which added the MMIO size.
     assert_eq!(
-        attach_reply(0, &w[..7], true),
+        attach_reply(0, &w[..8], true),
         Err(AttachError::BadReply {
             label: 0,
-            length: 7
+            length: 8
         })
     );
     assert_eq!(
         attach_reply(0, &[&w[..], &[0]].concat(), true),
         Err(AttachError::BadReply {
             label: 0,
-            length: 9
+            length: 10
         })
     );
     let mut bad = w;
@@ -805,9 +806,19 @@ fn the_attach_reply_is_read_and_refused() {
         attach_reply(0, &bad, true),
         Err(AttachError::BadReply { .. })
     ));
+    // An MMIO size of 2^16 MiB or more.
+    let mut bad = w;
+    bad[8] = 1 << 16;
+    assert!(matches!(
+        attach_reply(0, &bad, true),
+        Err(AttachError::BadReply { .. })
+    ));
+    bad[8] = 0xFFFF;
+    assert_eq!(attach_reply(0, &bad, true).map(|a| a.mmio), Ok(0xFFFF));
     assert_eq!(
         format!("{}", AttachError::Refused(Refusal::Unavailable)),
-        "vmbus has no netvsc channel (Unavailable)"
+        // vmchan's words from M12, which every channel's driver shares.
+        "vmbus has no such channel (Unavailable)"
     );
     assert_eq!(
         format!("{}", AttachError::Refused(Refusal::Busy)),

@@ -9,6 +9,7 @@
 mod channel;
 mod codec;
 mod hostile;
+mod kinds;
 mod redteam;
 mod setup;
 
@@ -23,6 +24,7 @@ use super::*;
 /// The standard machine's arguments.
 const START: Start = Start {
     channel: machine::CHANNEL,
+    kinds: Kinds::NETVSC,
     monitor: machine::MONITOR,
     event_flags: machine::EVENT_FLAGS,
     tsc_hz: 2_000_000_000,
@@ -46,13 +48,22 @@ impl Hypervisor for Host<'_> {
     }
 }
 
-/// What vmbus did to the rest of the system.
+/// What vmbus did to the rest of the system. The totals are M9's, which
+/// with netvsc alone are netvsc's; `by_kind`, `minted` and `revoked` say
+/// whose (M12).
 #[derive(Default, Debug)]
 struct Recorder {
     lines: Vec<String>,
+    /// Signals to every kind's driver.
     signals: u64,
+    /// Signals to each kind's, by [`Kind::index`].
+    by_kind: [u64; 3],
+    /// Each Mint's data word, and the kind it was for.
     mints: Vec<u64>,
+    minted: Vec<Kind>,
+    /// Revocations, and whose.
     revokes: u64,
+    revoked: Vec<Kind>,
     /// Each `back_off`'s wait, in milliseconds.
     back_offs: Vec<u32>,
 }
@@ -61,14 +72,17 @@ impl System for Recorder {
     fn say(&mut self, note: &Note) {
         self.lines.push(format!("{note}"));
     }
-    fn signal_netvsc(&mut self) {
+    fn signal(&mut self, kind: Kind) {
         self.signals += 1;
+        self.by_kind[kind.index()] += 1;
     }
-    fn mint(&mut self, data: u64) {
+    fn mint(&mut self, kind: Kind, data: u64) {
         self.mints.push(data);
+        self.minted.push(kind);
     }
-    fn revoke(&mut self) {
+    fn revoke(&mut self, kind: Kind) {
         self.revokes += 1;
+        self.revoked.push(kind);
     }
     fn back_off(&mut self, ms: u32) {
         self.back_offs.push(ms);
@@ -84,11 +98,17 @@ struct Rig<'m> {
 }
 
 impl<'m> Rig<'m> {
+    /// netvsc alone, as in M9.
     fn new(m: &'m Machine, cfg: Config) -> Rig<'m> {
+        Rig::with(m, cfg, Kinds::NETVSC)
+    }
+
+    /// The kinds `kinds` (M12).
+    fn with(m: &'m Machine, cfg: Config, kinds: Kinds) -> Rig<'m> {
         Rig {
             m,
             host: Host::new(m, cfg),
-            bus: Bus::new(START, m.sim(), m.sief()),
+            bus: Bus::new(Start { kinds, ..START }, m.sim(), m.sief()),
             sys: Recorder::default(),
         }
     }

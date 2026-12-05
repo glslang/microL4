@@ -148,7 +148,7 @@ fn hostile_messages_are_counted_and_ignored() {
             let s = r.bus.stats();
             assert_eq!(s.ignored, 1, "{what}, {at}");
             assert_eq!(s.messages, r.host.delivered(), "{what}, {at}");
-            assert!(r.bus.attached().is_some(), "{what}, {at}");
+            assert!(r.bus.attached(Kind::Netvsc).is_some(), "{what}, {at}");
             assert_eq!(r.sys.lines, default_lines(), "{what}, {at}");
             assert_eq!(r.sys.mints.len(), 1, "{what}, {at}");
         }
@@ -170,7 +170,7 @@ fn an_early_connect_resp_moves_contact_on() {
     assert_eq!(r.bus.stats().version, u64::from(version(3, 0)));
     // The host logged the second CONNECT, after contact.
     assert_eq!(r.host.log().len(), 1);
-    assert!(r.bus.attached().is_some());
+    assert!(r.bus.attached(Kind::Netvsc).is_some());
 }
 
 /// 32 offers are kept; the 33rd, netvsc's, is not, so there is none to
@@ -188,7 +188,7 @@ fn offers_past_32_are_ignored() {
     r.start();
     let s = r.bus.stats();
     assert_eq!((s.offers, s.ignored), (32, 1));
-    assert!(r.bus.stopped());
+    assert!(r.bus.stopped(Kind::Netvsc));
     assert_eq!(r.lines().last(), Some(&"vmbus: no netvsc offer"));
 }
 
@@ -379,9 +379,9 @@ proptest! {
         prop_assert_eq!(r.host.held(), 0);
         prop_assert_eq!(m.ram().load32(machine::SIM as usize + 512, Relaxed), 0);
         prop_assert!(!m.interrupt_pending());
-        match r.bus.attached() {
+        match r.bus.attached(Kind::Netvsc) {
             Some(a) => {
-                prop_assert!(!r.bus.stopped());
+                prop_assert!(!r.bus.stopped(Kind::Netvsc));
                 // The first primary netvsc offer kept: the host's, or a hostile
                 // one of a channel the host offered as another device.
                 prop_assert_eq!(Some(a.channel), r.bus.offers().netvsc().map(|o| o.channel));
@@ -402,7 +402,7 @@ proptest! {
                     Some(Restriction::signal_only(a.connection))
                 );
             }
-            None => prop_assert!(r.bus.stopped() || r.sys.mints.is_empty()),
+            None => prop_assert!(r.bus.stopped(Kind::Netvsc) || r.sys.mints.is_empty()),
         }
         prop_assert!(r.sys.revokes as usize <= r.sys.mints.len());
     }

@@ -22,6 +22,8 @@
 //!                          # must equal tests/qemu/golden/tui.png
 //! send: hello\r            # written to COM1's input once the expects above
 //!                          # it have matched
+//! keys: ctrl-t 4 down ret  # (M12) typed on the keyboard once the expects
+//!                          # above it have matched
 //! expect: TEST PASS
 //! forbid: KERNEL PANIC     # no serial line may contain this
 //! nic: virtio-net          # (M9) a NIC, with a forwarded UDP port
@@ -73,6 +75,27 @@
 //! 1 to [`qemu::MAX_SMP`]; a scenario without it has
 //! [`qemu::DEFAULT_SMP`], so a second core idles and ticks beside every
 //! test. `qemu_args:` may not set the processors ([`qemu::refuse_smp`]).
+//!
+//! From M12, `keys: <key> [<key> ...]` types keys on the machine's PS/2
+//! keyboard once the steps above it have matched, as a `send:` writes
+//! bytes to COM1, and needs an `expect:` above it as a `send:` does. Each
+//! key is one or more of QEMU's QKeyCode names joined by `-`, pressed in
+//! order and released in reverse ([`keys::Chord`]): `ctrl-t`, `shift-a`,
+//! `kp_7`; a name `keys.rs` does not list is a parse error. Each key goes
+//! as one QMP `send-key` with `hold-time` [`keys::HOLD`], over the monitor
+//! screendumps use ([`qemu::Qmp::send_key`]), in order, each answered
+//! before the next. QEMU answers once it has queued the key's presses and
+//! releases, each followed by the hold time, and drops events past 1,024
+//! queued (`ui/input.c`), so xtask also waits until QEMU has typed one key
+//! ([`keys::Chord::duration`]) before it sends the next; a scenario's keys
+//! may take at most [`MAX_KEYS_TIME`] to type. Like a `send:`, a `keys:`
+//! changes what the guest does, so the steps after it match from the next
+//! line on; the lines that arrive while it types are matched when it ends,
+//! and the log records it as `xtask: keys <keys>`. `type: <text>` is
+//! Hyper-V's alone: `tools/hyperv/Test-L4Vhdx.ps1` types its printable
+//! ASCII through `Msvm_Keyboard.TypeText`. xtask parses it in a scenario
+//! for `Platform::HyperV`, as the Hyper-V checks' are, and refuses it in
+//! one for QEMU (`docs/design.md`, "The harness: `keys:`").
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -86,8 +109,9 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use crate::compile::{Artifacts, Kernel};
+use crate::keys::Chord;
 use crate::qemu::Nic;
-use crate::{Result, image, qemu, rel, screen, udp};
+use crate::{Result, image, keys, qemu, rel, screen, udp};
 
 /// Every boot gets at most this long.
 const MAX_TIMEOUT: Duration = Duration::from_secs(60);
@@ -138,8 +162,24 @@ impl Exit {
 /// The most input one scenario may send, in bytes after unescaping.
 const MAX_SEND_BYTES: usize = 4096;
 
-/// One `expect:`, `next:`, `send:`, `screendump:` or `udp_echo:`, in file
-/// order.
+/// The longest one scenario's `keys:` lines may take QEMU to type, at
+/// [`keys::HOLD`] after each press and each release: half the longest boot.
+pub const MAX_KEYS_TIME: Duration = Duration::from_secs(30);
+
+/// Where a scenario runs: QEMU, through `cargo xtask test`, or Hyper-V,
+/// through `tools/hyperv/Test-L4Vhdx.ps1 -Scenario`, whose scenarios
+/// (`tools/hyperv/*.scenario`) xtask parses so that a typo shows on the
+/// host. Only a Hyper-V scenario may `type:`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Qemu,
+    /// Only the host tests parse the Hyper-V checks' scenarios.
+    #[cfg(test)]
+    HyperV,
+}
+
+/// One `expect:`, `next:`, `send:`, `screendump:`, `udp_echo:`, `keys:` or
+/// `type:`, in file order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     /// Text a serial line must contain, after the previous step's.
@@ -155,15 +195,23 @@ pub enum Step {
     /// (M9) This many datagrams through the forwarded port, once the step
     /// right above it matched, each to come back once, unaltered.
     UdpEcho(u32),
+    /// (M12) Keys typed on the keyboard once every `expect:` before it
+    /// matched, in order.
+    Keys(Vec<Chord>),
+    /// (M12) Text typed through Hyper-V's `Msvm_Keyboard.TypeText`, as
+    /// `keys:` types keys; only in a `Platform::HyperV` scenario.
+    Type(String),
 }
 
 /// What the runner does when the matcher reaches a `send:`, a
-/// `screendump:` or a `udp_echo:`, in step order.
+/// `screendump:`, a `udp_echo:`, a `keys:` or a `type:`, in step order.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action<'a> {
     Send(&'a [u8]),
     Screendump(&'a str),
     UdpEcho(u32),
+    Keys(&'a [Chord]),
+    Type(&'a str),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -185,7 +233,14 @@ pub struct Scenario {
     pub smp: u8,
 }
 
+/// A QEMU scenario, `tests/qemu/<name>.scenario`.
 pub fn parse(name: &str, text: &str) -> Result<Scenario> {
+    parse_on(name, text, Platform::Qemu)
+}
+
+/// A scenario for `platform`: as [`parse`], but a Hyper-V scenario may
+/// also `type:`.
+pub fn parse_on(name: &str, text: &str, platform: Platform) -> Result<Scenario> {
     let mut cmdline = String::new();
     let mut kernel = Kernel::Selftest;
     let mut qemu_args = Vec::new();
@@ -341,6 +396,38 @@ pub fn parse(name: &str, text: &str) -> Result<Scenario> {
                 steps.push(Step::UdpEcho(count));
                 udp_echo_line.get_or_insert(n + 1);
             }
+            "keys" if value.is_empty() => return Err(err("empty keys line").into()),
+            "keys" => {
+                // Until the keyboard driver has set the i8042 up, OVMF's
+                // driver reads the keys, and ps2's set-up drops what the
+                // controller holds.
+                if !steps.iter().any(|s| matches!(s, Step::Expect(_))) {
+                    return Err(err("a `keys:` needs an `expect:` above it").into());
+                }
+                let chords = value
+                    .split_whitespace()
+                    .map(Chord::parse)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| err(&e))?;
+                steps.push(Step::Keys(chords));
+            }
+            "type" if platform == Platform::Qemu => {
+                return Err(err(
+                    "`type:` is Hyper-V's alone (Msvm_Keyboard.TypeText); on QEMU, type keys with `keys:`",
+                )
+                .into());
+            }
+            "type" if value.is_empty() => return Err(err("empty type line").into()),
+            "type" => {
+                if !steps.iter().any(|s| matches!(s, Step::Expect(_))) {
+                    return Err(err("a `type:` needs an `expect:` above it").into());
+                }
+                // `TypeText` takes an ASCII string.
+                if !value.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+                    return Err(err("a `type:` text is printable ASCII").into());
+                }
+                steps.push(Step::Type(value.to_string()));
+            }
             other => return Err(err(&format!("unknown key {other:?}")).into()),
         }
     }
@@ -367,12 +454,32 @@ pub fn parse(name: &str, text: &str) -> Result<Scenario> {
         .iter()
         .map(|s| match s {
             Step::Send(bytes) => bytes.len(),
-            Step::Expect(_) | Step::Next(_) | Step::Screendump(_) | Step::UdpEcho(_) => 0,
+            _ => 0,
         })
         .sum();
     if sent > MAX_SEND_BYTES {
         return Err(format!(
             "{name}.scenario: its `send:` lines total {sent} bytes, more than {MAX_SEND_BYTES}"
+        )
+        .into());
+    }
+    // The keys hold up the runner while QEMU types them, against the
+    // boot's timeout.
+    let typing: Duration = steps
+        .iter()
+        .flat_map(|s| match s {
+            Step::Keys(chords) => chords.as_slice(),
+            _ => &[],
+        })
+        .map(Chord::duration)
+        .sum();
+    if typing > MAX_KEYS_TIME {
+        return Err(format!(
+            "{name}.scenario: its `keys:` lines take {:.1} s to type, at {} ms after each press \
+             and release, more than {} s",
+            typing.as_secs_f32(),
+            keys::HOLD.as_millis(),
+            MAX_KEYS_TIME.as_secs()
         )
         .into());
     }
@@ -421,8 +528,9 @@ pub fn unescape(text: &str) -> std::result::Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Loads every `*.scenario` in `dir`, sorted by name.
-pub fn load_dir(dir: &Path) -> Result<Vec<Scenario>> {
+/// Loads every `*.scenario` in `dir`, sorted by name, for `platform`; its
+/// goldens are in `dir`'s `golden/`.
+pub fn load_dir(dir: &Path, platform: Platform) -> Result<Vec<Scenario>> {
     let mut paths: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .flatten()
@@ -434,24 +542,31 @@ pub fn load_dir(dir: &Path) -> Result<Vec<Scenario>> {
         .iter()
         .map(|p| {
             let name = p.file_stem().unwrap().to_string_lossy();
-            parse(&name, &fs::read_to_string(p)?)
+            parse_on(&name, &fs::read_to_string(p)?, platform)
         })
         .collect::<Result<Vec<_>>>()?;
-    check_screendump_names(&scenarios)?;
+    check_screendump_names(&scenarios, &dir.join("golden"))?;
     Ok(scenarios)
 }
 
-/// Every scenario's screendumps share `tests/qemu/golden/`, so no two may
-/// have one name: scenarios run two at a time, and `--bless` would have
-/// both write one file.
-fn check_screendump_names(scenarios: &[Scenario]) -> Result<()> {
+/// Every scenario's screendumps share `goldens`, `tests/qemu/golden/`, so
+/// no two may have one name: scenarios run two at a time, and `--bless`
+/// would have both write one file. The exception is a golden the host drew
+/// (its `Source` is [`screen::HOST_RENDER`]), which `--bless` never
+/// writes: from M12 the `tui` and `tui-keys` scenarios both compare their
+/// screens with the host render of the same bytes.
+fn check_screendump_names(scenarios: &[Scenario], goldens: &Path) -> Result<()> {
     let mut seen: Vec<(&str, &str)> = Vec::new();
     for sc in scenarios {
         for name in sc.screendumps() {
-            if let Some((_, other)) = seen.iter().find(|(n, _)| *n == name) {
+            if let Some((_, other)) = seen.iter().find(|(n, _)| *n == name)
+                && !host_render(&goldens.join(format!("{name}.png")))
+            {
                 return Err(format!(
-                    "{}.scenario and {other}.scenario both have a screendump named {name:?}",
-                    sc.name
+                    "{}.scenario and {other}.scenario both have a screendump named {name:?}, \
+                     whose golden {} is not the host render",
+                    sc.name,
+                    rel(&goldens.join(format!("{name}.png")))
                 )
                 .into());
             }
@@ -459,6 +574,15 @@ fn check_screendump_names(scenarios: &[Scenario]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `path` is a golden the host drew: a PNG xtask reads whose
+/// `Source` is [`screen::HOST_RENDER`].
+fn host_render(path: &Path) -> bool {
+    fs::read(path)
+        .ok()
+        .and_then(|b| screen::decode_png(&b).ok())
+        .is_some_and(|g| source(&g) == Some(screen::HOST_RENDER))
 }
 
 impl Scenario {
@@ -510,10 +634,10 @@ pub fn clean(raw: &[u8]) -> String {
 /// line on: the rest of the line that released it was printed before the
 /// guest could have read the text. A screendump is released like a send,
 /// but changes nothing in the guest, so matching goes on along its line;
-/// a `udp_echo:` is released like a send, and changes what the guest does
-/// as a send does. A `next:` must match at the start of the line after its
-/// step's; when it does not, the matcher is broken and matches nothing
-/// more.
+/// a `udp_echo:`, a `keys:` and a `type:` are released like a send, and
+/// change what the guest does as a send does. A `next:` must match at the
+/// start of the line after its step's; when it does not, the matcher is
+/// broken and matches nothing more.
 pub struct Matcher<'a> {
     steps: &'a [Step],
     next: usize,
@@ -556,7 +680,7 @@ impl<'a> Matcher<'a> {
                     let Some(r) = line.strip_prefix(t.as_str()) else {
                         let above = match &self.steps[self.next - 1] {
                             Step::Expect(a) | Step::Next(a) => a.as_str(),
-                            Step::Send(_) | Step::Screendump(_) | Step::UdpEcho(_) => "",
+                            _ => "",
                         };
                         self.broken = Some(format!(
                             "printed {line:?} right after the line with {above:?}, \
@@ -576,6 +700,14 @@ impl<'a> Matcher<'a> {
                     sent = true;
                     actions.push(Action::UdpEcho(*count));
                 }
+                Step::Keys(chords) => {
+                    sent = true;
+                    actions.push(Action::Keys(chords));
+                }
+                Step::Type(text) => {
+                    sent = true;
+                    actions.push(Action::Type(text));
+                }
             }
             self.next += 1;
         }
@@ -594,7 +726,7 @@ impl<'a> Matcher<'a> {
     pub fn waiting_for(&self) -> Option<&'a str> {
         self.steps[self.next..].iter().find_map(|s| match s {
             Step::Expect(e) | Step::Next(e) => Some(e.as_str()),
-            Step::Send(_) | Step::Screendump(_) | Step::UdpEcho(_) => None,
+            _ => None,
         })
     }
 }
@@ -704,19 +836,23 @@ fn run_one(
         }
     }
     // COM1's input is QEMU's stdin: a pipe for a scenario that sends, and
-    // otherwise nothing. A scenario with a screendump gets a QMP monitor,
-    // and no parallel port: QEMU dumps its first console, which is the
-    // display's, but the parallel port's text console if the machine has no
-    // display device, and this way it fails instead.
+    // otherwise nothing. A scenario with a screendump or keys gets a QMP
+    // monitor; one with a screendump also no parallel port: QEMU dumps its
+    // first console, which is the display's, but the parallel port's text
+    // console if the machine has no display device, and this way it fails
+    // instead.
     let sends = sc.steps.iter().any(|s| matches!(s, Step::Send(_)));
-    let (mut qmp, qmp_args) = match sc.screendumps().next() {
-        Some(_) => {
-            let (qmp, args) = qemu::Qmp::listen()?;
-            let mut args = args.to_vec();
+    let screendumps = sc.screendumps().next().is_some();
+    let types = sc.steps.iter().any(|s| matches!(s, Step::Keys(_)));
+    let (mut qmp, qmp_args) = if screendumps || types {
+        let (qmp, args) = qemu::Qmp::listen()?;
+        let mut args = args.to_vec();
+        if screendumps {
             args.extend(["-parallel".into(), "none".into()]);
-            (Some(qmp), args)
         }
-        None => (None, Vec::new()),
+        (Some(qmp), args)
+    } else {
+        (None, Vec::new())
     };
     // A NIC's forwarded port, found free: two scenarios may run at once.
     let nic = match sc.nic {
@@ -765,6 +901,8 @@ fn run_one(
     }
     // Why the `udp_echo:` exchanges failed, if any did.
     let mut udp_errors = Vec::new();
+    // Why a `keys:` could not be typed, if one could not.
+    let mut key_errors = Vec::new();
     // The first serial line with forbidden text, and the text.
     let mut forbidden: Option<(&str, String)> = None;
     let mut send_error = None;
@@ -841,6 +979,24 @@ fn run_one(
                                 }
                             }
                         }
+                        Action::Keys(chords) => {
+                            // Every scenario with keys has a monitor. The
+                            // serial lines that arrive meanwhile wait in
+                            // the channel.
+                            let shown: Vec<String> = chords.iter().map(|c| c.to_string()).collect();
+                            let shown = shown.join(" ");
+                            match type_keys(qmp.as_mut().unwrap(), chords, deadline) {
+                                Ok(()) => record(format!("xtask: keys {shown}")),
+                                Err(e) => {
+                                    record(format!("xtask: keys {shown} failed: {e}"));
+                                    key_errors.push(format!("keys {shown}: {e}"));
+                                }
+                            }
+                        }
+                        // The parser refuses `type:` in a QEMU scenario.
+                        Action::Type(text) => {
+                            key_errors.push(format!("type {text:?}: Hyper-V's alone"));
+                        }
                     }
                 }
                 // A failed `next:` is the scenario's failure, and no later
@@ -900,6 +1056,7 @@ fn run_one(
         (Some(_), false) => {}
     }
     why.extend(udp_errors);
+    why.extend(key_errors);
     why.extend(screendump_errors);
     let notes = check_screens(sc, &screens, goldens, &mut why);
 
@@ -928,6 +1085,22 @@ fn run_one(
         }
     }
     Ok((why.is_empty(), report))
+}
+
+/// Types `chords` on the guest's keyboard, one QMP `send-key` each, in
+/// order. QEMU answers each once it has queued the key's presses and
+/// releases, each followed by [`keys::HOLD`], and drops events once 1,024
+/// are queued (`ui/input.c`), so each is given the time QEMU takes to type
+/// it ([`Chord::duration`]) before the next is sent: the queue never holds
+/// more than about one key's.
+fn type_keys(qmp: &mut qemu::Qmp, chords: &[Chord], deadline: Instant) -> Result<()> {
+    for chord in chords {
+        let names: Vec<&str> = chord.keys().iter().map(|k| k.name).collect();
+        qmp.send_key(&names, keys::HOLD, deadline)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(chord.duration().min(left));
+    }
+    Ok(())
 }
 
 /// Checks a run's screens, each a screendump's name and its PPM, against
@@ -1606,9 +1779,149 @@ expect: TEST PASS
 
     #[test]
     fn repo_scenarios_parse() {
-        let all = load_dir(&crate::root().join("tests/qemu")).unwrap();
+        let all = load_dir(&crate::root().join("tests/qemu"), Platform::Qemu).unwrap();
         assert!(all.iter().any(|s| s.name == "hello"));
         assert!(all.iter().any(|s| s.name == "panic"));
+    }
+
+    fn keys(spec: &str) -> Step {
+        Step::Keys(spec.split(' ').map(|c| Chord::parse(c).unwrap()).collect())
+    }
+
+    #[test]
+    fn parses_keys_and_type() {
+        let text = "\
+exit: success
+expect: keys: type
+keys: ctrl-t 4          # focus 4
+expect: focus 4
+keys: shift-a   kp_7 ctrl-alt-x
+keys: pause
+type: Hi!  # Hyper-V's
+expect: read
+";
+        let s = parse_on("k", text, Platform::HyperV).unwrap();
+        assert_eq!(
+            s.steps,
+            vec![
+                expect("keys: type"),
+                keys("ctrl-t 4"),
+                expect("focus 4"),
+                keys("shift-a kp_7 ctrl-alt-x"),
+                keys("pause"),
+                Step::Type("Hi!".into()),
+                expect("read"),
+            ]
+        );
+        let Step::Keys(chords) = &s.steps[3] else {
+            unreachable!()
+        };
+        assert_eq!(chords[2].keys().len(), 3);
+        // QEMU refuses `type:`, whatever its text.
+        for t in ["Hi!", "", "é"] {
+            let e = parse("k", &format!("exit: success\nexpect: x\ntype: {t}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("k.scenario:3: `type:` is Hyper-V's alone"),
+                "{t:?} gave {e:?}"
+            );
+        }
+        let without_type = text.replace("type: Hi!  # Hyper-V's\n", "");
+        assert_eq!(
+            parse("k", &without_type).unwrap().steps,
+            parse_on("k", &without_type, Platform::HyperV)
+                .unwrap()
+                .steps
+        );
+        for (text, why) in [
+            (
+                "exit: success\nkeys: a\nexpect: x\n",
+                "2: a `keys:` needs an `expect:` above it",
+            ),
+            (
+                "exit: success\nexpect: x\nkeys:  # none\n",
+                "3: empty keys line",
+            ),
+            (
+                "exit: success\nexpect: x\nkeys: a enter\n",
+                "3: unknown key name \"enter\" in \"enter\"",
+            ),
+            (
+                "exit: success\nexpect: x\nkeys: Ctrl-T\n",
+                "3: unknown key name \"Ctrl\" in \"Ctrl-T\"",
+            ),
+            (
+                "exit: success\nexpect: x\nkeys: ctrl-\n",
+                "3: \"ctrl-\": a key is names joined by `-`",
+            ),
+            (
+                "exit: success\nexpect: x\nkeys: a-a\n",
+                "presses \"a\" twice",
+            ),
+            (
+                "exit: success\ntype: hi\nexpect: x\n",
+                "2: a `type:` needs an `expect:` above it",
+            ),
+            (
+                "exit: success\nexpect: x\ntype:   # none\n",
+                "3: empty type line",
+            ),
+            (
+                "exit: success\nexpect: x\ntype: é\n",
+                "3: a `type:` text is printable ASCII",
+            ),
+        ] {
+            let e = parse_on("t", text, Platform::HyperV)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(why), "{text:?} gave {e:?}, wanted {why:?}");
+        }
+        // At most 30 s of typing: a key of one name takes 100 ms, of two
+        // 200 ms.
+        let line = |n: usize, k: &str| format!("keys: {}\n", vec![k; n].join(" "));
+        let ok = format!(
+            "exit: success\nexpect: x\n{}{}",
+            line(100, "a"),
+            line(100, "shift-a")
+        );
+        assert!(parse("t", &ok).is_ok());
+        let e = parse("t", &format!("{ok}{}", line(1, "a")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("t.scenario: its `keys:` lines take 30.1 s to type, at 50 ms after each press and release, more than 30 s"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn matcher_releases_keys_and_type_like_a_send() {
+        let steps = vec![
+            expect("ready"),
+            keys("ctrl-t 4"),
+            screendump("s"),
+            Step::Type("Hi".into()),
+            expect("focus"),
+            expect("read"),
+        ];
+        let mut m = Matcher::new(&steps);
+        assert!(m.feed("not yet").is_empty());
+        let Step::Keys(chords) = &steps[1] else {
+            unreachable!()
+        };
+        // In step order; the rest of the line was printed before them.
+        assert_eq!(
+            m.feed("ready; focus"),
+            [
+                Action::Keys(chords),
+                Action::Screendump("s"),
+                Action::Type("Hi")
+            ]
+        );
+        assert_eq!(m.waiting_for(), Some("focus"));
+        assert!(m.feed("focus, read").is_empty());
+        assert!(m.done());
     }
 
     #[test]
@@ -1824,11 +2137,140 @@ udp_echo: 1000
     /// which are in this format: each must parse here, so a typo shows on
     /// the host. The script ignores QEMU's `kernel:`, `exit:`, `timeout:`,
     /// `qemu_args:`, `nic:` and `smp:`, and reads `cmdline:` only for the
-    /// guest's `net.ip=`, which a `udp_echo:` sends to.
+    /// guest's `net.ip=`, which a `udp_echo:` sends to. From M12 they may
+    /// `type:`, which a QEMU scenario may not.
     #[test]
     fn hyperv_scenarios_parse() {
-        let all = load_dir(&crate::root().join("tools/hyperv")).unwrap();
+        let dir = crate::root().join("tools/hyperv");
+        let all = load_dir(&dir, Platform::HyperV).unwrap();
         assert!(all.iter().any(|s| s.name == "m8-release"));
+        let typing = all
+            .iter()
+            .find(|s| s.steps.iter().any(|t| matches!(t, Step::Type(_))))
+            .expect("a Hyper-V scenario types text");
+        let text = fs::read_to_string(dir.join(format!("{}.scenario", typing.name))).unwrap();
+        let e = parse(&typing.name, &text).unwrap_err().to_string();
+        assert!(e.contains("`type:` is Hyper-V's alone"), "{e}");
+    }
+
+    /// The M12 Hyper-V check's runs: `m12-tui` on the GOP's mode,
+    /// `m12-tui-1280` at the mode synthvid sets for `video=1280x800`, and
+    /// `m12-keys`. None sends over COM1; the two tui runs differ in their
+    /// mode's lines before tui's first frame and in their screendumps'
+    /// names alone. CI builds the images with these command lines and puts
+    /// the scenarios, both golden sets and the key table beside them, and
+    /// the README runs each.
+    #[test]
+    fn the_m12_check_runs_tui_and_keys_on_hyperv() {
+        let load = |name: &str| {
+            let path = crate::root().join(format!("tools/hyperv/{name}.scenario"));
+            parse_on(name, &fs::read_to_string(path).unwrap(), Platform::HyperV).unwrap()
+        };
+        let tui = load("m12-tui");
+        let tui1280 = load("m12-tui-1280");
+        let keys = load("m12-keys");
+        assert_eq!(tui.cmdline, "test=tui");
+        assert_eq!(tui1280.cmdline, "test=tui video=1280x800");
+        assert_eq!(keys.cmdline, "test=keys");
+        for sc in [&tui, &tui1280, &keys] {
+            assert!(
+                !sc.steps.iter().any(|s| matches!(s, Step::Send(_))),
+                "{}: nothing typed into COM1's pipe",
+                sc.name
+            );
+            assert!(sc.forbid.contains(&"TEST FAIL".to_string()), "{}", sc.name);
+        }
+        let in_order = |sc: &Scenario, want: &[&str]| {
+            let mut rest = sc.steps.iter();
+            for w in want {
+                assert!(
+                    rest.any(|s| *s == expect(w)),
+                    "{}: no {w:?} in order",
+                    sc.name
+                );
+            }
+        };
+        in_order(
+            &tui,
+            &[
+                "root: cmdline \"test=tui\"",
+                "vmbus: keyboard channel",
+                "synthvid: version 3.5,",
+                "synthvid: mode 1024x768, pitch 4096, VRAM at 0xf8000000",
+                "fb: 1024x768 BGR, stride 1024,",
+                "tui: 128x48 terminal",
+            ],
+        );
+        in_order(
+            &tui1280,
+            &[
+                "root: cmdline \"test=tui video=1280x800\"",
+                "vmbus: keyboard channel",
+                "synthvid: version 3.5,",
+                "synthvid: mode 1280x800, pitch 5120,",
+                "fb: 1280x800 BGR, stride 1280,",
+                "tui: 160x50 terminal",
+            ],
+        );
+        for sc in [&tui, &tui1280] {
+            in_order(
+                sc,
+                &[
+                    "tui: read 8 bytes: \\e[B\\e[B\\rq",
+                    "uart: stats:",
+                    ", 0 bytes received",
+                    "hvkbd: stats:",
+                    "synthvid: stats:",
+                    "TEST PASS",
+                ],
+            );
+        }
+        // From tui's first frame on, the same steps but for the
+        // screendumps' names.
+        let from_frame = |sc: &Scenario| -> Vec<Step> {
+            sc.steps
+                .iter()
+                .skip_while(|s| **s != expect("tui: frame 1 drawn: Overview, item 1"))
+                .map(|s| match s {
+                    Step::Screendump(n) => screendump(&n.replace("tui-1280-", "tui-")),
+                    s => s.clone(),
+                })
+                .collect()
+        };
+        assert!(from_frame(&tui).len() > 10);
+        assert_eq!(from_frame(&tui), from_frame(&tui1280));
+
+        let ci = fs::read_to_string(crate::root().join(".github/workflows/ci.yml")).unwrap();
+        for (dir, sc) in [("tui", &tui), ("tui-1280", &tui1280), ("keys", &keys)] {
+            for text in [
+                format!("cargo xtask image --cmdline \"{}\"", sc.cmdline),
+                format!("mv target/xtask/image/disk.vhdx target/xtask/m12-check/{dir}/disk.vhdx"),
+                format!("tools/hyperv/{}.scenario", sc.name),
+            ] {
+                assert!(ci.contains(&text), "ci.yml has no {text:?}");
+            }
+        }
+        for text in [
+            "tools/hyperv/L4Keys.psd1 target/xtask/m12-check/",
+            "cp -r tools/hyperv/golden target/xtask/m12-check/golden",
+            "tests/qemu/golden/tui-main.png tests/qemu/golden/tui-colours.png tests/qemu/golden/tui-quit.png target/xtask/m12-check/golden-1280/",
+            "name: microl4-vhdx-m12-check",
+        ] {
+            assert!(ci.contains(text), "ci.yml has no {text:?}");
+        }
+        let readme = fs::read_to_string(crate::root().join("tools/hyperv/README.md")).unwrap();
+        for text in [
+            "microl4-vhdx-m12-check",
+            "m12-check\\tui\\disk.vhdx",
+            "m12-check\\tui-1280\\disk.vhdx",
+            "m12-check\\keys\\disk.vhdx",
+            "m12-check\\m12-tui.scenario",
+            "m12-check\\m12-tui-1280.scenario",
+            "m12-check\\m12-keys.scenario",
+            "-KeyTable .\\m12-check\\L4Keys.psd1",
+        ] {
+            assert!(readme.contains(text), "README.md has no {text:?}");
+        }
     }
 
     /// The lines root's `release.flood=<n>` prints (`root::flood`), from
@@ -2111,19 +2553,48 @@ udp_echo: 1000
         }
     }
 
+    /// No two scenarios share a screendump's name, unless its golden is
+    /// the host render, which `--bless` never writes.
     #[test]
     fn screendump_names_are_unique_across_scenarios() {
+        let dir = unit_dir("screendump_names_are_unique_across_scenarios");
+        let goldens = dir.join("golden");
+        fs::create_dir_all(&goldens).unwrap();
         let a = parse("a", "exit: success\nexpect: x\nscreendump: one\n").unwrap();
         let b = parse("b", "exit: success\nexpect: x\nscreendump: two\n").unwrap();
         let c = parse("c", "exit: success\nexpect: x\nscreendump: one\n").unwrap();
         let mut all = vec![a, b];
-        check_screendump_names(&all).unwrap();
+        check_screendump_names(&all, &goldens).unwrap();
         all.push(c);
-        let e = check_screendump_names(&all).unwrap_err().to_string();
-        assert_eq!(
-            e,
-            "c.scenario and a.scenario both have a screendump named \"one\""
-        );
+        let refused = |all: &[Scenario]| {
+            let e = check_screendump_names(all, &goldens)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.starts_with(
+                    "c.scenario and a.scenario both have a screendump named \"one\", whose golden "
+                ) && e.ends_with("golden/one.png is not the host render"),
+                "{e}"
+            );
+        };
+        // No golden, or one QEMU drew.
+        refused(&all);
+        let img = screen::Image::new(2, 2, vec![7; 12]).unwrap();
+        let golden = goldens.join("one.png");
+        fs::write(
+            &golden,
+            screen::encode_png(&img, &[("Source", "QEMU emulator version 8.2.2")]),
+        )
+        .unwrap();
+        refused(&all);
+        // The host's: `tui` and `tui-keys` both take it.
+        fs::write(
+            &golden,
+            screen::encode_png(&img, &[("Source", screen::HOST_RENDER)]),
+        )
+        .unwrap();
+        check_screendump_names(&all, &goldens).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2437,11 +2908,11 @@ udp_echo: 1000
     fn repo_goldens_are_used_and_read() {
         // Each golden is a PNG xtask reads, named by a scenario's
         // screendump: one no scenario takes is stale. The host render's
-        // (`hostrender.rs`) are the `tui` scenario's, as
+        // (`hostrender.rs`) are the `tui` and `tui-keys` scenarios', as
         // `the_moments_are_the_scenarios_screendumps` checks; a golden with
         // the host render's Source is one of them, since only that test
         // writes one.
-        let all = load_dir(&crate::root().join("tests/qemu")).unwrap();
+        let all = load_dir(&crate::root().join("tests/qemu"), Platform::Qemu).unwrap();
         let names: Vec<&str> = all.iter().flat_map(|s| s.screendumps()).collect();
         let moments: Vec<&str> = crate::hostrender::MOMENTS.iter().map(|m| m.0).collect();
         let dir = crate::root().join("tests/qemu/golden");

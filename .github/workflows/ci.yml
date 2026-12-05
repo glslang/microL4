@@ -181,6 +181,35 @@ jobs:
           name: microl4-vhdx-m11-check
           path: target/xtask/m11-check
           if-no-files-found: error
+      # The M12 Hyper-V check (tools/hyperv/README.md, "At the M12
+      # check"): test=tui on the GOP's mode and at video=1280x800, which
+      # synthvid sets, and test=keys, on the selftest kernel, each in a
+      # folder named after it; beside them the scenarios Test-L4Vhdx.ps1
+      # -Scenario follows, the key table its keys: types from (xtask's,
+      # which the_hyperv_key_table_is_xtasks keeps it equal to), the
+      # 1024x768 goldens and, in golden-1280, the 1280x800 ones, which
+      # m12-tui-1280's thumbnails are compared with.
+      # the_m12_check_runs_tui_and_keys_on_hyperv checks these lines.
+      - name: Build the M12 check images
+        run: |
+          mkdir -p target/xtask/m12-check/tui target/xtask/m12-check/tui-1280 target/xtask/m12-check/keys
+          cargo xtask image --cmdline "test=tui"
+          mv target/xtask/image/disk.vhdx target/xtask/m12-check/tui/disk.vhdx
+          cargo xtask image --cmdline "test=tui video=1280x800"
+          mv target/xtask/image/disk.vhdx target/xtask/m12-check/tui-1280/disk.vhdx
+          cargo xtask image --cmdline "test=keys"
+          mv target/xtask/image/disk.vhdx target/xtask/m12-check/keys/disk.vhdx
+          cp tools/hyperv/m12-tui.scenario tools/hyperv/m12-tui-1280.scenario tools/hyperv/m12-keys.scenario \
+            tools/hyperv/L4Keys.psd1 target/xtask/m12-check/
+          cp -r tools/hyperv/golden target/xtask/m12-check/golden
+          mkdir -p target/xtask/m12-check/golden-1280
+          cp tests/qemu/golden/tui-main.png tests/qemu/golden/tui-colours.png tests/qemu/golden/tui-quit.png target/xtask/m12-check/golden-1280/
+      - name: Upload the M12 check VHDXs
+        uses: actions/upload-artifact@v4
+        with:
+          name: microl4-vhdx-m12-check
+          path: target/xtask/m12-check
+          if-no-files-found: error
 
   lint:
     name: rustfmt and clippy

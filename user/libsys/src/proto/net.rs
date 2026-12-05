@@ -8,37 +8,6 @@ use core::fmt;
 
 use super::Mac;
 
-/// A `Stats` reply of plain counters: the struct, its `WORDS` and the
-/// conversions, in field order.
-macro_rules! stats {
-    (
-        $(#[$meta:meta])*
-        pub struct $name:ident {
-            $($(#[$field_meta:meta])* $field:ident,)*
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-        pub struct $name {
-            $($(#[$field_meta])* pub $field: u64,)*
-        }
-
-        impl $name {
-            /// The reply's words.
-            pub const WORDS: usize = [$(stringify!($field)),*].len();
-
-            pub const fn to_words(&self) -> [u64; Self::WORDS] {
-                [$(self.$field),*]
-            }
-
-            pub const fn from_words(w: [u64; Self::WORDS]) -> $name {
-                let [$($field),*] = w;
-                $name { $($field),* }
-            }
-        }
-    };
-}
-
 /// Virtio feature bits `virtio-net` may accept (virtio 1.2, 6 and 5.1.3).
 pub mod virtio_feature {
     /// `VIRTIO_NET_F_MAC`: the device has a MAC.
@@ -208,6 +177,10 @@ stats! {
         /// MR8: messages counted and ignored: a bad type, size or channel
         /// message, an offer out of range or repeated, an answer to nothing.
         ignored,
+        /// MR9 (M12): the keyboard channel's ID, 0 while there is none.
+        keyboard_channel,
+        /// MR10 (M12): the video channel's ID, 0 while there is none.
+        video_channel,
     }
 }
 
@@ -220,9 +193,18 @@ impl fmt::Display for VmbusStats {
             VmbusVersion(low(self.version)),
             self.offers
         )?;
-        match self.netvsc_channel {
-            0 => f.write_str("no netvsc channel")?,
-            c => write!(f, "netvsc channel {c}")?,
+        for (name, id) in [
+            ("netvsc", self.netvsc_channel),
+            ("keyboard", self.keyboard_channel),
+            ("video", self.video_channel),
+        ] {
+            if name != "netvsc" {
+                f.write_str(", ")?;
+            }
+            match id {
+                0 => write!(f, "no {name} channel")?,
+                c => write!(f, "{name} channel {c}")?,
+            }
         }
         write!(
             f,
@@ -300,9 +282,10 @@ impl fmt::Display for NetvscStats {
     }
 }
 
-/// `vmbus`'s reply to `Attach` (`0x160`), once `netvsc`'s channel is open:
-/// MR0 to MR7, and with it the restricted Hypervisor capability in the
-/// caller's receive slot.
+/// `vmbus`'s reply to `Attach` (`0x160`), once the caller's channel is
+/// open: MR0 to MR8, and with it the restricted Hypervisor capability in
+/// the caller's receive slot. From M12 the caller is netvsc, `hvkbd` or
+/// `synthvid`, each by its badge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VmbusAttach {
     /// MR0: the channel ID (`chm_chanid`), 1 to 2,047.
@@ -325,11 +308,14 @@ pub struct VmbusAttach {
     pub flags2: u16,
     /// MR7: the VP index the channel's messages name.
     pub vp_index: u32,
+    /// MR8 (M12): the offer's `chm_mmio_sz`, the MMIO space the host set
+    /// aside for the device, in MiB; `synthvid`'s VRAM must fit it.
+    pub mmio: u16,
 }
 
 impl VmbusAttach {
     /// The reply's words.
-    pub const WORDS: usize = 8;
+    pub const WORDS: usize = 9;
     /// `chm_flags1`'s `HASMNF`: the host may monitor the channel.
     pub const HAS_MNF: u8 = 1;
     /// Channel IDs VMBus gives a channel; 0 is not one.
@@ -347,12 +333,13 @@ impl VmbusAttach {
             self.version as u64,
             self.flags1 as u64 | (self.montrig as u64) << 8 | (self.flags2 as u64) << 16,
             self.vp_index as u64,
+            self.mmio as u64,
         ]
     }
 
     /// The reply in `w`, or `None` for words `vmbus` never sends: a word
-    /// past its field's width, a channel ID of 0 or above 2,047, or a
-    /// connection ID of 2^24 or more.
+    /// past its field's width (MR8's is 16 bits), a channel ID of 0 or
+    /// above 2,047, or a connection ID of 2^24 or more.
     pub fn from_words(w: [u64; Self::WORDS]) -> Option<VmbusAttach> {
         let u32_of = |x: u64| u32::try_from(x).ok();
         let a = VmbusAttach {
@@ -366,6 +353,7 @@ impl VmbusAttach {
             montrig: (w[6] >> 8) as u8,
             flags2: (w[6] >> 16) as u16,
             vp_index: u32_of(w[7])?,
+            mmio: u16::try_from(w[8]).ok()?,
         };
         let fits = w[6] >> 32 == 0
             && (1..=Self::MAX_CHANNEL).contains(&a.channel)
@@ -396,7 +384,10 @@ mod tests {
         assert_eq!(v.to_words(), w);
         let w = counting::<{ VmbusStats::WORDS }>();
         let s = VmbusStats::from_words(w);
-        assert_eq!((s.version, s.ignored), (100, 108));
+        assert_eq!(
+            (s.version, s.ignored, s.keyboard_channel, s.video_channel),
+            (100, 108, 109, 110)
+        );
         assert_eq!(s.to_words(), w);
         let w = counting::<{ NetvscStats::WORDS }>();
         let s = NetvscStats::from_words(w);
@@ -410,7 +401,7 @@ mod tests {
                 NetvscStats::WORDS,
                 VmbusAttach::WORDS
             ],
-            [9, 9, 16, 8]
+            [9, 11, 16, 9]
         );
     }
 
@@ -485,10 +476,21 @@ mod tests {
         };
         assert_eq!(
             format!("{s}"),
-            "version 4.0, 9 offers, netvsc channel 14, 30 messages, 250 events relayed, 0 stray events, 2 Eoms, 0 post retries, 0 ignored messages"
+            "version 4.0, 9 offers, netvsc channel 14, no keyboard channel, no video channel, 30 messages, 250 events relayed, 0 stray events, 2 Eoms, 0 post retries, 0 ignored messages"
         );
         let none = format!("{}", VmbusStats::default());
-        assert!(none.starts_with("version none, 0 offers, no netvsc channel, 0 messages"));
+        assert!(none.starts_with(
+            "version none, 0 offers, no netvsc channel, no keyboard channel, no video channel, 0 messages"
+        ));
+        let both = VmbusStats {
+            keyboard_channel: 2,
+            video_channel: 9,
+            ..VmbusStats::default()
+        };
+        assert!(
+            format!("{both}")
+                .contains(", no netvsc channel, keyboard channel 2, video channel 9, 0 messages")
+        );
         let s = NetvscStats {
             nvsp: 0x50000,
             ndis: 0x0006_001E,
@@ -517,8 +519,10 @@ mod tests {
             montrig: 0x23,
             flags2: 0xBEEF,
             vp_index: 0,
+            mmio: 8,
         };
         let w = a.to_words();
+        assert_eq!(w[8], 8);
         assert_eq!(w[6], 0xBEEF_2301);
         assert_eq!(VmbusAttach::from_words(w), Some(a));
         assert!(a.has_mnf());
@@ -532,6 +536,7 @@ mod tests {
             (5, u64::MAX),
             (6, 1 << 32),
             (7, 1 << 32),
+            (8, 1 << 16),
         ] {
             let mut w = w;
             w[i] = bad;
@@ -540,6 +545,7 @@ mod tests {
         let mut w = w;
         w[0] = 2047;
         w[1] = (1 << 24) - 1;
+        w[8] = u16::MAX.into();
         assert!(VmbusAttach::from_words(w).is_some());
     }
 }

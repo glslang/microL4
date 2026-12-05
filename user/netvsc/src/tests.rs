@@ -68,13 +68,16 @@ struct Sys {
 
 impl vmbus::System for Sys {
     fn say(&mut self, _: &vmbus::Note) {}
-    fn signal_netvsc(&mut self) {
+    fn signal(&mut self, kind: vmbus::Kind) {
+        assert_eq!(kind, vmbus::Kind::Netvsc);
         self.netvsc = true;
     }
-    fn mint(&mut self, data: u64) {
+    fn mint(&mut self, kind: vmbus::Kind, data: u64) {
+        assert_eq!(kind, vmbus::Kind::Netvsc);
         self.mints.push(data);
     }
-    fn revoke(&mut self) {
+    fn revoke(&mut self, kind: vmbus::Kind) {
+        assert_eq!(kind, vmbus::Kind::Netvsc);
         self.revoked = true;
     }
     fn back_off(&mut self, _ms: u32) {}
@@ -172,7 +175,9 @@ impl<'m> Rig<'m> {
                 break;
             }
         }
-        let attach = bus.attached().expect("vmbus opened netvsc's channel");
+        let attach = bus
+            .attached(vmbus::Kind::Netvsc)
+            .expect("vmbus opened netvsc's channel");
         assert_eq!(attach.channel, NETVSC);
         let cap = Restriction::from_data(sys.mints[0]).expect("a restriction");
         sys.netvsc = false;
@@ -346,6 +351,7 @@ impl<'m> Rig<'m> {
 fn vmbus_start() -> vmbus::Start {
     vmbus::Start {
         channel: machine::CHANNEL,
+        kinds: vmbus::Kinds::NETVSC,
         monitor: machine::MONITOR,
         event_flags: machine::EVENT_FLAGS,
         tsc_hz: 2_000_000_000,
@@ -428,6 +434,7 @@ fn some_attach() -> VmbusAttach {
         montrig: 14,
         flags2: 0,
         vp_index: 0,
+        mmio: 0,
     }
 }
 

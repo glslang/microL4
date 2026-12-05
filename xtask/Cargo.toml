@@ -18,3 +18,8 @@ miniz_oxide = "0.9"
 fb = { path = "../user/fb" }
 term = { path = "../user/term" }
 tui = { path = "../user/tui" }
+# (M12) The key names' bytes, checked against the keymap both keyboard
+# drivers use (`keys.rs`), and the damage rectangles term publishes, which
+# the `damage` scenario's union is checked against (`hostrender.rs`).
+keymap = { path = "../user/keymap" }
+libsys = { path = "../user/libsys" }

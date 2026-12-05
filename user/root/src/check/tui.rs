@@ -181,23 +181,32 @@ pub struct Sched {
 }
 
 /// `servers: priority as set, MCP as read back: console <p>, <m>; term
-/// <p>, <m>; tui <p>, <m>`.
+/// <p>, <m>; tui <p>, <m>`, and from M12 at its end the keyboard driver
+/// (`; ps2 <p>, <m>` or `; hvkbd <p>, <m>`) and `synthvid` (`; synthvid
+/// <p>, <m>`) when they run, so that M8's `expect:` lines, which end
+/// before them, still match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Priorities {
     pub console: Sched,
     pub term: Sched,
     pub tui: Sched,
+    /// The keyboard driver's name and its priority.
+    pub keyboard: Option<(&'static str, Sched)>,
+    pub synthvid: Option<Sched>,
 }
 
 impl fmt::Display for Priorities {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("servers: priority as set, MCP as read back:")?;
         let mut sep = " ";
-        for (name, s) in [
-            ("console", self.console),
-            ("term", self.term),
-            ("tui", self.tui),
-        ] {
+        let named = [
+            Some(("console", self.console)),
+            Some(("term", self.term)),
+            Some(("tui", self.tui)),
+            self.keyboard,
+            self.synthvid.map(|s| ("synthvid", s)),
+        ];
+        for (name, s) in named.into_iter().flatten() {
             write!(f, "{sep}{name} {}, {}", s.priority, s.mcp)?;
             sep = "; ";
         }
@@ -207,14 +216,32 @@ impl fmt::Display for Priorities {
 
 /// Console above term, its client, and term above tui, its client
 /// (`docs/design.md`, "Where it runs"), each with an MCP equal to its
-/// priority, as `spawn_server` sets them.
+/// priority, as `spawn_server` sets them; from M12 the keyboard driver
+/// and `synthvid` below console, whose clients they are, and `synthvid`
+/// above term, whose damage it takes ("Where the new servers run").
 pub fn priorities(p: &Priorities) -> Result<(), Failure> {
-    let all = [p.console, p.term, p.tui];
-    if all.iter().any(|s| s.mcp != s.priority) {
+    let all = [
+        Some(p.console),
+        Some(p.term),
+        Some(p.tui),
+        p.keyboard.map(|(_, s)| s),
+        p.synthvid,
+    ];
+    if all.iter().flatten().any(|s| s.mcp != s.priority) {
         return Err(Failure::Priorities("an MCP is not its thread's priority"));
     }
     if !(p.console.priority > p.term.priority && p.term.priority > p.tui.priority) {
         return Err(Failure::Priorities("not console above term above tui"));
+    }
+    if p.keyboard
+        .is_some_and(|(_, k)| k.priority >= p.console.priority)
+    {
+        return Err(Failure::Priorities("the keyboard driver not below console"));
+    }
+    if p.synthvid
+        .is_some_and(|v| v.priority >= p.console.priority || v.priority <= p.term.priority)
+    {
+        return Err(Failure::Priorities("synthvid not between console and term"));
     }
     Ok(())
 }
@@ -590,6 +617,8 @@ mod tests {
             console: s(150),
             term: s(125),
             tui: s(100),
+            keyboard: None,
+            synthvid: None,
         };
         assert_eq!(priorities(&good), Ok(()));
         assert_eq!(
@@ -656,6 +685,69 @@ mod tests {
             order.to_string(),
             "priorities: not console above term above tui"
         );
+
+        // M12: the drivers at the line's end, where M8's expect: lines
+        // still match its start.
+        let qemu = Priorities {
+            keyboard: Some(("ps2", s(140))),
+            ..good
+        };
+        assert_eq!(priorities(&qemu), Ok(()));
+        assert_eq!(
+            qemu.to_string(),
+            "servers: priority as set, MCP as read back: console 150, 150; term 125, 125; tui 100, 100; ps2 140, 140"
+        );
+        let hyperv = Priorities {
+            keyboard: Some(("hvkbd", s(140))),
+            synthvid: Some(s(135)),
+            ..good
+        };
+        assert_eq!(priorities(&hyperv), Ok(()));
+        assert!(hyperv.to_string().starts_with(&good.to_string()));
+        assert!(
+            hyperv
+                .to_string()
+                .ends_with("; tui 100, 100; hvkbd 140, 140; synthvid 135, 135")
+        );
+        for (bad, why) in [
+            (
+                Priorities {
+                    keyboard: Some(("ps2", s(150))),
+                    ..good
+                },
+                "priorities: the keyboard driver not below console",
+            ),
+            (
+                Priorities {
+                    synthvid: Some(s(125)),
+                    ..hyperv
+                },
+                "priorities: synthvid not between console and term",
+            ),
+            (
+                Priorities {
+                    synthvid: Some(s(150)),
+                    ..hyperv
+                },
+                "priorities: synthvid not between console and term",
+            ),
+            (
+                Priorities {
+                    synthvid: Some(Sched {
+                        priority: 135,
+                        mcp: 140,
+                    }),
+                    ..hyperv
+                },
+                "priorities: an MCP is not its thread's priority",
+            ),
+        ] {
+            assert_eq!(
+                priorities(&bad).map_err(|e| e.to_string()),
+                Err(why.into()),
+                "{bad:?}"
+            );
+        }
     }
 
     /// tui's fault on D reads as `watch`'s line for a server's; any other

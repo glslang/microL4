@@ -1,0 +1,22 @@
+[package]
+name = "vmchan"
+description = "microL4's VMBus channel library: a channel's two ring buffers in its frame (FreeBSD's vmbus_bufring), the check of vmbus's Attach reply and the one hypercall a channel's restricted capability allows, shared by netvsc, hvkbd and synthvid"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+bench = false
+doctest = false
+
+[dependencies]
+# The Memory trait the channel frame is reached through, vmbus's Attach
+# reply and refusals, and the Hypervisor capability's status.
+libsys = { path = "../libsys" }
+
+[dev-dependencies]
+# The rings' proptest. `std` alone: no forking, timeouts or failure files,
+# which Miri forbids.
+proptest = { version = "1", default-features = false, features = ["std"] }

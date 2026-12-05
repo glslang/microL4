@@ -22,8 +22,9 @@
 //! and host-tested against `hvmock`'s netvsc device; [`run`], the server
 //! loop, exists only on the user target.
 //!
-//! - [`ring`]: the channel's two rings in the channel frame, packets,
-//!   transaction IDs and completions.
+//! - [`ring`]: the channel's two rings in the channel frame and their
+//!   packets (`vmchan::ring`, from M12), with netvsc's longest packet and
+//!   its transaction IDs.
 //! - [`nvs`]: NVSP's messages: INIT and its versions, the NDIS version,
 //!   the receive and send buffers and their sections, RNDIS packets and
 //!   their acknowledgements.
@@ -53,14 +54,16 @@ mod run;
 #[cfg(test)]
 mod tests;
 
-use core::fmt;
-
 pub use adapter::{ACKS, Adapter, Failure, Note, Ring, Step, Why};
-pub use libsys::hyperv::Status;
 pub use libsys::mem::Memory;
-use libsys::proto::{Refusal, VmbusAttach, label};
+use libsys::proto::{Refusal, label};
 #[cfg(target_os = "none")]
 pub use run::run;
+/// The pieces every channel's driver shares, which M12 moved from here to
+/// `vmchan` (`docs/design.md`, "`vmchan`"): the hypercall netvsc's
+/// restricted Hypervisor capability (slot 7) allows, and the check of
+/// `vmbus`'s `Attach` reply.
+pub use vmchan::{AttachError, Signal, Status, attach_reply};
 
 /// The bits `vmbus` and `net` signal netvsc's notification NH with:
 /// `CHANNEL` (bit 32) for an event on its channel, `FRAMES` (bit 33) for a
@@ -186,17 +189,6 @@ impl Start {
     }
 }
 
-/// The hypercall netvsc's restricted Hypervisor capability (slot 7)
-/// allows: on the target `libsys::hyperv::signal_event`, in the tests the
-/// mock host's, which fails a test that signals another connection.
-pub trait Signal {
-    /// `Hypervisor_SignalEvent(connection, 0)`: the host's status, or the
-    /// invocation's error. netvsc signals only the connection its
-    /// capability names, so an error means `vmbus` revoked the capability
-    /// on a rescind of the channel ([`Failure::Revoked`]).
-    fn signal_event(&mut self, connection: u32) -> Result<Status, libsys::Error>;
-}
-
 /// A request on endpoint NS: only `Stats` (`0x170`), with no words, from
 /// any badge.
 pub fn request(label: u64, length: usize) -> Result<(), Refusal> {
@@ -205,53 +197,4 @@ pub fn request(label: u64, length: usize) -> Result<(), Refusal> {
         (label::NETVSC_STATS, _) => Err(Refusal::BadLength),
         _ => Err(Refusal::BadLabel),
     }
-}
-
-/// Why `vmbus`'s answer to `Attach` was refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AttachError {
-    /// vmbus refused: `Unavailable` with no netvsc channel.
-    Refused(Refusal),
-    /// A reply whose label, length or words vmbus never sends.
-    BadReply { label: u64, length: u64 },
-    /// The reply carried no capability into slot 7.
-    NoCapability,
-}
-
-impl fmt::Display for AttachError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AttachError::Refused(Refusal::Unavailable) => {
-                f.write_str("vmbus has no netvsc channel (Unavailable)")
-            }
-            AttachError::Refused(r) => write!(f, "vmbus refused Attach: {r}"),
-            AttachError::BadReply { label, length } => write!(
-                f,
-                "vmbus answered Attach with label {label:#x} and length {length}"
-            ),
-            AttachError::NoCapability => f.write_str("vmbus's Attach reply carried no capability"),
-        }
-    }
-}
-
-/// Reads `vmbus`'s answer to `Attach`: its label, its words, and whether a
-/// capability was copied into slot 7. A success has label 0, eight words
-/// that [`VmbusAttach::from_words`] takes, and the capability.
-pub fn attach_reply(label: u64, words: &[u64], copied: bool) -> Result<VmbusAttach, AttachError> {
-    if let Some(r) = Refusal::from_label(label) {
-        return Err(AttachError::Refused(r));
-    }
-    let bad = AttachError::BadReply {
-        label,
-        length: words.len() as u64,
-    };
-    if label != 0 {
-        return Err(bad);
-    }
-    let w: [u64; VmbusAttach::WORDS] = words.try_into().map_err(|_| bad)?;
-    let a = VmbusAttach::from_words(w).ok_or(bad)?;
-    if !copied {
-        return Err(AttachError::NoCapability);
-    }
-    Ok(a)
 }

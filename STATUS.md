@@ -1,5 +1,5 @@
 # Status
-Current milestone: none yet. M11 · Multi-core is done (PR #13; on QEMU, and on Hyper-V in the owner's check, 2026-12-05): every core runs user threads under one big kernel lock, as seL4 does. PLAN.md now lists only stretch goals, and the owner picks the next. M10 · Red team is done (PR #11, merged 2026-12-03), its three accepted findings hardened since (PR #12, merged 2026-12-04).
+Current milestone: M12 · Hyper-V keyboard and video (started 2026-12-05): built, red-teamed and signed off by a fresh reviewer, in PR #14, waiting on the owner's Hyper-V check, its last done-when clause. Keys reach console from a keyboard driver, Hyper-V's synthetic keyboard on Hyper-V and a PS/2 keyboard on QEMU, and synthvid drives the screen on Hyper-V. M11 · Multi-core is done (PR #13, merged 2026-12-05).
 
 ## Done
 - [x] M0 · Bootstrap and tooling (PR #1, merged 2026-10-29)
@@ -85,13 +85,25 @@ Current milestone: none yet. M11 · Multi-core is done (PR #13; on QEMU, and on 
 - [x] M11 user side and harness: `TCB_SetAffinity` in `libsys`, the root task's multi-core tests, a per-scenario CPU count in xtask, and the done-when scenarios under `-smp 4`.
 - [x] M11 close: `cargo xtask test`, the million on the final kernel, a red-team pass, and a fresh review whose findings are fixed and whose re-check signed off (see Last session).
 - [x] The owner's M11 Hyper-V check (2026-12-05): `m11-smp` and the five `smp-*` tests reached `TEST PASS` on a four-processor VM; the results are under "Hyper-V checks".
-- [ ] Merge PR #13.
-- [ ] The owner picks the next milestone among PLAN.md's stretch goals.
+- [x] Merge PR #13 (2026-12-05).
+- [x] The owner picked the next milestone: Hyper-V's synthetic keyboard and video, as M12 (2026-12-05).
+- [x] M12 design note: a "Keyboard and video (M12)" section in `docs/design.md` (vmbus's channels, the shared ring crate, the keymap, `hvkbd`, `synthvid` and term's damage page, console's typed input, the PS/2 keyboard on QEMU, root's wiring on both platforms, `hvmock`'s devices, the harness's `keys:` and the Hyper-V check), and a fresh spec check against FreeBSD's `hv_kbd` and `vmbus` and the facts of Linux's keyboard and video drivers. The spec check (2026-12-05) found 17 items, all fixed in the note: synthvid's longest write is 72 bytes, its packets are checked as Linux checks them (padding included), FEATURE_CHANGE is taken at any step and every one with dirt needed re-hides the pointer and repaints, ps2 Acks first, port `0x64`'s reset and A20 powers stated, `Attach`'s ninth word, `video=`'s minimums 640 × 384, a damage word of 0 is nothing, a held lock key toggles once (also fixed in `keymap`), xtask's keys carry make and break sequences, and the Stats lines the Hyper-V check reads.
+- [x] M12 shared pieces: the ring crate (netvsc's rings moved), the keymap, console's typed input, term's damage page.
+- [x] M12 `vmbus`: several channels (the kinds in `rdi`'s bits 0 to 2, slots 9 to 14), and `hvmock`'s keyboard and video devices (30 hvmock tests).
+- [x] M12 drivers: `hvkbd` (20 tests, 12 end to end against `hvmock::Keyboard` behind `vmbus`), `synthvid` (25, 14 end to end against `hvmock::Video`, a term session among them) and `ps2` (9, against a model i8042).
+- [x] M12 root: console's keyboard client 7; `ps2` on QEMU beside term; on Hyper-V `start_hyperv` takes vmbus's kinds, three consecutive channel frames, `hvkbd`, and `synthvid` with the damage page; `video=`; synthvid's `Mode` before the framebuffer's checks; term's slot 6 and damage page; `test=keys` and `test=damage`; watch's badges 8 to 10. Host-tested in `root::video`, `root::devices`, `root::network` and `root::check::keys`. On QEMU `test=keys` and `test=damage` pass (by COM1 until `keys:` lands).
+- [x] M12 harness: `keys:` (QMP `send-key`, paced at 50 ms a press or release) and `type:` (Hyper-V's alone), xtask's key table checked against `keymap` and rendered to `tools/hyperv/L4Keys.psd1`, the `keys`, `tui-keys` and `damage` scenarios (all pass), and the Hyper-V check's `m12-keys`, `m12-tui` and `m12-tui-1280` scenarios, `Test-L4Vhdx.ps1`'s `keys:` and `type:` through `Msvm_Keyboard` (not run: no PowerShell here) and CI's `microl4-vhdx-m12-check`. Root prints `test=keys`' prompt only once the keyboard driver answers `Stats`, after its set-up.
+- [x] The M12 red-team pass (one reader over the drivers, `vmchan`, `vmbus`'s kinds, the keymap, console's `Type`, the damage page and root's wiring) found one low finding, fixed: a racing host kept `synthvid`'s `send` retrying for ever (`docs/redteam/m12-synthvid-send-loop.md`); it now tries twice, as netvsc does. Two of its notes were real and are fixed: on Hyper-V the red-team servers tests gave console keyboard client 7 while netvsc held badge 7, so netvsc could `Type` (root now refuses the pair), and a key pressed during ps2's set-up could come before the keyboard's `0xFA` and fail it (dropped now, up to 256 bytes). Everything else held, including hostile packets to `hvkbd` and `synthvid`, `vmbus`'s offers and `Attach` per badge, and `Type` from any other client.
+- [x] M12 close: `cargo xtask test` on the final head (1,787 host tests, 90 of 90 scenarios), a red-team pass, and a fresh review that signed off, its four findings fixed (PR #14).
+- [ ] The owner's M12 Hyper-V check: CI's `microl4-vhdx-m12-check` on PR #14 (`m12-tui`, `m12-tui-1280`, `m12-keys`; `tools/hyperv/README.md`, "At the M12 check"). `Test-L4Vhdx.ps1`'s `keys:` and `type:` have never run, and `Msvm_Keyboard`'s signatures are from memory.
 - [ ] Optional: the owner's M10 Hyper-V check, CI's `microl4-vhdx-m10-check` (nine images; `tools/hyperv/README.md`, "At M10", says what each settles). Open until it runs: the 12 SMAP-stopped `retfq` and `iretq` probes and `int1` from ring 3 (`redteam-exceptions`, `-entry`); the M5 `mov ss` fix on the M10 tree (`redteam-movss`); deferred single steps before a fault, a device vector and `sysenter`; stale translations and paging-structure caches on a real TLB (`redteam-tlb`, `-paging`); I2 with Hyper-V's servers (`-paging-servers`); A19 and M18 on the real hypervisor (`-hyperv`); R6, T2 and the stretches on a real tick, and R2's cancel loops at up to 2^18 waiters on the release kernel (`-sched`, `-sched-release`), which decide whether the cancel loops need a dying-marker loop. Whether Hyper-V's APIC refuses MSI vectors 0 to 15 or sets ISR for one on `0xFF` cannot be tested there: no device sends an MSI but the host.
 - [x] After M10, PLAN.md lists only stretch goals; the owner chose the first, multi-core, as M11 (2026-12-04).
 - [ ] The COM1 loss, if it matters: a longer or faster flood than 32 lines, and the first burst-15 normal run, which was not uploaded.
 
 ## Open issues
+- **M12, the red team's unproven concerns:** the inbound rings' read loop (`hvkbd`, `synthvid`, as `netvsc`'s) can be kept going by a host that writes packets in step with the reads; a host may give two kinds the same connection ID (shown to give only a refused or misrouted signal); a compromised `synthvid` names any guest address as the VRAM (the threat model's row).
+- **M12, console's client numbers overlap:** the keyboard's 7 is netvsc's, and synthvid's 8 is net's. Root refuses netvsc beside a keyboard client, and no flow runs `net` beside `synthvid`; a flow that wants both needs new numbers.
+- **M12, `damage`'s union is the whole screen,** since tui's last frame redraws it: the scenario shows term publishes, its first rectangle is the screen and the rest lie inside; that each rectangle is tight is term's host proptest's.
 - **M11 on real cores, in part:** the owner's check ran `smp` and the five `smp-*` tests on four Hyper-V virtual processors, all passing, `smp-shootdown` on a real TLB among them. The million (`smp-fuzz`), `smp-late` and `redteam-paging`'s PML4 case have run only under TCG, which keeps no TLB across a CR3 write or `invlpg` and runs a vCPU as a host thread.
 - **M11, a core that never answers a remote call** hangs the holder for good on the release kernel, then every core waiting for the lock; a debug kernel panics after ten seconds. Only an AP stopped by an MSI with INIT, NMI or a fatal vector reaches it, which R3 already trusts drivers not to send (the threat model's R3 row).
 - **M11, more than eight processors:** boot step 11 tries only the first seven APs in MADT order (`Madt::aps`), so one that fails among them leaves an eighth untried. No target has more than four.
@@ -157,13 +169,7 @@ Current milestone: none yet. M11 · Multi-core is done (PR #13; on QEMU, and on 
 - **Sources for M9's claims:** the TLFS, FreeBSD's `vmbus` and `hn` and the virtio specification were fetched (GitHub raw); what is still from memory is labelled so (Linux's retry rules, QEMU's queueing of frames, Hyper-V's guest message buffers).
 
 ## Decisions this milestone
-- **Scope** (the owner's choice, 2026-12-04): seL4's model. INIT-SIPI-SIPI through a trampoline in free low pages, one fair ticket lock taken on every kernel entry, remote calls on IPI `0xF0` (`Flush`, `Unload`, `Stall` and `Sint`), per-core ready queues and a reschedule IPI on `0xF1`, threads pinned by `TCB_SetAffinity` (`0x2E`) with no load balancing ([ADR 0030](docs/adr/0030-multi-core.md)).
-- **Every interrupt stays on core 0**, the SynIC with them; a SINT write from another core goes to core 0 by remote call, and `Eom` and `VpIndex` refuse there.
-- **Every scenario runs with two processors unless it says `smp:`,** so every earlier test runs beside a second core that idles and ticks. xtask runs scenarios only while their processors fit the host's, so an `smp: 4` scenario runs alone on a four-CPU host: beside another QEMU its lock holder lost its CPU and timed out.
-- **An AP's tick in its idle loop takes no lock** (the fresh review's finding 1): it only EOIs and counts, since a thread made runnable for an idle core always brings a reschedule IPI; otherwise every idle core made the holder's preemption points fire a hundred times a second.
-- **Start-up stops at the first AP that times out,** silent or stuck (the red team's finding): a silent one may still start from a pending STARTUP IPI and would take the next processor's number and stack. Its block stays, and it halts at `go`; `smp-late` fails without the rule.
-- **The million** is `cargo xtask fuzz --smp 4`: twenty seeds of four worlds, one a core, at 12,500 invocations each, so each boot takes about 40 s of the 60. A kind's coverage is judged over the four worlds, and `TCB_SetAffinity`'s only past 16 kernel replies, since a world alone misses a kind about one boot in twenty.
-- **The red-team pass** was one reader over the new code, on the ground of M10's briefs 2, 4 and 5 (stalls against revoke and delete, shootdown against retype, per-core stacks, GS and IST), rather than a new set of briefs; its one real finding is fixed with a test.
+- **Scope** (the owner's choice, 2026-12-05): PLAN.md's stretch goal "Hyper-V's synthetic keyboard and video over VMBus", as M12. The PS/2 keyboard on QEMU is added so that the keymap, console's typed input and root's wiring run in CI; Hyper-V Generation 2 has no PS/2 controller.
 
 ## Hyper-V checks
 - **M0 VHDX** (7c4609f, 2026-10-29): boots with Secure Boot off; hello and `TEST PASS` on COM1 through the named pipe.
@@ -213,36 +219,15 @@ Current milestone: none yet. M11 · Multi-core is done (PR #13; on QEMU, and on 
   - `m11-smp-fpu`: 240 moves of four workers round cores 1 to 3, about 1.5 million checks each, every one passed; each worker's FS and GS bases in its TCB, and the root task's x87, SSE and FS base its own after 8 moves.
 
 ## Last session
-2026-12-04: M11 · Multi-core, in the same session as M10's follow-ups.
-- **Built** (PR #13, 20 commits from 1bb226e):
-  - The design note's "Multi-core (M11)" section, [ADR 0030](docs/adr/0030-multi-core.md) and `abi.md`'s changes: `TCB_SetAffinity` `0x2E`, BootInfo's `cores` at 464, and vectors `0xF0` and `0xF1`.
-  - In `core/`: per-core schedulers with affinity, reschedule requests and `stall_current`; the remote calls' encoding and their target rules (`flush_targets`, `unload_targets`, `stall_target`); the MADT's processors; the trampoline's plan; and ICR encoders. The model learns affinity and the stall's restart.
-  - In the kernel: boot step 11 and per-core GDT, TSS, IST stacks, per-CPU area, MSRs, FP and local APIC timer; the ticket lock and remote calls; `Stall`, which saves registers, FP state and bases; the shootdown and `Unload`; reschedule IPIs; panics across cores, by NMI.
-  - In user space: libsys's `tcb_set_affinity`; root's `smp-parallel`, `-ipc`, `-shootdown`, `-stall` and `-fpu`; the four-world fuzzer `smp-fuzz`.
-  - In xtask: `smp:`, `--smp` and the processor budget.
-  - The M11 Hyper-V check: `m11-smp.scenario`, `Test-L4Vhdx.ps1`'s `smp:`, and the CI artifact.
-- **Checks:**
-  - `cargo fmt --all --check` and `cargo xtask clippy` are clean.
-  - `cargo xtask test` on the re-check's fixes (e7bf0bf): 1,659 host tests, the source and disassembly checks, and 87 of 87 scenarios; then `smp` and `smp-late` again with the lock wait at one second.
-  - `retype` and `redteam-races` five times each, as the reviewer asked: all passed.
-  - `cargo xtask fuzz --smp 4`: 20 of 20 seeds, 1,000,000 invocations over four cores, no kernel panic, on 40c47af's kernel (the fix round's) and before it on b1dc213's. Its first run failed four seeds, on the fuzzer's own coverage checks only, which are now judged over the four worlds.
-- **Fresh review:** no sign-off at first, and no blocking concurrency defect. Its findings are fixed:
-  - idle AP ticks take no lock;
-  - the debug remote-call limit is ten seconds;
-  - the target rules moved to `core/` with tests;
-  - ADR 0030 is accepted, with 116 KiB of stacks per core;
-  - R3's row notes MSIs aimed at an AP;
-  - `smp.scenario` now has `forbid: KERNEL PANIC`.
-  It asked for every earlier scenario to pass, for the million, and for `retype` and `redteam-races` to be repeated.
-- **Red team** (one reader, kernel and `core/`):
-  - No user-triggerable panic, deadlock, use-after-free, stale translation or state leak.
-  - One boot-time race, fixed: a silent AP could start late on the next AP's number and stack. `test=smp-late` (`smp: 3`) fails without the fix ("StaticCell initialised twice").
-  - Two comments fixed; the rest are under Open issues.
-  - It also proposed a test for a PML4 deleted under a thread on another core. `redteam-paging` now does this, and with the `Unload` switched off it fails a new debug assertion ("a core still has the dying PML4 loaded").
-- **Re-check:** signed off once the million on 40c47af's kernel passed; nothing in the kernel blocked. Its two test findings are fixed:
-  - `test=smp-late` could start its AP twice by timing alone (a first run that reached `gdt::init_core` before the INIT, then a second from the STARTUP IPI after it) and panic. The forced AP now gets no STARTUP IPI before its INIT, so it starts once.
-  - Since idle AP ticks took no lock, `test=smp` never had an AP serve a call in the lock's spin loop. It now sends half its calls while the APs idle and half after a reschedule IPI has each waiting for the lock, and requires exactly 1,500 of each per AP, allowing the APs a second to reach the lock (the re-check's nit: 100 ms could fail on a slow host). With the spin loop's serving switched off it now panics at the ten-second limit; the old test passed.
-  Its optional third finding is under Open issues.
-- **CI:** an M9 xtask test raced `udp.rs`'s tests for a loopback port and lost once; it now checks only what it promises. Codex found nothing.
-- **The owner's Hyper-V check** (2026-12-05): all six runs passed on four virtual processors (Hyper-V checks), so M11 is ticked.
-- **Next:** merge PR #13; the owner picks the next milestone among PLAN.md's stretch goals.
+2026-12-05: M12 · Hyper-V keyboard and video, in the same session as M11's close.
+- **Built** (PR #14, 21 commits from ba611db):
+  - PLAN.md's M12 section and done-when; the design note's "Keyboard and video (M12)" section, spec-checked against FreeBSD's `hv_kbd` and `vmbus` and the facts of Linux's keyboard and video drivers (17 items, all fixed in the note). No ABI change, so no ADR.
+  - Shared pieces: `vmchan` (netvsc's rings moved, `Attach`'s reply check, `SignalEvent`), `keymap` (set 1 to an xterm-like terminal's bytes, US layout), console's keyboard client 7 and `Type`, and term's damage page (`Rect`, `publish_damage`, `take_damage`).
+  - `vmbus`'s kinds: netvsc, the keyboard and the video in `rdi`'s bits 0 to 2, each with its own channel frame, restricted Hypervisor capability and event relay, set up one after another; `hvmock`'s `Keyboard` and `Video` devices.
+  - The drivers: `hvkbd` (protocol 1.0, scancodes and UTF-16 units), `synthvid` (version 3.5, the host's modes, the VRAM at the GOP framebuffer, the mode, the hidden pointer, dirt from the damage page) and `ps2` (the i8042 on QEMU, IRQ 1, set 1 by translation).
+  - Root: `video=`, `root::devices`, `start_devices` (ps2 on QEMU; on Hyper-V `start_hyperv` with the kinds and three consecutive channel frames), synthvid's `Mode` before the framebuffer's checks, term's slot 6 and damage page, `test=keys` and `test=damage`, watch's badges 8 to 10; it waits for the keyboard driver's first `Stats` before term or `test=keys`' prompt.
+  - The harness: `keys:` through QMP's `send-key` and `type:` (Hyper-V's), xtask's key table checked against `keymap` and rendered to `tools/hyperv/L4Keys.psd1`, the `keys`, `tui-keys` and `damage` scenarios; the M12 Hyper-V check's `m12-keys`, `m12-tui` and `m12-tui-1280` scenarios, `Test-L4Vhdx.ps1`'s `keys:` and `type:` through `Msvm_Keyboard`, and CI's `microl4-vhdx-m12-check`.
+- **Checks:** `cargo fmt --all --check` and `cargo xtask clippy` are clean; `cargo xtask test` on the final head (ed069a5): 1,787 host tests, the source and disassembly checks, and 90 of 90 scenarios.
+- **Red team** (one reader over M12's code): one low finding, fixed: a racing host kept `synthvid`'s `send` retrying for ever (`docs/redteam/m12-synthvid-send-loop.md`). Two of its notes were real and are fixed: netvsc held console badge 7 while the red-team servers tests on Hyper-V named 7 the keyboard (root now refuses the pair), and a key pressed during ps2's set-up failed it (dropped now, up to 256 bytes). `docs/threat-model.md` gains ps2, hvkbd and synthvid.
+- **Fresh review:** signed off with no blocking finding. Its four are fixed: term's damage proptest now requires each rectangle to be exactly the drawn cells' bounding box (a full-screen rectangle for every frame passed every test before); m12-tui no longer expects hvkbd's line in an order nothing fixes, and root's tui flow waits for the keyboard driver; ps2's limit is off by one no more; and the design's claim about Linux's transaction IDs is corrected.
+- **Next:** the owner's M12 Hyper-V check (CI's `microl4-vhdx-m12-check`: `m12-tui`, `m12-tui-1280`, `m12-keys`; `tools/hyperv/README.md`, "At the M12 check"), whose last done-when clause it is; then merge, and the owner picks what follows.

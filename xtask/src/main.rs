@@ -8,6 +8,7 @@ mod disasm;
 #[cfg(test)]
 mod hostrender;
 mod image;
+mod keys;
 mod qemu;
 mod rootimage;
 mod scenario;
@@ -301,40 +302,13 @@ fn test(profile: compile::Profile, only: &[String], bless: bool) -> Result<ExitC
     // crates' libraries have host tests too, which need no kernel.
     run(Command::new(cargo()).arg("test").current_dir(root()))?;
     run(Command::new(cargo())
-        .args([
-            "test",
-            "--package",
-            "libsys",
-            "--package",
-            "fb",
-            "--package",
-            "pci",
-            "--package",
-            "uart",
-            "--package",
-            "console",
-            "--package",
-            "term",
-            "--package",
-            "tui",
-            "--package",
-            "net",
-            "--package",
-            "virtio-net",
-            "--package",
-            "vmbus",
-            "--package",
-            "netvsc",
-            "--package",
-            "hvmock",
-            "--package",
-            "root",
-            "--lib",
-        ])
+        .arg("test")
+        .args(compile::packages(compile::HOST_TESTED))
+        .arg("--lib")
         .current_dir(root()))?;
     source::check_kernel(&root().join("kernel"))?;
 
-    let mut scenarios = scenario::load_dir(&root().join("tests/qemu"))?;
+    let mut scenarios = scenario::load_dir(&root().join("tests/qemu"), scenario::Platform::Qemu)?;
     if !only.is_empty() {
         for name in only {
             if !scenarios.iter().any(|s| &s.name == name) {

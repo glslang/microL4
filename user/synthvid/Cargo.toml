@@ -1,0 +1,33 @@
+[package]
+name = "synthvid"
+description = "microL4's Hyper-V synthetic video driver: version 3.5 over the video's VMBus channel, the host's modes, the VRAM at the GOP framebuffer, the mode, the hidden pointer and dirty rectangles from term's damage page, host-tested against the mock VMBus host's video, and the synthvid server the root task runs in a VSpace of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+bench = false
+doctest = false
+
+[dependencies]
+# The Memory trait the channel frame and the damage page are reached
+# through, the damage page's word, the Stats reply, and on the target the
+# invocations.
+libsys = { path = "../libsys" }
+# The channel's rings, the Attach reply's check and the Signal trait.
+vmchan = { path = "../vmchan" }
+# The Mode reply: the geometry term draws with.
+fb = { path = "../fb" }
+
+[dev-dependencies]
+# The mock VMBus host and its video, which the tests run synthvid against,
+# and vmbus, which opens the video's channel on it as on Hyper-V.
+hvmock = { path = "../hvmock" }
+vmbus = { path = "../vmbus" }
+# The end-to-end damage test: a term Session on a host surface.
+term = { path = "../term" }
+# The proptest of hostile host packets. `std` alone: no forking, timeouts
+# or failure files, which Miri forbids.
+proptest = { version = "1", default-features = false, features = ["std"] }

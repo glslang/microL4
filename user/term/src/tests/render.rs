@@ -9,6 +9,7 @@ use std::string::String;
 use std::vec;
 use std::vec::Vec;
 
+use libsys::proto::Rect;
 use proptest::prelude::*;
 use proptest::sample::select;
 
@@ -463,6 +464,105 @@ proptest! {
         prop_assert_eq!(damage.first_difference(&whole), None);
         prop_assert_eq!(damage.fences, writes.len() + 1);
         prop_assert!(drawn.iter().all(|&n| n <= cols * rows));
+    }
+}
+
+/// The pixels that differ between `before` and `after`, as `(x, y)`.
+fn changed(before: &Canvas, after: &Canvas) -> Vec<(usize, usize)> {
+    (0..after.height)
+        .flat_map(|y| (0..after.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let i = y * after.stride + x;
+            before.pixels[i] != after.pixels[i]
+        })
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: if cfg!(miri) { 3 } else { 256 },
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// term's damage page (`docs/design.md`, "term's damage page"): the
+    /// first frame damages the whole visible area, margins included, and
+    /// every pixel a later frame changes lies inside that frame's
+    /// rectangle, which is exactly the bounding box of the cells it drew
+    /// and lies inside the visible area; a frame that draws nothing
+    /// damages nothing.
+    #[test]
+    fn every_pixel_a_frame_changes_is_in_its_damage(
+        cols in 1usize..=if cfg!(miri) { 3 } else { 12 },
+        rows in 1usize..=if cfg!(miri) { 2 } else { 6 },
+        margin in (0usize..8, 0usize..16),
+        tokens in prop::collection::vec(token(), 0..if cfg!(miri) { 6 } else { 120 }),
+        splits in prop::collection::vec(1usize..=24, 1..16),
+    ) {
+        let bytes = tokens.concat();
+        let (w, h) = (8 * cols + margin.0, 16 * rows + margin.1);
+        let mut main = vec![0u64; cols * rows];
+        let mut alt = vec![0u64; cols * rows];
+        let mut words = vec![0u64; cols * rows];
+        let mut t = Terminal::new(cols, rows, &mut main, &mut alt);
+        let mut d = render::Damage::new(Canvas::new(w, h, w + 3, Format::Bgr), w as u32, h as u32);
+        let mut r = Renderer::new(&mut d, cols, rows, &mut words);
+        r.frame(t.screen(), &mut d);
+        prop_assert_eq!(d.take(), Rect::screen(w as u16, h as u16));
+        prop_assert_eq!(d.take(), Rect::NONE);
+        let (mut i, mut k) = (0, 0);
+        while i < bytes.len() {
+            let end = (i + splits[k % splits.len()]).min(bytes.len());
+            t.write(&bytes[i..end], |_| {});
+            let before = d.surface().clone();
+            let looks = |r: &Renderer<'_>| -> Vec<_> {
+                (0..rows)
+                    .flat_map(|row| (0..cols).map(move |col| (row, col)))
+                    .map(|(row, col)| r.drawn().get(row, col))
+                    .collect()
+            };
+            let was = looks(&r);
+            let n = r.frame(t.screen(), &mut d);
+            let rect = d.take();
+            prop_assert_eq!(rect.is_empty(), n == 0);
+            if n > 0 {
+                prop_assert!(rect.inside(w as u16, h as u16), "{} outside {}x{}", rect, w, h);
+                // Tight: the bounding box of the cells drawn, which are
+                // those whose recorded look changed, and no more.
+                let drawn: Vec<(usize, usize)> = was
+                    .iter()
+                    .zip(looks(&r))
+                    .enumerate()
+                    .filter(|(_, (a, b))| **a != *b)
+                    .map(|(i, _)| (i / cols, i % cols))
+                    .collect();
+                prop_assert_eq!(drawn.len(), n);
+                let (r1, r2) = (
+                    drawn.iter().map(|c| c.0).min().unwrap(),
+                    drawn.iter().map(|c| c.0).max().unwrap() + 1,
+                );
+                let (c1, c2) = (
+                    drawn.iter().map(|c| c.1).min().unwrap(),
+                    drawn.iter().map(|c| c.1).max().unwrap() + 1,
+                );
+                let cells = Rect {
+                    x1: (8 * c1) as u16,
+                    y1: (16 * r1) as u16,
+                    x2: (8 * c2) as u16,
+                    y2: (16 * r2) as u16,
+                };
+                prop_assert_eq!(rect, cells, "not the drawn cells' bounding box");
+            }
+            for (x, y) in changed(&before, d.surface()) {
+                prop_assert!(
+                    (rect.x1 as usize..rect.x2 as usize).contains(&x)
+                        && (rect.y1 as usize..rect.y2 as usize).contains(&y),
+                    "pixel {},{} changed outside {}", x, y, rect
+                );
+            }
+            i = end;
+            k += 1;
+        }
     }
 }
 

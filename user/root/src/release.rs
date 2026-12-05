@@ -42,7 +42,7 @@ pub fn run(bi: &'static BootInfo) -> ! {
     let mut objects = ObjectAlloc::new(bi);
     let exit = servers::exit_port(ipc, &mut objects, bi);
     libsys::output::set_exit_port(exit);
-    let s = servers::start(bi, ipc, &mut objects, exit);
+    let s = servers::start(bi, ipc, &mut objects, exit, 0);
     let me = Client::new(s.client, Some(ipc));
     let attached = me.attach("root");
     libsys::output::use_console(s.client);

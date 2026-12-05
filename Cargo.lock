@@ -77,6 +77,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hvkbd"
+version = "0.1.0"
+dependencies = [
+ "hvmock",
+ "keymap",
+ "libsys",
+ "proptest",
+ "vmbus",
+ "vmchan",
+]
+
+[[package]]
 name = "hvmock"
 version = "0.1.0"
 dependencies = [
@@ -88,6 +100,13 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "l4core",
+]
+
+[[package]]
+name = "keymap"
+version = "0.1.0"
+dependencies = [
+ "proptest",
 ]
 
 [[package]]
@@ -152,6 +171,7 @@ dependencies = [
  "net",
  "proptest",
  "vmbus",
+ "vmchan",
 ]
 
 [[package]]
@@ -184,6 +204,15 @@ dependencies = [
  "rand_xorshift",
  "regex-syntax",
  "unarray",
+]
+
+[[package]]
+name = "ps2"
+version = "0.1.0"
+dependencies = [
+ "keymap",
+ "libsys",
+ "proptest",
 ]
 
 [[package]]
@@ -229,15 +258,31 @@ version = "0.1.0"
 dependencies = [
  "console",
  "fb",
+ "hvkbd",
  "libsys",
  "net",
  "netvsc",
  "pci",
+ "ps2",
+ "synthvid",
  "term",
  "tui",
  "uart",
  "virtio-net",
  "vmbus",
+]
+
+[[package]]
+name = "synthvid"
+version = "0.1.0"
+dependencies = [
+ "fb",
+ "hvmock",
+ "libsys",
+ "proptest",
+ "term",
+ "vmbus",
+ "vmchan",
 ]
 
 [[package]]
@@ -289,11 +334,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vmchan"
+version = "0.1.0"
+dependencies = [
+ "libsys",
+ "proptest",
+]
+
+[[package]]
 name = "xtask"
 version = "0.1.0"
 dependencies = [
  "fb",
+ "keymap",
  "l4core",
+ "libsys",
  "miniz_oxide",
  "term",
  "tui",

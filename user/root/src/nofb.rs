@@ -18,7 +18,7 @@ use crate::servers;
 pub fn run(bi: &BootInfo) -> ! {
     let ipc = Ipc::root();
     let mut objects = ObjectAlloc::new(bi);
-    let s = servers::start(bi, ipc, &mut objects, None);
+    let s = servers::start(bi, ipc, &mut objects, None, 0);
     let me = Client::new(s.client, Some(ipc));
     match me.attach("root") {
         Ok(ROOT) => {}

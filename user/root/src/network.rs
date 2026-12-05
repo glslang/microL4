@@ -349,9 +349,20 @@ impl fmt::Display for BadMnf<'_> {
     }
 }
 
+/// The channel frames root retypes for `vmbus`'s kinds (M12), netvsc's,
+/// the keyboard's and the video's, in one `Untyped_Retype`: consecutive
+/// 2 MiB frames, kind `k`'s at `vmbus::Start::frame(k)`. All three are
+/// made whichever kinds run.
+pub const CHANNEL_FRAMES: u64 = 3;
+
+const _: () = assert!(CHANNEL_FRAMES * vmbus::Start::CHANNEL_SIZE == vmbus::Start::FRAMES_SIZE);
+
 /// Why root's words for `vmbus` or `netvsc` would be refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HyperVError {
+    /// The channel frames, by their physical addresses, are not three
+    /// consecutive 2 MiB frames.
+    Frames([u64; CHANNEL_FRAMES as usize]),
     /// The monitor pages and the event-flags page, by their physical
     /// addresses, are not three consecutive pages.
     Pages([u64; MONITOR_FRAMES as usize]),
@@ -364,6 +375,10 @@ pub enum HyperVError {
 impl fmt::Display for HyperVError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            HyperVError::Frames([a, b, c]) => write!(
+                f,
+                "the channel frames are at {a:#x}, {b:#x} and {c:#x}, not three consecutive 2 MiB frames"
+            ),
             HyperVError::Pages([a, b, c]) => write!(
                 f,
                 "the monitor pages and the event-flags page are at {a:#x}, {b:#x} and {c:#x}, not three consecutive pages"
@@ -378,26 +393,32 @@ impl fmt::Display for HyperVError {
     }
 }
 
-/// `vmbus`'s arguments for the channel frame at physical `channel` and
-/// the [`MONITOR_FRAMES`] at `pages`, as `Frame_GetAddress` gave them:
-/// the pages must be consecutive (one `Untyped_Retype` placed them, and
-/// `netvsc` maps the second as monitor page 2), and the words are checked
-/// as `vmbus`'s entry stub checks them, so a word it would refuse fails in
-/// root instead. `tsc_hz`, BootInfo's, times vmbus's waits between
-/// `PostMessage` retries.
+/// `vmbus`'s arguments for the [`CHANNEL_FRAMES`] at physical `frames`
+/// and the [`MONITOR_FRAMES`] at `pages`, as `Frame_GetAddress` gave
+/// them, setting up `kinds`: each set must be consecutive (one
+/// `Untyped_Retype` placed it; vmbus finds kind `k`'s frame `k` frames on
+/// from the first, and `netvsc` maps the second page as monitor page 2),
+/// and the words are checked as `vmbus`'s entry stub checks them, so a
+/// word it would refuse fails in root instead. `tsc_hz`, BootInfo's,
+/// times vmbus's waits between `PostMessage` retries.
 pub fn vmbus_start(
-    channel: u64,
+    frames: [u64; CHANNEL_FRAMES as usize],
     pages: [u64; MONITOR_FRAMES as usize],
     tsc_hz: u64,
+    kinds: vmbus::Kinds,
 ) -> Result<vmbus::Start, HyperVError> {
-    let [monitor, monitor2, event_flags] = pages;
-    if monitor.checked_add(PAGE) != Some(monitor2)
-        || monitor2.checked_add(PAGE) != Some(event_flags)
-    {
+    let consecutive =
+        |set: &[u64], step: u64| set.windows(2).all(|w| w[0].checked_add(step) == Some(w[1]));
+    if !consecutive(&frames, vmbus::Start::CHANNEL_SIZE) {
+        return Err(HyperVError::Frames(frames));
+    }
+    if !consecutive(&pages, PAGE) {
         return Err(HyperVError::Pages(pages));
     }
+    let [monitor, _, event_flags] = pages;
     let words = vmbus::Start {
-        channel,
+        channel: frames[0],
+        kinds,
         monitor,
         event_flags,
         tsc_hz,
@@ -416,15 +437,21 @@ pub fn netvsc_start(channel: u64, mnf: bool) -> Result<netvsc::Start, HyperVErro
 
 /// The line root prints once the Hyper-V servers' frames are made and
 /// checked, before it starts them: `servers: Hyper-V: SINT 2 is IRQ <n>;
-/// channel frame <a>, monitor pages <m> and <m + 0x1000>, event flags
-/// <e>; netvsc signals the host with SignalEvent` (or `through monitor
-/// page 2 and the event flags (netvsc.mnf=1)`): the pages `vmbus` names
-/// to the host, and which way `netvsc` rings it.
+/// channel frames <a>, <a + 2 MiB> and <a + 4 MiB>, monitor pages <m> and
+/// <m + 0x1000>, event flags <e>`, then the drivers vmbus sets up, each
+/// after `; `: `netvsc signals the host with SignalEvent` (or `through
+/// monitor page 2 and the event flags (netvsc.mnf=1)`), `hvkbd`, and
+/// `synthvid at the GOP's mode` (or `asking for <w>x<h>`): the pages
+/// `vmbus` names to the host, the drivers it serves, and which way
+/// `netvsc` rings it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HyperVLine {
     pub irq: u8,
     pub vmbus: vmbus::Start,
+    /// With netvsc: whether it signals through the monitor pages.
     pub mnf: bool,
+    /// With video: the mode `video=` asked for, `None` for the GOP's.
+    pub asked: Option<(u32, u32)>,
 }
 
 impl fmt::Display for HyperVLine {
@@ -432,18 +459,29 @@ impl fmt::Display for HyperVLine {
         let s = &self.vmbus;
         write!(
             f,
-            "servers: Hyper-V: SINT {VMBUS_SINT} is IRQ {}; channel frame {:#x}, monitor pages {:#x} and {:#x}, event flags {:#x}; netvsc signals the host ",
+            "servers: Hyper-V: SINT {VMBUS_SINT} is IRQ {}; channel frames {:#x}, {:#x} and {:#x}, monitor pages {:#x} and {:#x}, event flags {:#x}",
             self.irq,
-            s.channel,
+            s.frame(vmbus::Kind::Netvsc),
+            s.frame(vmbus::Kind::Keyboard),
+            s.frame(vmbus::Kind::Video),
             s.monitor,
             s.monitor2(),
             s.event_flags
         )?;
-        if self.mnf {
-            f.write_str("through monitor page 2 and the event flags (netvsc.mnf=1)")
-        } else {
-            f.write_str("with SignalEvent")
+        for kind in s.kinds.iter() {
+            match kind {
+                vmbus::Kind::Netvsc if self.mnf => f.write_str(
+                    "; netvsc signals the host through monitor page 2 and the event flags (netvsc.mnf=1)",
+                )?,
+                vmbus::Kind::Netvsc => f.write_str("; netvsc signals the host with SignalEvent")?,
+                vmbus::Kind::Keyboard => f.write_str("; hvkbd")?,
+                vmbus::Kind::Video => match self.asked {
+                    Some((w, h)) => write!(f, "; synthvid asking for {w}x{h}")?,
+                    None => f.write_str("; synthvid at the GOP's mode")?,
+                },
+            }
         }
+        Ok(())
     }
 }
 
@@ -869,13 +907,31 @@ mod tests {
     /// table gives them and their entry stubs take them back, and the
     /// pages netvsc maps with `netvsc.mnf=1` are the ones vmbus names to
     /// the host.
+    /// Three consecutive channel frames from `channel`, as one
+    /// `Untyped_Retype` places them.
+    fn channel_frames(channel: u64) -> [u64; CHANNEL_FRAMES as usize] {
+        core::array::from_fn(|i| channel + i as u64 * vmbus::Start::CHANNEL_SIZE)
+    }
+
     #[test]
     fn vmbus_and_netvscs_words() {
         let channel = 0x1_4000_0000;
         let m = 0x0FF3_D000;
         let pages = [m, m + PAGE, m + 2 * PAGE];
-        let s = vmbus_start(channel, pages, 2_400_000_000).unwrap();
-        assert_eq!(s.to_words(), [channel, m, m + 2 * PAGE, 2_400_000_000]);
+        let frames = channel_frames(channel);
+        let s = vmbus_start(frames, pages, 2_400_000_000, vmbus::Kinds::NETVSC).unwrap();
+        assert_eq!(s.to_words(), [channel | 1, m, m + 2 * PAGE, 2_400_000_000]);
+        // M12: the kinds' bits, and each kind's frame where root made it.
+        let all = vmbus_start(frames, pages, 0, vmbus::Kinds::ALL).unwrap();
+        assert_eq!(all.to_words()[0], channel | 7);
+        for (k, frame) in vmbus::Kind::ALL.into_iter().zip(frames) {
+            assert_eq!(all.frame(k), frame, "{k}");
+        }
+        let kb = vmbus::Kinds::NONE.with(vmbus::Kind::Keyboard);
+        assert_eq!(
+            vmbus_start(frames, pages, 0, kb).unwrap().to_words()[0],
+            channel | 2
+        );
         assert_eq!(vmbus::Start::from_words(s.to_words()), Some(s));
         assert_eq!(s.monitor2(), m + PAGE);
         // netvsc's monitor window: monitor page 2, then the event flags,
@@ -910,27 +966,54 @@ mod tests {
             [u64::MAX - PAGE + 1, 0, PAGE],
         ] {
             assert_eq!(
-                vmbus_start(channel, pages, 0),
+                vmbus_start(channel_frames(channel), pages, 0, vmbus::Kinds::NETVSC),
                 Err(HyperVError::Pages(pages)),
                 "{pages:x?}"
             );
         }
         let pages = [m, m + PAGE, m + 2 * PAGE];
+        let netvsc = vmbus::Kinds::NETVSC;
         for bad in [0, channel + PAGE, channel + (1 << 20), 1 << 52] {
             assert_eq!(
-                vmbus_start(bad, pages, 0),
-                Err(HyperVError::Vmbus([bad, m, m + 2 * PAGE, 0])),
+                vmbus_start(channel_frames(bad), pages, 0, netvsc),
+                Err(HyperVError::Vmbus([bad | 1, m, m + 2 * PAGE, 0])),
                 "{bad:#x}"
             );
         }
-        // The pages inside the channel frame, or at 0.
-        let inside = [channel + PAGE, channel + 2 * PAGE, channel + 3 * PAGE];
+        // The frames out of order, apart or overlapping.
+        let size = vmbus::Start::CHANNEL_SIZE;
+        for frames in [
+            [channel, channel + 2 * size, channel + 3 * size],
+            [channel, channel + size, channel + 3 * size],
+            [channel + 2 * size, channel + size, channel],
+            [channel, channel, channel],
+            [u64::MAX - size + 1, 0, size],
+        ] {
+            assert_eq!(
+                vmbus_start(frames, pages, 0, netvsc),
+                Err(HyperVError::Frames(frames)),
+                "{frames:x?}"
+            );
+        }
+        // No kind, or a third frame reaching 2^52.
         assert!(matches!(
-            vmbus_start(channel, inside, 0),
+            vmbus_start(channel_frames(channel), pages, 0, vmbus::Kinds::NONE),
             Err(HyperVError::Vmbus(_))
         ));
         assert!(matches!(
-            vmbus_start(channel, [0, PAGE, 2 * PAGE], 0),
+            vmbus_start(channel_frames((1 << 52) - 2 * size), pages, 0, netvsc),
+            Err(HyperVError::Vmbus(_))
+        ));
+        // The pages inside any channel frame, or at 0.
+        for base in [channel, channel + 2 * size] {
+            let inside = [base + PAGE, base + 2 * PAGE, base + 3 * PAGE];
+            assert!(matches!(
+                vmbus_start(channel_frames(channel), inside, 0, netvsc),
+                Err(HyperVError::Vmbus(_))
+            ));
+        }
+        assert!(matches!(
+            vmbus_start(channel_frames(channel), [0, PAGE, 2 * PAGE], 0, netvsc),
             Err(HyperVError::Vmbus(_))
         ));
         for bad in [0, 0x1000, 0x30_0000] {
@@ -939,6 +1022,10 @@ mod tests {
                 Err(HyperVError::Netvsc([bad, 1, 0, 0]))
             );
         }
+        assert_eq!(
+            HyperVError::Frames([0x20_0000, 0x60_0000, 0x80_0000]).to_string(),
+            "the channel frames are at 0x200000, 0x600000 and 0x800000, not three consecutive 2 MiB frames"
+        );
         assert_eq!(
             HyperVError::Pages([0x5000, 0x7000, 0x8000]).to_string(),
             "the monitor pages and the event-flags page are at 0x5000, 0x7000 and 0x8000, not three consecutive pages"
@@ -955,24 +1042,37 @@ mod tests {
 
     #[test]
     fn the_hyperv_line() {
-        let s = vmbus_start(0x1_4000_0000, [0xFF3_D000, 0xFF3_E000, 0xFF3_F000], 0).unwrap();
-        let line = |mnf| {
+        let pages = [0xFF3_D000, 0xFF3_E000, 0xFF3_F000];
+        let frames = channel_frames(0x1_4000_0000);
+        let line = |kinds, mnf, asked| {
             HyperVLine {
                 irq: 1,
-                vmbus: s,
+                vmbus: vmbus_start(frames, pages, 0, kinds).unwrap(),
                 mnf,
+                asked,
             }
             .to_string()
         };
+        let netvsc = vmbus::Kinds::NETVSC;
         assert_eq!(
-            line(false),
-            "servers: Hyper-V: SINT 2 is IRQ 1; channel frame 0x140000000, monitor pages 0xff3d000 and 0xff3e000, event flags 0xff3f000; netvsc signals the host with SignalEvent"
+            line(netvsc, false, None),
+            "servers: Hyper-V: SINT 2 is IRQ 1; channel frames 0x140000000, 0x140200000 and 0x140400000, monitor pages 0xff3d000 and 0xff3e000, event flags 0xff3f000; netvsc signals the host with SignalEvent"
         );
-        assert!(line(true).ends_with(
+        assert!(line(netvsc, true, None).ends_with(
             "; netvsc signals the host through monitor page 2 and the event flags (netvsc.mnf=1)"
         ));
-        // Not the servers: line the scenarios expect.
-        assert!(!line(false).starts_with("servers: vmbus ("));
+        // M12: the keyboard and video, named in vmbus's order.
+        let kb = vmbus::Kinds::NONE.with(vmbus::Kind::Keyboard);
+        assert!(line(kb, false, None).ends_with(", event flags 0xff3f000; hvkbd"));
+        let both = kb.with(vmbus::Kind::Video);
+        assert!(line(both, false, None).ends_with("; hvkbd; synthvid at the GOP's mode"));
+        assert!(
+            line(both, false, Some((1280, 800))).ends_with("; hvkbd; synthvid asking for 1280x800")
+        );
+        // What M9's scenarios expect still begins it, and it is not the
+        // servers: line they expect next.
+        assert!(line(both, false, None).starts_with("servers: Hyper-V: SINT 2 is IRQ"));
+        assert!(!line(netvsc, false, None).starts_with("servers: vmbus ("));
     }
 
     #[test]

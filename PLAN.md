@@ -222,7 +222,7 @@ The repo is one Cargo workspace driven by `cargo xtask`. A shared `no_std` core 
 
 ## Milestones
 
-There are twelve milestones, M0 to M11, plus stretch goals. Each has a done-when test that a session can run itself. Do not start a milestone until the one before it has passed its fresh review. The exceptions are M2 and M3, which can run in parallel once M1 is done, and M8 and M9, which can run in parallel once M7 is done.
+There are thirteen milestones, M0 to M12, plus stretch goals. Each has a done-when test that a session can run itself. Do not start a milestone until the one before it has passed its fresh review. The exceptions are M2 and M3, which can run in parallel once M1 is done, and M8 and M9, which can run in parallel once M7 is done.
 
 *[Diagram in the original plan: milestone order · 11 milestones, 2 points where sessions can run in parallel]*
 
@@ -377,11 +377,25 @@ Every core the machine gives the guest runs user threads, under one big kernel l
 
 **Done when:** under `-smp 4`, every application processor starts and takes timer ticks; threads pinned to different cores run at once, through a shared-memory handshake one core could not finish before the timeout; 1,000 IPC round trips between cores complete; an unmap on one core makes a thread reading that page on another core fault; a thread suspended while it runs on another core stops; the M10 syscall fuzzer runs a million invocations spread over the four cores without a kernel panic; every earlier scenario still passes; and the VHDX starts every virtual processor of a four-processor VM on your Hyper-V host.
 
+### M12 · Hyper-V keyboard and video
+
+Input reaches the guest from a keyboard, and the screen is driven through Hyper-V's synthetic video device, so the Hyper-V check needs COM1 for the log alone.
+
+- Generalise `vmbus` to several channels: netvsc's, the synthetic keyboard's and the synthetic video's. Each gets its own channel frame, restricted Hypervisor capability and event relay, and they are set up one after another for the drivers root starts.
+- Move netvsc's ring buffers into a crate that every channel driver shares.
+- Write a set-1 keymap that turns scancodes into the bytes a VT terminal sends: the US layout, Shift, Ctrl, Alt and Caps Lock, and the arrow, editing and function keys.
+- `hvkbd`: open the keyboard channel, negotiate protocol 1.0, and turn keystrokes into bytes. A keystroke is a scancode, or a UTF-16 unit when the host types text.
+- `synthvid`: negotiate version 3.5, read the host's modes, and place the VRAM at the GOP framebuffer. Set the mode (the GOP's, or one from `video=<w>x<h>`) and hide the host's pointer. Then send a dirty rectangle for each frame `term` draws, which term publishes in a page it shares with synthvid.
+- `console` takes typed bytes from one keyboard driver as it takes them from `uart`.
+- On QEMU, a PS/2 driver (i8042, IRQ 1) feeds the same keymap, and the harness types through QMP's `send-key`. This way the keymap, console's new input and root's wiring run in CI.
+- Add a keyboard and a video device to `hvmock`, and test both drivers and vmbus's channels against it.
+
+**Done when:** host tests cover the keymap, both drivers and vmbus's three channels against the mock host; on QEMU, keys typed through QMP reach the TUI through the PS/2 keyboard and its screendumps match their goldens; every earlier scenario still passes; and on your Hyper-V host, keys typed through `Msvm_Keyboard`, with nothing sent to COM1, reach the TUI, whose thumbnails match their goldens at the firmware's resolution and at a second one set through synthvid.
+
 ### Stretch goals
 
 - MCS scheduling contexts with budgets.
 - A fast-path IPC written in assembly.
-- Hyper-V's synthetic keyboard and video over VMBus, so input no longer needs the serial pipe.
 - Booting under your own type-1 hypervisor.
 - An aarch64 port on QEMU's `virt` board.
 
@@ -419,7 +433,7 @@ Keep going until the done-when test passes or the task list is empty.
 
 **Running sessions in parallel.** Milestones are sequential, except M2 and M3 after M1, and M8 and M9 after M7. Each M10 brief can be its own session. Two sessions on the same milestone will conflict. Your `address-pr-comments` skill from `agent-skills` can work through review threads on the PRs.
 
-**Hyper-V checks happen on your machine.** Sessions write `tools/hyperv/` but cannot run it. At the end of M0, M3, M5, M8, M9 and M11, download the VHDX from CI, boot it with those scripts, and paste the COM1 log into the PR. A session that finds a failing Hyper-V log in a PR treats it like a failing test.
+**Hyper-V checks happen on your machine.** Sessions write `tools/hyperv/` but cannot run it. At the end of M0, M3, M5, M8, M9, M11 and M12, download the VHDX from CI, boot it with those scripts, and paste the COM1 log into the PR. A session that finds a failing Hyper-V log in a PR treats it like a failing test.
 
 **`STATUS.md` format:**
 
@@ -465,7 +479,7 @@ The two biggest risks are the toolchain workaround and the Hyper-V code the clou
 | --- | --- | --- |
 | `rustc` on the image changes version | The `build-std` source no longer matches the compiler | `setup.sh` keys the GitHub clone on `rustc --version`, so it fetches the matching tag. Fix the `build-std` flags if a new release changes them. |
 | `RUSTC_BOOTSTRAP=1` on stable | Unstable flags can change between releases | Accept it, and keep every unstable flag in one config file. |
-| Hyper-V paths cannot run in the cloud | VMBus, netvsc and Hyper-V timer code is written without running it | Host tests against a mock VMBus host, plus a Hyper-V check on your machine at the end of M0, M3, M5, M8 and M9. |
+| Hyper-V paths cannot run in the cloud | VMBus, netvsc and Hyper-V timer code is written without running it | Host tests against a mock VMBus host, plus a Hyper-V check on your machine at the end of M0, M3, M5, M8, M9, M11 and M12. |
 | The VHDX boots under OVMF but not under Hyper-V | Every Hyper-V check is blocked | Prove the VHDX on Hyper-V in M0, before anything depends on it, with Secure Boot off. |
 | No public VMBus specification | netvsc depends on reading other drivers | Use the BSD-licensed FreeBSD drivers as the reference. Do not copy Linux's GPL code. |
 | No KVM, 2 vCPUs, 7 GB RAM | Slow boots; timings are meaningless | Never draw performance conclusions. Run at most two QEMU instances at once. |

@@ -197,6 +197,88 @@ impl Device for Loopback {
     }
 }
 
+/// A packet a device has queued for the guest, with a mark of what its
+/// writing means to the device.
+#[derive(Clone, Debug)]
+pub(crate) struct Queued<T> {
+    pub kind: u16,
+    pub flags: u16,
+    pub xid: u64,
+    pub body: Vec<u8>,
+    pub mark: T,
+}
+
+/// A device's packets for the guest, kept in order (M12's keyboard and
+/// video). [`Outbox::send`] writes them with [`Chan::send`] until one
+/// finds the inbound ring full; that one and those behind it then wait
+/// for the guest's next signal ([`Outbox::signalled`]), as netvsc's
+/// device waits. `Chan::send` has asked for the pending send size, so a
+/// guest that reads by the ring's rule signals once there is room, and
+/// one that does not stalls.
+pub(crate) struct Outbox<T> {
+    queue: VecDeque<Queued<T>>,
+    blocked: bool,
+    sent: u64,
+    full: u64,
+}
+
+impl<T> Default for Outbox<T> {
+    fn default() -> Outbox<T> {
+        Outbox {
+            queue: VecDeque::new(),
+            blocked: false,
+            sent: 0,
+            full: 0,
+        }
+    }
+}
+
+impl<T> Outbox<T> {
+    pub fn push(&mut self, q: Queued<T>) {
+        self.queue.push_back(q);
+    }
+
+    /// Packets queued and not yet written.
+    pub fn waiting(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Packets written.
+    pub fn sent(&self) -> u64 {
+        self.sent
+    }
+
+    /// Writes refused for want of room.
+    pub fn full(&self) -> u64 {
+        self.full
+    }
+
+    /// The guest signalled: try again.
+    pub fn signalled(&mut self) {
+        self.blocked = false;
+    }
+
+    /// Writes what waits, in order, until the ring is full; returns the
+    /// marks of the packets written.
+    pub fn send(&mut self, ch: &Chan<'_>) -> Vec<T> {
+        let mut marks = Vec::new();
+        if self.blocked {
+            return marks;
+        }
+        while let Some(q) = self.queue.front() {
+            if ch.send(q.kind, q.flags, q.xid, &q.body).is_err() {
+                self.full += 1;
+                self.blocked = true;
+                break;
+            }
+            let q = self.queue.pop_front().expect("a packet");
+            self.sent += 1;
+            marks.push(q.mark);
+        }
+        marks
+    }
+}
+
 /// Reads `len` bytes at `offset` of a window: a convenience for devices.
 pub fn read_bytes(w: &impl Memory, offset: usize, len: usize) -> Vec<u8> {
     let mut v = vec![0; len];

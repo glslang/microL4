@@ -1,0 +1,39 @@
+# term's half of M12's damage page on QEMU (docs/design.md, "term's damage
+# page" and "Root", test=damage, under "Keyboard and video (M12)"):
+# test=tui's flow, its keys sent over COM1 as tui.scenario sends them and
+# no screendump, with root playing synthvid. Root maps the damage page's
+# original in its own VSpace, gives term slot 6, a notification of its own
+# that its TCB is bound to, and starts term with rcx 1; term publishes each
+# frame's damage there and signals. While it waits on D for tui's report,
+# root takes the word at each signal: the first rectangle must be the whole
+# 1280x800 screen (pinned below, as tui's) and every later one inside it.
+# After the keys it prints how many rectangles it took, which depends on
+# when it took them, and the union of all but the first, which does not:
+# xtask's host test the_damage_scenario_expects_the_host_renders_union
+# replays tui's bytes through a term session on the host and requires the
+# union below to be the union of what that session published after its
+# first frame.
+cmdline: test=damage
+exit: success
+qemu_args: -vga std -global VGA.xres=1280 -global VGA.yres=800
+expect: root: cmdline "test=damage"
+expect: fb: 1280x800 BGR, stride 1280,
+expect: tui: 160x50 terminal
+expect: tui: frame 1 drawn: Overview, item 1
+send: \x144                        # Ctrl-T 4: focus term
+expect: [console] focus 4 (term)
+send: \e[B\e[B\r                   # Down, Down, Enter
+expect: tui: frame 4 drawn: Colours, item 3
+send: q
+expect: tui: quit after 4 keys
+expect: tui: read 8 bytes: \e[B\e[B\rq
+expect: term: stats:
+expect: , 0 ignored,
+expect: , 0 dropped
+expect: uart: stats:
+expect: ps2: stats:
+expect: damage:
+expect: rectangles; the first 0,0 to 1280,800; the rest's union 0,0 to 1280,800
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB
+forbid: TEST FAIL

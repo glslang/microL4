@@ -40,7 +40,7 @@ fn mints_for(first: OfferSpec) -> (Vec<u64>, Vec<String>, bool) {
     };
     let mut r = Rig::new(&m, cfg);
     r.start();
-    let up = r.bus.attached().is_some();
+    let up = r.bus.attached(Kind::Netvsc).is_some();
     (r.sys.mints.clone(), r.sys.lines.clone(), up)
 }
 
@@ -114,9 +114,10 @@ fn a_re_offer_after_a_rescind_mints_nothing() {
         posted,
         "vmbus posted after the rescind"
     );
-    assert!(r.bus.stopped());
+    assert!(r.bus.stopped(Kind::Netvsc));
     assert_eq!(
-        r.bus.request(Request::Attach, || panic!("saved")),
+        r.bus
+            .request(Request::Attach(Kind::Netvsc), |_| panic!("saved")),
         Answer::Refused(Refusal::Unavailable)
     );
 }
@@ -142,12 +143,12 @@ fn a_rescind_during_teardown_stops_vmbus_without_a_panic() {
     let mut r = Rig::new(&m, cfg);
     r.start();
     assert!(r.host.held() >= 1, "{:?}", r.kinds());
-    assert!(r.bus.stopped());
+    assert!(r.bus.stopped(Kind::Netvsc));
     r.host.rescind(NETVSC);
     r.run();
     r.host.resume();
     r.run();
-    assert!(r.bus.stopped());
+    assert!(r.bus.stopped(Kind::Netvsc));
     assert!(r.sys.mints.is_empty());
     assert_eq!(r.sys.revokes, 0);
     assert!(

@@ -74,15 +74,20 @@ fn brings_netvsc_s_channel_up_and_answers_attach() {
         montrig: 14,
         flags2: 0,
         vp_index: 0,
+        mmio: 0,
     };
-    assert_eq!(r.bus.attached(), Some(a));
+    assert_eq!(r.bus.attached(Kind::Netvsc), Some(a));
     assert_eq!(VmbusAttach::from_words(a.to_words()), Some(a));
     assert_eq!(
-        r.bus.request(Request::Attach, || panic!("not saved")),
-        Answer::Attach(a)
+        r.bus
+            .request(Request::Attach(Kind::Netvsc), |_| panic!("not saved")),
+        Answer::Attach(Kind::Netvsc, a)
     );
     // Again: netvsc may ask twice.
-    assert_eq!(r.bus.request(Request::Attach, || false), Answer::Attach(a));
+    assert_eq!(
+        r.bus.request(Request::Attach(Kind::Netvsc), |_| false),
+        Answer::Attach(Kind::Netvsc, a)
+    );
     assert_eq!(r.bus.release(), None);
 
     // Every message taken, the slot left empty, nothing queued.
@@ -104,18 +109,18 @@ fn the_stats_text() {
     assert_eq!(
         format!("{s}"),
         format!(
-            "version 4.0, 4 offers, netvsc channel 14, 10 messages, 0 events relayed, 0 stray events, {} Eoms, 0 post retries, 0 ignored messages",
+            "version 4.0, 4 offers, netvsc channel 14, no keyboard channel, no video channel, 10 messages, 0 events relayed, 0 stray events, {} Eoms, 0 post retries, 0 ignored messages",
             s.eoms
         )
     );
     // Through the reply's words, as root prints them.
-    let Answer::Stats(t) = r.bus.request(Request::Stats, || false) else {
+    let Answer::Stats(t) = r.bus.request(Request::Stats, |_| false) else {
         panic!()
     };
     assert_eq!(VmbusStats::from_words(t.to_words()), s);
     assert_eq!(
         format!("{}", VmbusStats::default()),
-        "version none, 0 offers, no netvsc channel, 0 messages, 0 events relayed, 0 stray events, 0 Eoms, 0 post retries, 0 ignored messages"
+        "version none, 0 offers, no netvsc channel, no keyboard channel, no video channel, 0 messages, 0 events relayed, 0 stray events, 0 Eoms, 0 post retries, 0 ignored messages"
     );
 }
 
@@ -143,7 +148,7 @@ fn contact_falls_back_from_4_0_to_3_0_and_2_4() {
             r.sys.lines[0],
             format!("vmbus: version {}", VmbusVersion(accepted))
         );
-        assert_eq!(r.bus.attached().unwrap().version, accepted);
+        assert_eq!(r.bus.attached(Kind::Netvsc).unwrap().version, accepted);
         assert_eq!(r.bus.stats().version, u64::from(accepted));
     }
 }
@@ -204,7 +209,7 @@ fn offers_in_any_order() {
             .map(|&i| offers[i])
             .find(|o| o.kind == hvmock::guid::NETVSC && o.subchannel == 0)
             .unwrap();
-        let a = r.bus.attached().unwrap();
+        let a = r.bus.attached(Kind::Netvsc).unwrap();
         assert_eq!(a.channel, first.channel, "{order:?}");
         assert_eq!(r.host.gpadl(H0).unwrap().channel, first.channel);
         assert_eq!(r.bus.offers().len(), 4);
@@ -223,7 +228,7 @@ fn attach_saved_before_the_open_is_answered_after_it() {
     // Before contact: saved.
     let mut saved = 0;
     assert_eq!(
-        r.bus.request(Request::Attach, || {
+        r.bus.request(Request::Attach(Kind::Netvsc), |_| {
             saved += 1;
             true
         }),
@@ -231,22 +236,26 @@ fn attach_saved_before_the_open_is_answered_after_it() {
     );
     // One saved at a time.
     assert_eq!(
-        r.bus.request(Request::Attach, || panic!("already saved")),
+        r.bus
+            .request(Request::Attach(Kind::Netvsc), |_| panic!("already saved")),
         Answer::Refused(Refusal::Busy)
     );
     assert_eq!(r.bus.release(), None);
     r.bus.start(&mut r.host, &mut r.sys);
     // Answered once the channel is open, and only once.
     r.run();
-    let a = r.bus.attached().unwrap();
-    assert_eq!(r.bus.release(), Some(Answer::Attach(a)));
+    let a = r.bus.attached(Kind::Netvsc).unwrap();
+    assert_eq!(
+        r.bus.release(),
+        Some((Kind::Netvsc, Answer::Attach(Kind::Netvsc, a)))
+    );
     assert_eq!(r.bus.release(), None);
     assert_eq!(saved, 1);
     // A save CNode_SaveCaller refuses is Busy.
     let m2 = Machine::new();
     let mut r2 = Rig::new(&m2, Config::default());
     assert_eq!(
-        r2.bus.request(Request::Attach, || false),
+        r2.bus.request(Request::Attach(Kind::Netvsc), |_| false),
         Answer::Refused(Refusal::Busy)
     );
     assert_eq!(r2.bus.release(), None);
@@ -260,15 +269,22 @@ fn no_netvsc_offer_is_unavailable() {
         ..Config::default()
     };
     let mut r = Rig::new(&m, cfg);
-    assert_eq!(r.bus.request(Request::Attach, || true), Answer::Saved);
+    assert_eq!(
+        r.bus.request(Request::Attach(Kind::Netvsc), |_| true),
+        Answer::Saved
+    );
     r.start();
     r.honest();
     assert_eq!(r.lines().last(), Some(&"vmbus: no netvsc offer"));
     assert_eq!(r.kinds(), [w::CONNECT, w::CHREQUEST]);
-    assert!(r.bus.stopped());
-    assert_eq!(r.bus.release(), Some(Answer::Refused(Refusal::Unavailable)));
+    assert!(r.bus.stopped(Kind::Netvsc));
     assert_eq!(
-        r.bus.request(Request::Attach, || panic!("not saved")),
+        r.bus.release(),
+        Some((Kind::Netvsc, Answer::Refused(Refusal::Unavailable)))
+    );
+    assert_eq!(
+        r.bus
+            .request(Request::Attach(Kind::Netvsc), |_| panic!("not saved")),
         Answer::Refused(Refusal::Unavailable)
     );
     assert!(r.sys.mints.is_empty());
@@ -281,7 +297,7 @@ fn no_netvsc_offer_is_unavailable() {
     };
     let mut r = Rig::new(&m, cfg);
     r.start();
-    assert!(r.bus.stopped());
+    assert!(r.bus.stopped(Kind::Netvsc));
 }
 
 /// A refusal at each step tears down what came before it, in FreeBSD's
@@ -316,7 +332,10 @@ fn a_refused_step_tears_down_what_came_before_it() {
             ..Config::default()
         };
         let mut r = Rig::new(&m, cfg);
-        assert_eq!(r.bus.request(Request::Attach, || true), Answer::Saved);
+        assert_eq!(
+            r.bus.request(Request::Attach(Kind::Netvsc), |_| true),
+            Answer::Saved
+        );
         r.start();
         r.honest();
         let status = if open_status != 0 {
@@ -352,8 +371,11 @@ fn a_refused_step_tears_down_what_came_before_it() {
             _ => &[H0 + 1, H0],
         };
         assert_eq!(disconns, expect, "{step}");
-        assert!(r.bus.stopped());
-        assert_eq!(r.bus.release(), Some(Answer::Refused(Refusal::Unavailable)));
+        assert!(r.bus.stopped(Kind::Netvsc));
+        assert_eq!(
+            r.bus.release(),
+            Some((Kind::Netvsc, Answer::Refused(Refusal::Unavailable)))
+        );
         assert!(r.sys.mints.is_empty());
         // No more relaying.
         r.host.signal_guest(NETVSC);
@@ -378,7 +400,7 @@ fn a_teardown_waits_for_each_answer() {
     let disconn = |r: &Rig<'_>| r.kinds().iter().filter(|&&k| k == w::GPADL_DISCONN).count();
     assert_eq!(*r.kinds().last().unwrap(), w::GPADL_DISCONN);
     assert_eq!(disconn(&r), 1);
-    assert!(r.bus.stopped());
+    assert!(r.bus.stopped(Kind::Netvsc));
     // Another GPADL's answer: ignored, still waiting.
     r.host.inject(&hvmock::wire::gpadl_disconnresp(H0 + 7));
     r.run();
@@ -403,7 +425,7 @@ fn a_rescind_of_netvsc_s_channel_revokes_its_capability() {
     let m = Machine::new();
     let mut r = Rig::new(&m, Config::default());
     r.start();
-    assert!(r.bus.attached().is_some());
+    assert!(r.bus.attached(Kind::Netvsc).is_some());
     r.host.signal_guest(NETVSC);
     r.run();
     assert_eq!(r.sys.signals, 1);
@@ -414,9 +436,9 @@ fn a_rescind_of_netvsc_s_channel_revokes_its_capability() {
         r.lines().last(),
         Some(&"vmbus: netvsc channel 14 rescinded")
     );
-    assert!(r.bus.stopped());
+    assert!(r.bus.stopped(Kind::Netvsc));
     assert_eq!(
-        r.bus.request(Request::Attach, || panic!()),
+        r.bus.request(Request::Attach(Kind::Netvsc), |_| panic!()),
         Answer::Refused(Refusal::Unavailable)
     );
     let s = r.bus.stats();
@@ -446,15 +468,21 @@ fn a_rescind_during_setup_stops_it() {
         ..Config::default()
     };
     let mut r = Rig::new(&m, cfg);
-    assert_eq!(r.bus.request(Request::Attach, || true), Answer::Saved);
+    assert_eq!(
+        r.bus.request(Request::Attach(Kind::Netvsc), |_| true),
+        Answer::Saved
+    );
     r.start();
     assert_eq!(r.host.held(), 1);
-    assert!(!r.bus.stopped() && r.bus.attached().is_none());
+    assert!(!r.bus.stopped(Kind::Netvsc) && r.bus.attached(Kind::Netvsc).is_none());
     assert_eq!(r.bus.release(), None);
     r.host.rescind(NETVSC);
     r.run();
-    assert!(r.bus.stopped());
-    assert_eq!(r.bus.release(), Some(Answer::Refused(Refusal::Unavailable)));
+    assert!(r.bus.stopped(Kind::Netvsc));
+    assert_eq!(
+        r.bus.release(),
+        Some((Kind::Netvsc, Answer::Refused(Refusal::Unavailable)))
+    );
     // The late answer is ignored, and nothing more is posted.
     let posted = r.host.posts().len();
     r.host.resume();
@@ -554,7 +582,7 @@ fn a_message_waiting_at_start_is_taken() {
     r.start();
     r.honest();
     assert_eq!(r.bus.stats().ignored, 1);
-    assert!(r.bus.attached().is_some());
+    assert!(r.bus.attached(Kind::Netvsc).is_some());
 }
 
 /// FreeBSD's waits between its 20 posts: 1 ms, doubling while under 2 s.
@@ -575,7 +603,7 @@ fn posts_are_retried_while_the_buffers_are_full() {
     assert_eq!(r.bus.stats().retries, 19);
     assert_eq!(r.sys.back_offs, BACK_OFFS);
     assert_eq!(r.host.busy(), 19);
-    assert!(r.bus.attached().is_some());
+    assert!(r.bus.attached(Kind::Netvsc).is_some());
 }
 
 #[test]
@@ -663,7 +691,7 @@ fn a_post_failing_with_any_status_is_retried() {
     r.honest();
     assert_eq!(r.bus.stats().retries, 3);
     assert_eq!(r.sys.back_offs, [1, 2, 4]);
-    assert!(r.bus.attached().is_some());
+    assert!(r.bus.attached(Kind::Netvsc).is_some());
 }
 
 #[test]
@@ -676,7 +704,7 @@ fn chopen_names_the_vp_index() {
     let mut r = Rig::new(&m, cfg);
     r.start();
     r.honest();
-    assert_eq!(r.bus.attached().unwrap().vp_index, 3);
+    assert_eq!(r.bus.attached(Kind::Netvsc).unwrap().vp_index, 3);
     assert_eq!(r.host.channel(NETVSC).unwrap().open.unwrap().vp, 3);
 }
 

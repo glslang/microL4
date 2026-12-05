@@ -1,7 +1,7 @@
 # Hyper-V checks
 
 Cloud sessions cannot run Hyper-V, so these scripts run on your Windows host.
-At the end of M0, M3, M5, M8 and M9, boot the VHDX that CI built and paste the
+At the end of M0, M3, M5 and M8 to M12, boot the VHDX that CI built and paste the
 COM1 log into the milestone's PR. A session that finds a failing Hyper-V log in
 a PR treats it like a failing test.
 
@@ -158,7 +158,8 @@ typed into COM1 once the `expect:` lines above it have matched (`\x14` is
 Ctrl-T, `\e` ESC, `\r` Enter), and no line may contain a `forbid:` text.
 At each `screendump:` the script saves the VM's screen, through Hyper-V's
 `Msvm_VirtualSystemManagementService.GetVirtualSystemThumbnailImage` at
-1024x768, as `l4-<name>.png` beside the log, and the bytes the API
+the size of the last `fb: <w>x<h>` line COM1 has shown, 1024x768 here
+(and before any `fb:` line), as `l4-<name>.png` beside the log, and the bytes the API
 returned as `l4-<name>.rgb565`. Its documentation says only that they are
 "raw RGB 565"; the script reads them as Windows' 16-bit RGB 565 bitmaps
 are laid out (two bytes a pixel, little-endian, red in the top five bits,
@@ -510,6 +511,69 @@ handled then.
 | `m11-smp-stall` | the `ok` lines | `Stall` against a thread running on another virtual processor |
 | `m11-smp-fpu` | the two `ok` lines | each thread's x87, SSE and FS/GS state follows it between virtual processors |
 
+## At the M12 check
+
+CI builds `microl4-vhdx-m12-check`, three VHDXs on the selftest kernel,
+each in a folder named after it: `tui\disk.vhdx` boots `test=tui` at the
+GOP's mode, `tui-1280\disk.vhdx` boots `test=tui video=1280x800`, which
+root asks synthvid to set, and `keys\disk.vhdx` boots `test=keys`. Beside
+them are the three scenarios the script follows (copies of this folder's
+`m12-*.scenario`), `L4Keys.psd1`, the key table their `keys:` lines type
+from, `golden\tui-*.png`, the 1024x768 screens (this folder's, as at the
+M8 check), and `golden-1280\tui-*.png`, the 1280x800 ones
+(`tests/qemu/golden/`'s), both drawn on the host by xtask from the same
+bytes `tui` sends.
+
+```powershell
+gh run download --repo glslang/microL4 --name microl4-vhdx-m12-check --dir m12-check <run-id>
+
+.\Test-L4Vhdx.ps1 -VhdxPath .\m12-check\tui\disk.vhdx -Scenario .\m12-check\m12-tui.scenario `
+    -KeyTable .\m12-check\L4Keys.psd1 -TimeoutSeconds 120 -LogPath m12-tui.log
+.\Test-L4Vhdx.ps1 -VhdxPath .\m12-check\tui-1280\disk.vhdx -Scenario .\m12-check\m12-tui-1280.scenario `
+    -KeyTable .\m12-check\L4Keys.psd1 -TimeoutSeconds 120 -LogPath m12-tui-1280.log
+.\Test-L4Vhdx.ps1 -VhdxPath .\m12-check\keys\disk.vhdx -Scenario .\m12-check\m12-keys.scenario `
+    -KeyTable .\m12-check\L4Keys.psd1 -TimeoutSeconds 120 -LogPath m12-keys.log
+```
+
+The M12 scenarios have no `send:`: nothing is typed into COM1's pipe.
+Instead, at a `keys:`, once every `expect:` above it has matched, the
+script types on the VM's synthetic keyboard, the `Msvm_Keyboard` of its
+`Msvm_ComputerSystem`. Each word of a `keys:` is a key, its names joined
+by `-` (`ctrl-t`, `shift_r-q`, `ret`), as `L4Keys.psd1` lists them: one
+`TypeScancodes` call a key, with its names' make scancodes in order, then
+their break scancodes in reverse, prefixes included. A `type: <text>`, a
+step only Hyper-V has, types printable ASCII through `TypeText`. Both act
+as a `send:` does: the `expect:` lines after them match from the next
+line. Before the first, the script logs
+`l4: Msvm_Keyboard.UnicodeSupported = <True or False>`, and after each a
+`l4: keys <keys>` or `l4: typed <text>` line; a call that fails fails the
+run, which goes on to the end. `L4Keys.psd1` is generated from xtask's
+table, which QEMU's `keys:` types too (`xtask/src/keys.rs`); do not edit
+it. Each `screendump:` takes the thumbnail at the size of the last
+`fb: <w>x<h>` line COM1 has shown (1024x768 before one): `m12-tui`'s at
+1024x768, `m12-tui-1280`'s at 1280x800, saved as `l4-tui-1280-<moment>.png`
+so both runs' screens can share a folder.
+
+Paste the three logs into the PR and attach the six screens. `m12-tui`'s
+`l4-tui-*.png` must match `m12-check\golden\tui-*.png`, and
+`m12-tui-1280`'s `l4-tui-1280-*.png` must match
+`m12-check\golden-1280\tui-*.png`, each reduced to RGB 565, as at the M8
+check. 1280x800 needs a GOP framebuffer of at least 4000 KiB (1280 × 800
+× 4 bytes; root's `fb:` line gives its size). If 1280x800 is not among
+the host's modes, `m12-tui-1280` stops at synthvid's line, which names
+the modes the host lists: say so in the PR; picking another mode, with
+goldens the host render draws at that size, is a change in this repo.
+
+| Run | The log must show | It settles |
+| --- | --- | --- |
+| `m12-tui` | `vmbus: keyboard channel <id> open` and `video channel <id> open`; `synthvid: version 3.5, <n> modes, the host's default <w>x<h>`; `synthvid: mode 1024x768, pitch 4096, VRAM at 0xf8000000`; `fb: 1024x768 BGR, stride 1024,`; tui's frames after the keys; `tui: read 8 bytes: \e[B\e[B\rq`; uart's `0 bytes received`; `hvkbd: stats:` and `synthvid: stats:`; `TEST PASS`. The three thumbnails must match `golden\tui-*.png` at RGB 565 | the synthetic keyboard end to end; synthvid's handshake; the VRAM at the GOP framebuffer, and the host showing it through synthvid at the firmware's mode; whether dirt was asked for (synthvid's `Stats`) |
+| `m12-tui-1280` | `synthvid: mode 1280x800, pitch 5120,`; `fb: 1280x800 BGR, stride 1280,`; `tui: 160x50 terminal`; as above. The thumbnails, taken at 1280x800, must match `golden-1280\tui-*.png`, the host render at 1280x800 | a mode set through synthvid, and the screen redrawn at it |
+| `m12-keys` | `l4: Msvm_Keyboard.UnicodeSupported = ...`; the same `keys: read` transcript as QEMU's `keys` scenario, typed through `TypeScancodes`, with `Hi!` from the `type:` step's `TypeText` before the Ctrl-D; `hvkbd: stats:` with `188 bytes typed` and its keystroke and unicode-unit counts; `TEST PASS` | the scancode path and the keymap on the real keyboard; whether `TypeText` arrives as scancodes or as unicode keystrokes (`hvkbd`'s `Stats`) |
+
+The `keys:` and `type:` code was written without a Windows host to run
+it. If the script itself fails, paste its error into the PR with the
+log, which is written all the same.
+
 ## Optional: the M4 check
 
 The M4 self-test still runs on Hyper-V, though CI no longer uploads its
@@ -560,7 +624,7 @@ tables.
 | `New-L4Vm.ps1` | creates the VM, once |
 | `Set-L4Vhdx.ps1` | turns the VM off and swaps in a new VHDX |
 | `Read-L4Com1.ps1` | reads COM1 from the named pipe until a marker line; with `-Raw <file>` (M9), copies the pipe's bytes into the file as they come, off the script's thread, and reads the lines from it |
-| `Test-L4Vhdx.ps1` | all of the above, plus the pass or fail verdict; with `-Scenario`, follows a scenario file, typing into COM1 and saving the screen (M8), and at a `udp_echo:` running `Send-L4Udp.ps1` (M9); `-Raw` as `Read-L4Com1.ps1`'s; a scenario's `smp:`, or `-ProcessorCount`, sets the VM's virtual processors before the boot (M11) |
+| `Test-L4Vhdx.ps1` | all of the above, plus the pass or fail verdict; with `-Scenario`, follows a scenario file, typing into COM1 and saving the screen (M8), and at a `udp_echo:` running `Send-L4Udp.ps1` (M9); `-Raw` as `Read-L4Com1.ps1`'s; a scenario's `smp:`, or `-ProcessorCount`, sets the VM's virtual processors before the boot (M11); a `keys:` types keys on the VM's keyboard through `Msvm_Keyboard.TypeScancodes`, from `-KeyTable`, a `type:` text through `TypeText`, and each `screendump:` is taken at the last `fb:` line's size (M12) |
 | `New-L4Switch.ps1` | (M9) once: the internal switch `l4-net` with the host at `192.168.77.1/24`, or `-Subnet`'s first address, and the VM's adapter on it |
 | `Send-L4Udp.ps1` | (M9) pings the guest and has it echo UDP datagrams, as xtask's `udp_echo:` does |
 | `Set-L4Cmdline.ps1` | (M9) writes another kernel command line into a VHDX, for a host whose network overlaps `192.168.77.0/24` |
@@ -568,6 +632,8 @@ tables.
 | `m9-release-burst1.scenario`, `m9-release-burst15.scenario` | the M9 check's COM1 runs, with `uart`'s burst capped at 1 and at 15 and root's flood |
 | `m9-net.scenario`, `m9-net-mnf.scenario` | the M9 check's network runs, M9's done-when on Hyper-V, with `netvsc` signalling the host by `SignalEvent` and through the monitor page |
 | `m11-smp.scenario` | (M11) the four-processor check: `test=smp` starts every virtual processor; its `smp: 4` sets the VM's processors before the boot |
+| `m12-tui.scenario`, `m12-tui-1280.scenario`, `m12-keys.scenario` | (M12) the M12 check's runs: `tui` on the synthetic keyboard and synthvid, at the GOP's mode and at 1280x800, and the keymap's transcript, with a `type:` |
+| `L4Keys.psd1` | (M12) the key names a `keys:` may use, each with its set-1 make and break scancodes; generated by xtask's `the_hyperv_key_table_is_xtasks` from `xtask/src/keys.rs`, the table QEMU's `keys:` types from, so do not edit it |
 
 To watch COM1 by hand instead, start the VM and run `.\Read-L4Com1.ps1`, or
 connect PuTTY to the serial line `\\.\pipe\l4-com1`.
