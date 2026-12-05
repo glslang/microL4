@@ -364,6 +364,38 @@ fn shift_tab_is_a_back_tab() {
     );
 }
 
+/// A held lock key repeats its make, as the keyboard's typematic repeat
+/// does; only the first make toggles, and the next press after its break
+/// toggles again (the spec check's finding 10).
+#[test]
+fn a_held_lock_key_toggles_once() {
+    let mut k = Keymap::new();
+    for _ in 0..5 {
+        assert!(k.feed(0x3A).is_empty());
+    }
+    assert!(k.caps_lock());
+    k.feed(0xBA);
+    assert!(k.caps_lock());
+    k.feed(0x3A);
+    k.feed(0x3A);
+    k.feed(0xBA);
+    assert!(!k.caps_lock());
+    for _ in 0..4 {
+        k.feed(0x45);
+    }
+    assert!(!k.num_lock());
+    k.feed(0xC5);
+    k.feed(0x45);
+    assert!(k.num_lock());
+    k.feed(0xC5);
+    // Caps Lock held across Num Lock's press: each keeps its own state.
+    k.feed(0x3A);
+    k.feed(0x45);
+    k.feed(0x3A);
+    k.feed(0xC5);
+    assert!(k.caps_lock() && !k.num_lock());
+}
+
 #[test]
 fn num_lock_off_makes_the_keypad_navigate() {
     let mut k = Keymap::new();

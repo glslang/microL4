@@ -9030,7 +9030,7 @@ These are console's clients and sit below it (150), as
 (145), whose clients they are. `synthvid` sits above term (125), so it
 turns a frame's damage into a dirty rectangle as soon as term signals,
 before term takes its next request. The keyboard is console client 7 on
-both platforms, and only `Type` from it is taken ([`console`'s typed
+both platforms, and `Type` is taken only from it ([`console`'s typed
 input](#consoles-typed-input)). On Hyper-V, `test=net` runs no keyboard,
 and its netvsc keeps client 7.
 
@@ -9057,7 +9057,7 @@ as a word.
 | `vmbus` (changed) | the three channel frames' physical base, ORed with the channels to set up: bit 0 netvsc, bit 1 keyboard, bit 2 video | as in M9 | as in M9 | as in M9 |
 | `hvkbd` | the keyboard's channel frame's physical base | 0 | 0 | 0 |
 | `synthvid` | the framebuffer's physical base, BootInfo's | its size in bytes (bits 0 to 31) and the GOP's stride in pixels (bits 32 to 63) | the GOP's mode: width (bits 0 to 31) and height (32 to 63) | the mode asked for by `video=<w>x<h>`, the same way, or 0 for the GOP's |
-| `term` (changed) | as in M8 | as in M8 | as in M8 | 1 when the damage page is mapped and slot 6 holds NSV, else 0 |
+| `term` (changed) | as in M8 | as in M8 | as in M8 | 1 when the damage page is mapped and slot 6 holds NSV (in `test=damage`, root's notification), else 0 |
 | `ps2` | 0 | 0 | 0 | 0 |
 
 Each crate's `Start::to_words` and `from_words` are host-tested and
@@ -9120,7 +9120,9 @@ refuses an `rcx` above 1.
 
 `ps2` holds its IRQHandler as `uart` holds IRQ 4's, so that it can `Ack`.
 The two I/O ports are separate one-port ranges, so `ps2` cannot reach
-`0x61` to `0x63`, where port `0x61` is the PC's system control port. The
+`0x61` to `0x63`, where port `0x61` is the PC's system control port.
+Port `0x64` still lets it reset the machine and drive A20
+([Invariants](#invariants-24)). The
 drivers on Hyper-V hold no IRQHandler: root keeps SINT 2's, as in M9.
 No new thread holds a TCB, VSpace, untyped, paging or frame capability,
 or a notification with Read; none holds Grant. `vmbus`'s capability on
@@ -9151,10 +9153,13 @@ Root's capability keeps badge 2, for `Stats`. Both new GUIDs are now
 confirmed in FreeBSD (`hv_kbdc.c`) and Linux (`include/linux/hyperv.h`);
 M9 named them from memory. Every kind's ring is pages 0 to 31 of its own
 frame, 16 pages each way (`vmbus::layout::RING` and `OUTBOUND_PAGES`, as
-in M9). FreeBSD's keyboard uses 10 pages each way, and Linux's video
-driver uses 256 KiB. The host's messages on both channels are under 512
-bytes, and ours on the video channel are under 100, so 60 KiB of data
-each way leaves room for more than a hundred of either. Frame `k` is
+in M9). FreeBSD's keyboard uses 10 pages each way
+(`HV_KBD_RINGBUFF_*_SZ`), as does Linux's (`VMBUS_RING_SIZE(36 KiB)`, 40
+KiB with the control page), and Linux's video driver uses
+`VMBUS_RING_SIZE(256 KiB)`, 260 KiB each way. The host's messages on both
+channels are under 512 bytes, and ours on the video channel are at most
+72, so 60 KiB of data each way leaves room for more than a hundred of
+either. Frame `k` is
 `rdi`'s base plus `k` × 2 MiB.
 
 **Set-up.** Once CHOFFER_DONE comes, `vmbus` sets up the kinds root asked
@@ -9181,15 +9186,19 @@ so on.
 channel it is, from its CHOPEN until it stops, as a signal on that kind's
 notification slot. A bit set for no kind is counted as stray.
 
-**`Attach`'s reply.** It keeps M9's eight words. For the keyboard and
-video, MR3 and MR4, the buffers' GPADLs, are 0. MR8 is new: the offer's
-`chm_mmio_sz`, the MMIO space the host set aside for the device, in MiB
-(FreeBSD's name; Linux's `mmio_megabytes`). Linux sizes the video's VRAM
-from it. M9's decoder skipped it, and now `vmbus::offer` keeps it.
+**`Attach`'s reply.** It keeps M9's eight words and gains a ninth, so
+`VmbusAttach::WORDS` becomes 9. For the keyboard and video, MR3 and MR4,
+the buffers' GPADLs, are 0. MR8 is new: the offer's `chm_mmio_sz`, the
+MMIO space the host set aside for the device, in MiB (FreeBSD's name;
+Linux's `mmio_megabytes`), below 2^16. Linux sizes the video's VRAM from
+it. M9's decoder skipped it, and now `vmbus::offer` keeps it. netvsc's
+`attach_reply`, now `vmchan`'s, takes the nine words, so its tests and
+`hvmock`'s that build a reply change with it.
 
 **`Stats`.** `VmbusStats` gains MR9 and MR10, the keyboard's and the
 video's channel IDs (0 for none). Its text gains `, keyboard channel
-<id>, video channel <id>`.
+<id>, video channel <id>` after the netvsc channel's, each `no keyboard
+channel` or `no video channel` while 0, as netvsc's is.
 
 **Tests.** Every M9 vmbus test keeps its meaning with `rdi`'s channel
 bits set to netvsc alone. New host tests against `hvmock` cover:
@@ -9218,8 +9227,9 @@ rules as M9 wrote them ([`netvsc`](#netvsc), "Rings"):
 One thing is no longer a fixed constant: the longest packet a driver
 reads is the length of the buffer it passes `Inbound::next`, netvsc's
 M9 4,096 bytes, `hvkbd`'s 256 and `synthvid`'s 1,024. The longest packet
-any driver writes stays M9's 128 bytes (`MAX_WRITE`); `hvkbd`'s and
-`synthvid`'s are at most 64. netvsc's own `MAX_PACKET` and transaction
+any driver writes stays M9's 128 bytes (`MAX_WRITE`), trailer included;
+`hvkbd`'s is 32 and `synthvid`'s longest, SITUATION_UPDATE, is 72 (a
+16-byte header, its 43-byte body padded to 48, the trailer). netvsc's own `MAX_PACKET` and transaction
 IDs stay in `netvsc::ring`. Two other pieces move as well:
 
 - `attach_reply` and `AttachError`, which check `vmbus`'s reply;
@@ -9257,7 +9267,7 @@ from port `0x60`, and `hvkbd` those it makes from each keystroke
 | `47`-`53` | the keypad | with Num Lock on, `7 8 9 - 4 5 6 + 1 2 3 0 .`; off, the navigation keys' bytes for `47`, `48`, `49`, `4B`, `4D`, `4F`, `50`, `51`, `52`, `53`, nothing for `4C`, and `-` and `+` always |
 | `37`, `E0 35` | keypad `*`, keypad `/` | `*`, `/` |
 | `2A`, `36`, `1D`, `E0 1D`, `38`, `E0 38` | Shift, Ctrl and Alt, left and right | nothing; held until their release |
-| `3A`, `45` | Caps Lock, Num Lock | nothing; each make toggles its lock. Num Lock starts on and Caps Lock off |
+| `3A`, `45` | Caps Lock, Num Lock | nothing; a make toggles its lock only while the key is not already held, so typematic repeat does not toggle it again. Num Lock starts on and Caps Lock off |
 | `46`, `E0 5B`, `E0 5C`, `E0 5D`, `E0 37` | Scroll Lock, the Windows keys, Menu, Print Screen | nothing |
 | `E0 2A`, `E0 AA`, `E0 36`, `E0 B6` | the fake shifts some keyboards send around Print Screen and the navigation keys | ignored; the real shift state is unchanged |
 | `E1` and the next two bytes | Pause (`E1 1D 45`, `E1 9D C5`) | nothing |
@@ -9301,8 +9311,9 @@ sent, as neither FreeBSD nor Linux sends it.
 host-tested against `hvmock`'s keyboard, plus `hvkbd::run` on the target.
 
 **Messages.** Each is the body of an inband packet (type 6). The fields
-are little-endian. The layouts are FreeBSD's `hv_kbdc.h`, and Linux's
-match.
+are little-endian. The message types and layouts are FreeBSD's
+(`hv_kbdc.c`, with the flags and the keystroke in `hv_kbdc.h`), and
+Linux's match.
 
 | Type | Message | Direction | Layout | Size |
 | --- | --- | --- | --- | --- |
@@ -9317,8 +9328,8 @@ match.
    prints `hvkbd: no keyboard channel` and `hvkbd` then serves only
    `Stats`.
 2. It writes PROTOCOL_REQUEST with the completion-requested flag (1), as
-   both FreeBSD and Linux do, and signals the host if the ring's rule
-   asks.
+   both FreeBSD and Linux do, and transaction ID 1, and signals the host
+   if the ring's rule asks. It writes nothing else.
 3. It waits for PROTOCOL_RESPONSE. Accepted prints `hvkbd: protocol 1.0
    accepted`. Refused prints `hvkbd: the host refuses protocol 1.0
    (status <s>)`, and `hvkbd` stops reading the ring.
@@ -9333,14 +9344,15 @@ inbound ring.
 | inband PROTOCOL_RESPONSE, at least 8 bytes, while waiting for it | as above |
 | a second PROTOCOL_RESPONSE, a response under 8 bytes, any other type, or a packet under 4 bytes | dropped, counted |
 | completion (11) | dropped, counted apart: the host may complete the request it was asked to |
-| any other packet type, or one over 256 bytes (`HK_MAXIMUM_MESSAGE_SIZE`) | dropped, counted |
+| any other packet type, or one whose total, header and padding included (`vmchan`'s `Header::total`), is over 256 bytes | dropped, counted (`Read::Skipped`). Linux defines `HK_MAXIMUM_MESSAGE_SIZE` as 256 but does not use it; the host's messages are 12 bytes |
 
 A unicode keystroke carries one UTF-16 unit in its make code. FreeBSD
 says the host sends these when it types text ("Type clipboard text"), and
 drops them. Linux takes the unit as a scancode. `hvkbd` encodes it as
 UTF-8 on its make and ignores its break. A high surrogate waits for the
-low one that follows it. A lone low surrogate, or a high one followed by
-anything else, is dropped and counted. A unicode keystroke does not touch
+low one that follows it; its own break, and any break, may come between
+and is ignored. A lone low surrogate, or a high one followed by any other
+make, is dropped and counted. A unicode keystroke does not touch
 `keymap`'s state, so Shift held on the real keyboard does not change it.
 
 The bytes from one signal's packets go to console in one `Type`, split at
@@ -9359,8 +9371,8 @@ netvsc (R25). `hvkbd` notes it once and stops writing.
 `synthvid::Video`, host-tested against `hvmock`'s video, plus
 `synthvid::run` on the target.
 
-**Messages.** Each is the body of an inband packet, sent with flags 0 as
-Linux sends them. It starts with a pipe header, `u32` type (1, DATA) and
+**Messages.** Each is the body of an inband packet, sent with flags 0 and
+transaction ID 0 as Linux sends them. It starts with a pipe header, `u32` type (1, DATA) and
 `u32` size: the bytes after the pipe header. Then comes a synthvid
 header, `u32` type and `u32` size: the synthvid header and its payload.
 The payloads are packed, with no padding:
@@ -9404,28 +9416,49 @@ does:
 it did in M8. After a failed step 5 or 7 it may not, which is what the
 owner's check would show.
 
-Why the GOP framebuffer is the VRAM: Linux takes its VRAM from VMBus's
-MMIO space with framebuffer overlap allowed. Its allocator tries the
-firmware framebuffer's reserved range first, so on a Generation 2 VM the
-VRAM lands on the GOP framebuffer whenever it fits. This is a fact of
-`vmbus_allocate_mmio` and `vmbus_reserve_fb` in `drivers/hv/vmbus_drv.c`,
-from memory and to be confirmed by the spec check. term already draws
-there, so `synthvid` needs no new memory, no copy and no mapping. The
-mode's pixels keep the GOP's format, 32-bit B, G, R, unused, which is
-Linux's XRGB8888 in memory order.
+Some of these choices are `synthvid`'s own and stricter than Linux's.
+Linux carries on after a VRAM_LOCATION that fails and after a malformed
+resolution answer, where `synthvid` stops. Linux offers every mode up to
+the host's largest, where `synthvid` takes only a listed one.
+
+Why the GOP framebuffer is the VRAM: Linux takes its VRAM, `mmio_megabytes`
+MiB, from VMBus's MMIO space with framebuffer overlap allowed
+(`vmbus_allocate_mmio(..., fb_overlap_ok = true)`, aligned to 1 MiB). On
+a Generation 2 VM, `vmbus_reserve_fb` reserves the range from the firmware
+framebuffer's base, `min((4 GiB - base) / 2, 128 MiB)` long, 64 MiB at
+`0xF800_0000`, and the allocator tries that range first, from its base
+(`drivers/hv/vmbus_drv.c`, read by the spec check). So Linux's VRAM
+starts at the GOP framebuffer. Linux's may be longer than the GOP's 8
+MiB; `synthvid`'s is the GOP framebuffer alone, which is why step 4
+checks the mode against its size. term already draws there, so `synthvid`
+needs no new memory, no copy and no mapping. The mode's pixels keep the
+GOP's format, 32-bit B, G, R, unused, which is Linux's XRGB8888 in memory
+order.
 
 **Damage.** `FEATURE_CHANGE` sets whether the host wants dirty rectangles,
-as Linux keeps `dirt_needed`. It starts false, as Linux's does. When it
-turns true, `synthvid` hides the pointer again (Linux does too) and sends
-one DIRT of the whole mode, since the host has seen nothing before. Linux
-does not send that DIRT; it costs one message. A `DAMAGE` signal makes
-`synthvid` take term's rectangle ([term's damage page](#terms-damage-page))
-and merge it into its pending one. While the host wants dirt, the pending
-rectangle goes out as one DIRT as soon as the outbound ring has room.
-Without room, it asks for a signal with the pending send size, as netvsc
-does. While the host does not want dirt, the pending rectangle is
-dropped. A rectangle outside the mode, or empty, is counted and dropped.
-The other FEATURE_CHANGE fields are ignored, as Linux ignores them.
+as Linux keeps `dirt_needed`. It starts false, as Linux's does. Linux
+takes a FEATURE_CHANGE whenever it comes, and so does `synthvid`, from
+the moment the version is accepted, whatever step it waits in: it
+records the flag and waits on. Every FEATURE_CHANGE with dirt needed, not
+only one that turns it true, makes `synthvid` hide the pointer again and
+send one DIRT of the whole mode. Linux hides the pointer on every such
+message, as its comment says, because the host forgets it when the VM
+Connection window is closed and reopened, and a reopened window needs
+the whole screen too. Linux does not send that DIRT; it costs one
+message. Before step 7 there is no mode to hide the pointer on or to
+send, so both wait: step 7, once the SITUATION_UPDATE is written, sends
+them at once if dirt is needed by then.
+
+A `DAMAGE` signal makes `synthvid` take term's word
+([term's damage page](#terms-damage-page)). A word of 0 is nothing, taken
+between term's two swaps or after signals that merged; it is neither a
+rectangle nor refused. Any other word is merged into the pending
+rectangle. While the host wants dirt, the pending rectangle goes out as
+one DIRT as soon as the outbound ring has room. Without room, it asks
+for a signal with the pending send size, as netvsc does. While the host
+does not want dirt, the pending rectangle is dropped. A non-empty
+rectangle outside the mode is counted as refused and dropped. The other
+FEATURE_CHANGE fields are ignored, as Linux ignores them.
 
 | `synthvid` label | Request | Reply |
 | --- | --- | --- |
@@ -9433,9 +9466,15 @@ The other FEATURE_CHANGE fields are ignored, as Linux ignores them.
 | `0x1A1` | `Stats` | `libsys::proto::SynthvidStats`: the version, the modes, the mode set, signals, packets, damage signals, rectangles merged, rectangles refused, DIRTs sent, full-screen DIRTs, dirt needed (0 or 1), feature changes, dropped packets |
 
 The checks on a received packet are the keyboard's, with 1,024 bytes as
-the longest. A pipe type other than DATA, a synthvid size that does not
-match the packet, an answer no step waits for, or a known type shorter
-than its payload is dropped and counted. A host that never answers leaves
+the longest. An inband packet's body is its total less its header, so it
+includes the padding to 8 bytes: VERSION_RESPONSE's 22 bytes arrive as
+24. So `synthvid` checks what Linux checks and no more: the pipe type is
+DATA, and the body holds the two headers, 16 bytes, and the type's
+payload. Neither header's size is compared with the packet. A pipe type
+other than DATA, a body too short for its type, a type `synthvid` does
+not take, or an answer no step waits for is dropped and counted.
+FEATURE_CHANGE is never an answer, so it is taken at any step after the
+version. A host that never answers leaves
 `synthvid` waiting and root waiting in `Mode`, and the scenario's 60
 seconds end the run. That matches M9's `vmbus`, which has no timer either.
 
@@ -9450,7 +9489,8 @@ pixels, with `x1` in bits 0 to 15, `y1` in 16 to 31, `x2` in 32 to 47 and
   of 0. It merges the frame's damage into what it took and writes the
   union back with a second swap, then signals slot 6. term is the only
   writer of anything but 0, so the second swap always finds 0, and term
-  ignores what it finds.
+  ignores what it finds. A frame that drew nothing publishes nothing and
+  signals nothing, so every word term writes is non-zero.
 - **`synthvid`** takes the word with a swap of 0 on each `DAMAGE` signal.
 
 So a rectangle is either still in the word or already taken, and none is
@@ -9466,8 +9506,10 @@ A frame's damage is the bounding box of the cells it drew,
 frame, whose `Renderer::new` filled it. Margins included, that is width ×
 height. `term::render::Damage` is host-tested: a proptest draws random
 streams and checks that every pixel that changed lies inside the frame's
-rectangle. With `rcx` 0, as on QEMU and with `video=gop`, term skips all
-of this.
+rectangle. With `rcx` 0 term skips all of this: on QEMU but in
+`test=damage`, where root plays `synthvid` and slot 6 holds a
+notification of root's ([Root](#root)), and on Hyper-V with `video=gop`
+or without video.
 
 ### `console`'s typed input
 
@@ -9510,14 +9552,16 @@ does the following:
    QEMU's keyboard starts in set 2, so translation gives set 1. No
    self-test (`0xAA`) is run, since some controllers reset the
    configuration after it.
-2. **The loop**: wait on NP. On each signal, read port `0x60` while the
-   status says the output buffer is full. A byte with status bit 5 set
-   (from the mouse port, which stays disabled) is dropped and counted.
-   Every other byte goes to `keymap`, and the bytes it gives go to
-   console in one `Type`. Then `Ack` the handler. IRQ 1 is ISA edge,
-   active high, as uart's IRQ 4 is, and root fails the test otherwise.
-   Reading until the buffer is empty before the `Ack` follows uart's
-   rule for an edge pin ([The loop](#the-loop)).
+2. **The loop**: wait on NP. On each signal, `Ack` the handler first,
+   then read port `0x60` while the status says the output buffer is
+   full. A byte with status bit 5 set (from the mouse port, which stays
+   disabled) is dropped and counted. Every other byte goes to `keymap`,
+   and the bytes it gives go to console in one `Type`. IRQ 1 is ISA
+   edge, active high, as uart's IRQ 4 is, and root fails the test
+   otherwise. Acking before the reads is uart's rule for an edge pin
+   ([The loop](#the-loop)): wait, `Ack`, service. A byte that arrives
+   while `ps2` reads raises a new edge on an unmasked pin, so its signal
+   is never lost, at worst taken with the buffer already empty.
 
 | `ps2` label | Request | Reply |
 | --- | --- | --- |
@@ -9546,10 +9590,12 @@ before the framebuffer's checks:
    - `gop`: the keyboard alone, and term on the GOP framebuffer as in M8,
      with no damage page;
    - `<w>x<h>`: both, asking for that mode. Root first requires `w` and
-     `h` to be decimal, `w` from 8 to 1,920 and a multiple of 8, `h` from
-     16 to 1,200 and a multiple of 16, and `w × h × 4` to fit the
-     framebuffer. Each side is then a whole number of term's cells, and
-     the screen fits term's 240 × 75;
+     `h` to be decimal, `w` from 640 to 1,920 and a multiple of 8, `h`
+     from 384 to 1,200 and a multiple of 16, and `w × h × 4` to fit the
+     framebuffer. The minimums are `fb::Geometry::check`'s, which would
+     refuse a smaller mode only after `synthvid` had set it. Each side is
+     then a whole number of term's cells, and the screen fits term's 240
+     × 75;
    - no word: both, at the GOP's mode.
 
    Any other value fails the test (`servers: video="<v>": not gop or
@@ -9582,16 +9628,23 @@ The priorities line gains the new threads at its end (`; ps2 140, 140` on
 QEMU, `; hvkbd 140, 140; synthvid 135, 135` on Hyper-V with video), so
 M8's `expect:` lines, which end before it, still match. After term's
 `Stats`, `test=tui` prints uart's `Stats` line (`uart: stats: ..., <n>
-bytes received, ...`) and, when a keyboard runs, its `Stats` line. This
-lets the keyboard scenarios require that nothing came over COM1.
+bytes received, ...`), then, when a keyboard runs, its `Stats` line, and,
+when `synthvid` set a mode, `synthvid`'s (`synthvid: stats: ...`, which
+says whether the host asked for dirt). This lets the keyboard scenarios
+require that nothing came over COM1, and the owner's check read what the
+host did.
 
 **`test=keys`.** Root starts `uart`, `console` (keyboard client 7) and the
-keyboard driver, but no term. It holds console's raw client 4 itself, and
+keyboard driver, but no term, so on Hyper-V no `synthvid` either: `vmbus`
+sets up the keyboard's kind alone, whatever `video=` says, and the screen
+stays the firmware's. Root holds console's raw client 4 itself, and
 notification NT as its own. It prints `keys: type; Ctrl-D ends`, then on
 each `KEYS` signal calls `ReadRaw` and appends the bytes. When the bytes
 end in `0x04` (Ctrl-D), it prints `keys: read <n> bytes: <the bytes,
-escaped as tui's report is>` and `TEST PASS`. The harness focuses client
-4 first with Ctrl-T 4, typed on the keyboard like every other key.
+escaped as tui's report is>`, then the keyboard driver's `Stats` line
+(on Hyper-V, how many unicode units came, which settles how `TypeText`
+arrives), and `TEST PASS`. The harness focuses client 4 first with
+Ctrl-T 4, typed on the keyboard like every other key.
 
 **`test=damage`** (QEMU) checks term's half of the damage page, which
 otherwise runs only beside `synthvid` on Hyper-V. It runs `test=tui`'s
@@ -9602,7 +9655,8 @@ While it waits on D for tui's report, root takes the word at each signal,
 as `synthvid` would. It requires the following:
 
 - the first rectangle is the whole screen, `0,0 to 1280,800`;
-- each later one is non-empty and inside the screen.
+- each later one is inside the screen. A take that finds 0 is nothing,
+  as for `synthvid`, and is not counted.
 
 After the keys and tui's report, it prints `damage: <n> rectangles; the
 first 0,0 to 1280,800; the rest's union <x1>,<y1> to <x2>,<y2>` and `TEST
@@ -9648,9 +9702,11 @@ facts above with their own codecs, and share no code with `hvkbd` or
   these: a SITUATION_UPDATE before the VRAM's ACK, a DIRT while dirt is
   not needed, a DIRT outside the mode, or any message before the
   version's acceptance. Its hostile switches are malformed resolution
-  responses (count 0, 65, index out of range, short), wrong sizes in
-  either header, a pipe type other than DATA, unasked answers, and a
-  host that stops answering.
+  responses (count 0, 65, index out of range, short), header sizes that
+  disagree with the packet (which `synthvid` ignores, as Linux does), a
+  body too short for its type, a pipe type other than DATA, unasked
+  answers, FEATURE_CHANGE at every step, and a host that stops
+  answering.
 
 End-to-end host tests run `vmbus` with each driver against the mock host,
 as M9's run netvsc with `net`:
@@ -9675,13 +9731,18 @@ typematic repeat. The PS/2 keyboard's set-2 codes, translated by the
 i8042, reach `ps2` as set 1.
 
 xtask's `keys.rs` holds the names the scenarios may use. Each comes with
-its set-1 make code (and whether it is `E0`-prefixed), and, for every
-name, the bytes `keymap` gives for it alone and with Shift and Ctrl.
+its set-1 make and break byte sequences, prefixes included, as a PC
+keyboard sends them: `1E` and `9E` for `a`, `E0 48` and `E0 C8` for
+`up`. Pause has no break; its make is the whole `E1 1D 45 E1 9D C5`,
+which QEMU's keyboard also sends at once on the press. For every name
+the list also holds the bytes `keymap` gives for it alone and with Shift
+and Ctrl.
 xtask's host tests check that list against `keymap`
 (`the_key_names_type_what_the_keymap_says`). A second test writes the
 Hyper-V script's table, `tools/hyperv/L4Keys.psd1` (name to scancodes),
-from the same list and fails when the file differs
-(`the_hyperv_key_table_is_xtasks`; `MICROL4_BLESS=1` rewrites it). An
+from the same list, each name with its make and break sequences, and
+fails when the file differs (`the_hyperv_key_table_is_xtasks`;
+`MICROL4_BLESS=1` rewrites it). An
 unknown name fails the scenario's parse.
 
 ### Scenarios
@@ -9694,8 +9755,9 @@ unknown name fails the scenario's parse.
 | `tui`, `term_fault`, `tui_fault` | unchanged, with `ps2` running beside them; `tui`'s keys still come over COM1 |
 
 Every earlier scenario must still pass. On QEMU, `test=net` and
-`virtio_net` start no keyboard. On Hyper-V, nothing of `test=net`
-changes but `vmbus`'s words.
+`virtio_net` start no keyboard. On Hyper-V, `test=net` changes only in
+`vmbus`'s words and in root retyping three channel frames, of which
+netvsc's is the first.
 
 ### The M12 Hyper-V check
 
@@ -9709,9 +9771,10 @@ scenarios, both sets of goldens and `L4Keys.psd1`:
 `Test-L4Vhdx.ps1` gains `keys:`. It finds the VM's `Msvm_Keyboard`
 through its `Msvm_ComputerSystem` and types each key with `TypeScancodes`:
 
-- the makes in order, then the breaks in reverse;
-- `E0` before each byte of an extended key;
-- the codes from `L4Keys.psd1`.
+- each key's make sequences in order, then their break sequences in
+  reverse, prefixes included, as `L4Keys.psd1` lists them;
+- before the first key, the script logs `Msvm_Keyboard.UnicodeSupported`,
+  which bears on how `TypeText` arrives.
 
 At each `screendump:` it takes the thumbnail at the size of the last `fb:
 <w>x<h>` line in the log, not always 1024 × 768. The M12 scenarios have
@@ -9750,7 +9813,7 @@ parallel once steps 1 and 4 are in.
 
 | Part | Tests |
 | --- | --- |
-| `user/vmchan` | netvsc's ring tests, moved; the read and write limits as parameters |
+| `user/vmchan` | netvsc's ring test, moved; a ring looped back on itself (proptest), the read limit, broken indices and headers, the `Attach` reply |
 | `user/keymap` | the table, modifiers, prefixes, proptests, the key names |
 | `user/vmbus` | M9's tests with netvsc's bit; the kinds against `hvmock` |
 | `user/hvkbd` | against `hvmock::Keyboard`: the handshake, every packet rule, unicode, a full ring, end to end with `vmbus` |
@@ -9774,6 +9837,7 @@ parallel once steps 1 and 4 are in.
 | No damage rectangle is lost between term and `synthvid` | term the only writer of non-zero values; swaps; host tests with preemption |
 | term never waits for `synthvid` | term only signals and swaps; it holds no capability to SV |
 | A refused or missing video leaves the screen working | root falls back to the GOP's geometry with no `video=`; M8's path |
+| `ps2` reaches only the i8042 | its two one-port IOPorts, `0x60` and `0x64`. That is not confinement: the i8042's command port can pulse the reset line (`0xFE`, or any `0xF0` to `0xFF` with bit 0 clear) and drive A20 (`0xD1`'s output-port bits 0 and 1, `0xDD` and `0xDF`), and on QEMU A20 is wired to the processor. So `ps2` can reset or corrupt the machine, as any holder of port `0x64` could. It is trusted not to, as uart is with COM1; its commands are the fixed list above, and the red-team pass reviews them |
 
 ### Compared with seL4
 
@@ -9792,10 +9856,10 @@ way, as `net` and its drivers have done since M9.
   `hvkbd` handles either, and `m12-keys` shows which.
 - Whether Hyper-V's synthetic keyboard sends typematic repeats as
   repeated makes. `keymap` takes either.
-- Whether VRAM_LOCATION at the GOP framebuffer is what Linux's allocator
-  gives on the owner's host. The design rests on its reading of
-  `vmbus_allocate_mmio`, and `synthvid`'s line shows the address the host
-  took.
+- Whether the host takes VRAM_LOCATION at the GOP framebuffer on the
+  owner's machine. Linux's allocator starts its VRAM there (the spec
+  check read `vmbus_allocate_mmio` and `vmbus_reserve_fb`), and
+  `synthvid`'s line shows the address the host took.
 
 ## Open questions
 

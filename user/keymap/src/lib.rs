@@ -118,8 +118,15 @@ pub struct Keymap {
     held: u8,
     caps: bool,
     num: bool,
+    /// The lock keys held down: [`CAPS_KEY`] and [`NUM_KEY`].
+    locks_held: u8,
     unknown: u64,
 }
+
+/// Caps Lock's key, held, in [`Keymap`]'s `locks_held`.
+const CAPS_KEY: u8 = 1;
+/// Num Lock's.
+const NUM_KEY: u8 = 2;
 
 impl Default for Keymap {
     fn default() -> Keymap {
@@ -135,6 +142,7 @@ impl Keymap {
             held: 0,
             caps: false,
             num: true,
+            locks_held: 0,
             unknown: 0,
         }
     }
@@ -211,8 +219,28 @@ impl Keymap {
         Out::NONE
     }
 
+    /// A lock key's make or break: a make toggles its lock only while the
+    /// key is not already held, so the keyboard's typematic repeat of a
+    /// held Caps Lock does not toggle it again.
+    fn lock(&mut self, key: u8, make: bool) -> Out {
+        if make && self.locks_held & key == 0 {
+            match key {
+                CAPS_KEY => self.caps = !self.caps,
+                _ => self.num = !self.num,
+            }
+        }
+        if make {
+            self.locks_held |= key;
+        } else {
+            self.locks_held &= !key;
+        }
+        Out::NONE
+    }
+
     fn plain(&mut self, code: u8, make: bool) -> Out {
         match code {
+            0x3A => return self.lock(CAPS_KEY, make),
+            0x45 => return self.lock(NUM_KEY, make),
             0x2A => return self.hold(Modifier::LeftShift, make),
             0x36 => return self.hold(Modifier::RightShift, make),
             0x1D => return self.hold(Modifier::LeftCtrl, make),
@@ -223,14 +251,6 @@ impl Keymap {
             return Out::NONE;
         }
         let out = match code {
-            0x3A => {
-                self.caps = !self.caps;
-                Out::NONE
-            }
-            0x45 => {
-                self.num = !self.num;
-                Out::NONE
-            }
             0x46 => Out::NONE,
             0x01 => Out::one(ESC),
             0x0E => Out::one(0x7F),

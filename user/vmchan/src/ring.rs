@@ -50,7 +50,7 @@ pub const HEADER: usize = 16;
 pub const TRAILER: usize = 8;
 /// The longest packet, trailer included, any driver writes: netvsc's GPA
 /// packet naming one page, with its 40-byte NVS body (80 bytes), rounded
-/// up; `hvkbd`'s and `synthvid`'s are at most 64.
+/// up; `hvkbd`'s is 32 and `synthvid`'s at most 72 (SITUATION_UPDATE).
 pub const MAX_WRITE: usize = 128;
 
 /// The packet types (`VMBUS_CHANPKT_TYPE_*`).
