@@ -7045,7 +7045,7 @@ host-tested in `root::network`). With a Hypervisor capability in slot 12
 | 6 | SINT 2's handler bound to NB with `SINT`, before `vmbus` has anything |
 | 7 | `vmbus`'s CNode (VB with Read and Grant, slot 12's Hypervisor capability copied unrestricted, NH with `CHANNEL`, F with `VMBUS`, C with badge 6) and VSpace: root's slots 13 and 14 themselves, the SIM and SIEF frames, at `vmbus::layout::SIM` and `SIEF` (`SYNIC_FRAMES`), write-back |
 | 8 | `netvsc`'s CNode (NS with Read, VB with badge 1, NN with `FRAMES`, F with `NETVSC`, C with badge 7) and VSpace: the channel frame at `netvsc::layout::CHANNEL`, the queues' original, and with `netvsc.mnf=1` monitor page 2 and the event-flags page at `MNF` (`MNF_FRAMES`) |
-| 9 | the line `servers: Hyper-V: SINT 2 is IRQ <n>; channel frame <a>, monitor pages <m> and <m + 0x1000>, event flags <e>; netvsc signals the host with SignalEvent`, or `through monitor page 2 and the event flags (netvsc.mnf=1)` (`root::network::HyperVLine`): the pages `vmbus` will name to the host and which way `netvsc` rings it |
+| 9 | the line `servers: Hyper-V: SINT 2 is IRQ <n>; channel frame <a>, monitor pages <m> and <m + 0x1000>, event flags <e>; netvsc signals the host with SignalEvent`, or `through monitor page 2 and the event flags (netvsc.mnf=1)` (`root::network::HyperVLine`): the pages `vmbus` will name to the host and which way `netvsc` rings it. From M12 it names the three channel frames (`channel frames <a>, <a + 2 MiB> and <a + 4 MiB>`) and ends with each driver vmbus sets up ([Root](#root)) |
 | 10 | `net` (`servers::start_net`, shared with QEMU: its CNode with NH badged `FRAMES` as its driver's notification, the queues' copy, bound to NN), then `netvsc` (140, bound to NH), then `vmbus` (145, bound to NB), all below root, so none runs before root waits |
 
 Root then prints the Hyper-V `servers:` line (`servers: vmbus (priority
@@ -9599,7 +9599,10 @@ before the framebuffer's checks:
    - no word: both, at the GOP's mode.
 
    Any other value fails the test (`servers: video="<v>": not gop or
-   <w>x<h>`). On QEMU any `video=` fails the test (`servers: video= needs
+   <w>x<h>, w 640 to 1920 in steps of 8, h 384 to 1200 in steps of 16`),
+   and so does a mode in range that the framebuffer cannot hold
+   (`servers: video="<v>": the mode needs <n> bytes; the framebuffer has
+   <m>`). On QEMU any `video=` fails the test (`servers: video= needs
    Hyper-V`), as `netvsc.mnf` refuses a value it does not know.
 2. M9's steps, generalised:
    - the three channel frames in one `Untyped_Retype`, required to be
@@ -9611,12 +9614,18 @@ before the framebuffer's checks:
    - then the drivers started below root.
 
    `test=net` keeps its order with netvsc's bit alone. Root's Hyper-V
-   `servers:` line names the drivers it started.
+   `servers:` line names the drivers it started: `servers: Hyper-V: SINT
+   2 is IRQ <n>; channel frames <a>, <a + 2 MiB> and <a + 4 MiB>, monitor
+   pages ..., event flags <e>`, then for each kind in vmbus's order `;
+   netvsc signals the host with SignalEvent` (as in M9), `; hvkbd`, and
+   `; synthvid at the GOP's mode` or `; synthvid asking for <w>x<h>`.
 3. With video, root calls `synthvid`'s `Mode` and waits.
    - Its geometry replaces the GOP's in `check::framebuffer`'s fields
      before `fb::Plan::new`, so the `fb:` line, the H10 clear, term's
      window and term's arguments all follow the mode set. The base and
      size stay BootInfo's.
+   - Root prints `servers: synthvid set <w>x<h>, pitch <p>; term draws
+     at it`, and fails the test if a mode asked for is not the one set.
    - With `Unavailable`, a mode asked for fails the test (`servers:
      synthvid did not set <w>x<h>`). Otherwise root prints `servers:
      synthvid unavailable; term draws on the GOP framebuffer` and goes on
@@ -9628,11 +9637,11 @@ The priorities line gains the new threads at its end (`; ps2 140, 140` on
 QEMU, `; hvkbd 140, 140; synthvid 135, 135` on Hyper-V with video), so
 M8's `expect:` lines, which end before it, still match. After term's
 `Stats`, `test=tui` prints uart's `Stats` line (`uart: stats: ..., <n>
-bytes received, ...`), then, when a keyboard runs, its `Stats` line, and,
+bytes received, ...`), then, when a keyboard runs, its `Stats` line,
 when `synthvid` set a mode, `synthvid`'s (`synthvid: stats: ...`, which
-says whether the host asked for dirt). This lets the keyboard scenarios
-require that nothing came over COM1, and the owner's check read what the
-host did.
+says whether the host asked for dirt), and on Hyper-V `vmbus`'s. This
+lets the keyboard scenarios require that nothing came over COM1, and the
+owner's check read what the host did.
 
 **`test=keys`.** Root starts `uart`, `console` (keyboard client 7) and the
 keyboard driver, but no term, so on Hyper-V no `synthvid` either: `vmbus`
@@ -9658,9 +9667,18 @@ as `synthvid` would. It requires the following:
 - each later one is inside the screen. A take that finds 0 is nothing,
   as for `synthvid`, and is not counted.
 
-After the keys and tui's report, it prints `damage: <n> rectangles; the
-first 0,0 to 1280,800; the rest's union <x1>,<y1> to <x2>,<y2>` and `TEST
-PASS`. The scenario expects that union exactly. xtask's host test
+After the keys, tui's report and the `Stats` lines `test=tui` prints,
+root takes the word once more, for a frame drawn after the last signal
+it took, then prints `damage: <n> rectangles; the first 0,0 to 1280,800;
+the rest's union <x1>,<y1> to <x2>,<y2>` and `TEST PASS`, with no line to
+wait for, since nothing is screendumped. The scenario expects that union
+exactly; `<n>` it does not, since how frames merge in the page between
+takes is the scheduler's: while root is in a call to console, term may
+draw several frames, and a frame folded into the first take is not in
+the rest's union. tui's last frames leave the alternate buffer and
+redraw the whole screen, so that union does not depend on it. The first
+rectangle and the screen are the mode term draws at, so the test means
+the same at any size. xtask's host test
 `the_damage_scenario_expects_the_host_renders_union` replays tui's bytes
 through a term `Session` on the host, as the screendump goldens' render
 does, and requires the scenario's numbers to equal the union of the
