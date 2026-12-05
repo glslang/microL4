@@ -606,9 +606,11 @@ impl<M: Memory, D: Memory> Video<M, D> {
     }
 
     /// A message once the mode is set: without room, the host is asked
-    /// for a signal once there is, and the message waits for it.
+    /// for a signal once there is, and the message waits for it. Twice at
+    /// most, as netvsc writes: the second write follows a request for room
+    /// that found the host had already made it.
     fn send(&mut self, m: Out, host: &mut impl Signal) -> Wrote {
-        loop {
+        for _ in 0..2 {
             let out = outbound(&self.channel);
             let e = match self.out.write(&out, kind::INBAND, 0, 0, &[], m.as_bytes()) {
                 Ok(signal) => {
@@ -632,6 +634,10 @@ impl<M: Memory, D: Memory> Video<M, D> {
                 }
             }
         }
+        // The room was there and then was not: only a host that moved its
+        // read index back (docs/redteam/m12-synthvid-send-loop.md). Its
+        // next signal brings synthvid back.
+        Wrote::Wait
     }
 
     fn stop(&mut self, n: Note) {

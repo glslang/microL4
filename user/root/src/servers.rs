@@ -138,6 +138,10 @@ pub struct Servers {
     /// Notification NT's original, term's, which console's slot 5 signals
     /// with `KEYS`.
     pub nt: CPtr,
+    /// From M12, the client console takes `Type` from (its `rdi`): the
+    /// keyboard driver's, [`KEYBOARD_CLIENT`], or 0 for none. netvsc's
+    /// badge is the same number, so the two never run together.
+    pub keyboard: u64,
 }
 
 fn root_slot(n: CPtr) -> Slot {
@@ -407,6 +411,18 @@ pub fn start(
         slots_each,
         fault_ep,
         nt,
+        keyboard,
+    }
+}
+
+/// A keyboard driver's console badge, [`KEYBOARD_CLIENT`], must be the
+/// client console takes `Type` from, or its keys go nowhere.
+fn keyboard_named(s: &Servers) {
+    if s.keyboard != KEYBOARD_CLIENT {
+        fail!(
+            "servers: console takes Type from client {}, not the keyboard driver's {KEYBOARD_CLIENT}",
+            s.keyboard
+        );
     }
 }
 
@@ -846,6 +862,7 @@ pub fn start_ps2(
     let scratch = image
         .scratch()
         .unwrap_or_else(|| fail!("servers: no free page under the root task's page tables"));
+    keyboard_named(s);
     let data = issue(ipc, objects, ps2::DATA, ps2::DATA);
     let status = issue(ipc, objects, ps2::STATUS, ps2::STATUS);
     let ps = retype(ipc, objects, ObjectType::Endpoint, 0, 1);
@@ -1722,6 +1739,10 @@ fn prepare_netvsc(
     vb: CPtr,
     config: net::Config,
 ) -> Prepared<(CPtr, CPtr), Net> {
+    // netvsc's console badge would be the keyboard's, and could Type.
+    if s.keyboard == NETVSC_CLIENT {
+        fail!("servers: netvsc's console client {NETVSC_CLIENT} is console's keyboard client");
+    }
     let nic_start =
         netvsc_start(bus_start.frame(Kind::Netvsc), mnf).unwrap_or_else(|e| fail!("servers: {e}"));
     let ns = retype(ipc, objects, ObjectType::Endpoint, 0, 1);
@@ -1841,6 +1862,7 @@ fn prepare_hvkbd(
     base: u64,
     vb: CPtr,
 ) -> Prepared<KeyboardServer> {
+    keyboard_named(s);
     let start = hvkbd_start(base).unwrap_or_else(|e| fail!("servers: {e}"));
     let kb = retype(ipc, objects, ObjectType::Endpoint, 0, 1);
     let nk = retype(ipc, objects, ObjectType::Notification, 0, 1);

@@ -377,7 +377,15 @@ pub fn run(bi: &'static BootInfo) -> ! {
     let plan = Plan::new(servers::image(bi), bi.user_image_frames)
         .unwrap_or_else(|e| fail!("redteam: pages: the image's plan: {e:?}"));
     // Every server as test=tui and test=net start them.
-    let s = servers::start(bi, ipc, &mut objects, None, root::devices::KEYBOARD_CLIENT);
+    // From M12 on QEMU, ps2 runs as test=tui starts it, so console takes
+    // Type from client 7; on Hyper-V netvsc holds badge 7 and no keyboard
+    // runs (hvkbd would need a second vmbus beside test=net's).
+    let platform = servers::platform(bi);
+    let keyboard = match platform {
+        root::network::Platform::Qemu => root::devices::KEYBOARD_CLIENT,
+        root::network::Platform::HyperV => 0,
+    };
+    let s = servers::start(bi, ipc, &mut objects, None, keyboard);
     let me = libsys::console::Client::new(s.client, Some(ipc));
     if me.attach("root").is_err() {
         fail!("redteam: pages: root's Attach failed");
@@ -392,8 +400,6 @@ pub fn run(bi: &'static BootInfo) -> ! {
         .retype(ipc, ObjectType::Endpoint, 0, 1)
         .unwrap_or_else(|e| fail!("redteam: pages: retyping D: {e}"));
     servers::start_terminal(bi, ipc, &mut objects, &s, &fb_plan, &fbo, d, None);
-    let platform = servers::platform(bi);
-    // From M12 on QEMU, ps2 as test=tui starts it.
     if platform == root::network::Platform::Qemu {
         servers::start_ps2(bi, ipc, &mut objects, &s);
     }

@@ -9548,6 +9548,10 @@ does the following:
      (bit 4 clear) and the mouse's disabled (bit 5 set);
    - enable the keyboard port (`0xAE`);
    - send the keyboard `0xF4`, enable scanning, and require its `0xFA`.
+     A key pressed once the port is enabled (the firmware leaves
+     scanning on) can come before it, and is dropped, as a key pressed
+     before set-up is: up to 256 bytes, then set-up fails; `0xFE`,
+     `0xFC` or `0xFD` instead of the `0xFA` fails it at once.
 
    QEMU's keyboard starts in set 2, so translation gives set 1. No
    self-test (`0xAA`) is run, since some controllers reset the

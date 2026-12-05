@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::format;
 use std::string::String;
+use std::vec;
 use std::vec::Vec;
 
 use keymap::Keymap;
@@ -13,8 +14,8 @@ use libsys::proto::{Ps2Stats, Refusal, label};
 use proptest::prelude::*;
 
 use crate::{
-    ACK, Controller, ENABLE_SCANNING, Irq, POLLS, Ports, READS, SetupError, Step, TYPE_MAX, Typist,
-    command, config, request, setup, status,
+    ACK, Controller, ENABLE_SCANNING, Irq, KEYS_BEFORE_ACK, POLLS, Ports, READS, SetupError, Step,
+    TYPE_MAX, Typist, command, config, request, setup, status,
 };
 
 /// What the model saw, in order.
@@ -47,6 +48,9 @@ struct Model {
     mute: bool,
     /// The keyboard's answer to `0xF4`.
     answer: u8,
+    /// Set-1 bytes of keys pressed once the keyboard port is enabled,
+    /// before the keyboard takes `0xF4`: the firmware left scanning on.
+    typed_on_enable: Vec<u8>,
     log: Vec<Ev>,
     faults: Vec<String>,
 }
@@ -65,6 +69,7 @@ impl Model {
             stuck: false,
             mute: false,
             answer: ACK,
+            typed_on_enable: Vec::new(),
             log: Vec::new(),
             faults: Vec::new(),
         }
@@ -137,7 +142,11 @@ impl Ports for Model {
         match c {
             command::DISABLE_KEYBOARD => self.keyboard_port = false,
             command::DISABLE_MOUSE => self.mouse_port = false,
-            command::ENABLE_KEYBOARD => self.keyboard_port = true,
+            command::ENABLE_KEYBOARD => {
+                self.keyboard_port = true;
+                let typed = core::mem::take(&mut self.typed_on_enable);
+                self.out.extend(typed.into_iter().map(|b| (b, false)));
+            }
             command::READ_CONFIG if !self.mute => self.out.push_back((self.config, false)),
             command::READ_CONFIG => {}
             command::WRITE_CONFIG => self.writing_config = true,
@@ -253,6 +262,21 @@ fn set_up_fails_naming_its_step() {
     m.answer = 0xFE;
     assert_eq!(setup(&mut m), Err(SetupError::NoAck(0xFE)));
 
+    // Keys pressed once the port is enabled come before the 0xFA, and
+    // are dropped; the keyboard's failure after them still stops set-up.
+    let mut m = Model::new(0);
+    m.typed_on_enable = vec![0x1E, 0x9E, 0xE0, 0x48, 0xE0, 0xC8];
+    assert!(setup(&mut m).is_ok());
+    assert!(m.out.is_empty(), "the keys and the 0xFA were read");
+    let mut m = Model::new(0);
+    m.typed_on_enable = vec![0x1E, 0x9E];
+    m.answer = 0xFC;
+    assert_eq!(setup(&mut m), Err(SetupError::NoAck(0xFC)));
+    // A keyboard that never answers between its keys.
+    let mut m = Model::new(0);
+    m.typed_on_enable = vec![0x1E; KEYS_BEFORE_ACK as usize];
+    assert_eq!(setup(&mut m), Err(SetupError::KeysBeforeAck));
+
     // An output buffer that never empties.
     let mut m = Model::new(0);
     m.out.extend((0..POLLS + 1).map(|i| (i as u8, false)));
@@ -266,6 +290,10 @@ fn set_up_fails_naming_its_step() {
         (
             SetupError::NoAck(0xFE),
             "ps2: the keyboard answered 0xF4 with 0xfe, not 0xFA",
+        ),
+        (
+            SetupError::KeysBeforeAck,
+            "ps2: more than 256 bytes came before the keyboard's 0xFA",
         ),
     ];
     for (e, text) in lines {

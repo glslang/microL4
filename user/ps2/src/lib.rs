@@ -110,6 +110,15 @@ pub mod config {
 pub const ENABLE_SCANNING: u8 = 0xF4;
 pub const ACK: u8 = 0xFA;
 
+/// The keyboard's other answers to a command: resend, and its two
+/// failures. Any other byte before the `0xFA` is a key.
+pub const NOT_ACKS: [u8; 3] = [0xFE, 0xFC, 0xFD];
+
+/// The most key bytes set-up drops while it waits for the `0xFA`: keys
+/// pressed once the keyboard port was enabled (the firmware left scanning
+/// on), which come before the keyboard's answer.
+pub const KEYS_BEFORE_ACK: u32 = 256;
+
 /// The most status reads one wait makes before set-up fails.
 pub const POLLS: u32 = 100_000;
 
@@ -169,6 +178,8 @@ pub enum SetupError {
     Timeout(Step),
     /// The keyboard answered `0xF4` with this byte, not `0xFA`.
     NoAck(u8),
+    /// More than [`KEYS_BEFORE_ACK`] bytes came before the `0xFA`.
+    KeysBeforeAck,
 }
 
 impl fmt::Display for SetupError {
@@ -183,6 +194,10 @@ impl fmt::Display for SetupError {
             SetupError::NoAck(b) => {
                 write!(f, "ps2: the keyboard answered 0xF4 with {b:#04x}, not 0xFA")
             }
+            SetupError::KeysBeforeAck => write!(
+                f,
+                "ps2: more than {KEYS_BEFORE_ACK} bytes came before the keyboard's 0xFA"
+            ),
         }
     }
 }
@@ -237,10 +252,16 @@ pub fn setup<P: Ports>(p: &mut P) -> Result<(u8, u8), SetupError> {
     command(p, command::ENABLE_KEYBOARD, Step::EnableKeyboard)?;
     ready(p, Step::EnableScanning)?;
     p.write_data(ENABLE_SCANNING);
-    match read(p, Step::EnableScanning)? {
-        ACK => Ok((read_config, written)),
-        b => Err(SetupError::NoAck(b)),
+    // A key typed since the port was enabled comes first: dropped, as a
+    // key typed before set-up is.
+    for _ in 0..KEYS_BEFORE_ACK {
+        match read(p, Step::EnableScanning)? {
+            ACK => return Ok((read_config, written)),
+            b if NOT_ACKS.contains(&b) => return Err(SetupError::NoAck(b)),
+            _ => {}
+        }
     }
+    Err(SetupError::KeysBeforeAck)
 }
 
 /// The keyboard once set up: its keymap and counters.

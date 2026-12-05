@@ -27,7 +27,6 @@ const LOADS: u64 = 10_000;
 /// up, at priority 135, above term and tui. The hook panics past
 /// [`LOADS`], so the test ends.
 #[test]
-#[ignore = "red team: synthvid's send retries without bound against a host that moves its read index back"]
 fn a_host_that_moves_its_read_index_back_cannot_keep_synthvid_sending_for_ever() {
     let m = Machine::new();
     let d = page();
