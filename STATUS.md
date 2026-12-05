@@ -1,5 +1,5 @@
 # Status
-Current milestone: none yet. M11 · Multi-core is done (PR #13; on QEMU, and on Hyper-V in the owner's check, 2026-12-05): every core runs user threads under one big kernel lock, as seL4 does. PLAN.md now lists only stretch goals, and the owner picks the next. M10 · Red team is done (PR #11, merged 2026-12-03), its three accepted findings hardened since (PR #12, merged 2026-12-04).
+Current milestone: M12 · Hyper-V keyboard and video (started 2026-12-05). Keys reach console from a keyboard driver, Hyper-V's synthetic keyboard on Hyper-V and a PS/2 keyboard on QEMU, and synthvid drives the screen on Hyper-V; the design note comes first. M11 · Multi-core is done (PR #13, merged 2026-12-05).
 
 ## Done
 - [x] M0 · Bootstrap and tooling (PR #1, merged 2026-10-29)
@@ -85,8 +85,15 @@ Current milestone: none yet. M11 · Multi-core is done (PR #13; on QEMU, and on 
 - [x] M11 user side and harness: `TCB_SetAffinity` in `libsys`, the root task's multi-core tests, a per-scenario CPU count in xtask, and the done-when scenarios under `-smp 4`.
 - [x] M11 close: `cargo xtask test`, the million on the final kernel, a red-team pass, and a fresh review whose findings are fixed and whose re-check signed off (see Last session).
 - [x] The owner's M11 Hyper-V check (2026-12-05): `m11-smp` and the five `smp-*` tests reached `TEST PASS` on a four-processor VM; the results are under "Hyper-V checks".
-- [ ] Merge PR #13.
-- [ ] The owner picks the next milestone among PLAN.md's stretch goals.
+- [x] Merge PR #13 (2026-12-05).
+- [x] The owner picked the next milestone: Hyper-V's synthetic keyboard and video, as M12 (2026-12-05).
+- [ ] M12 design note: a "Keyboard and video (M12)" section in `docs/design.md` (vmbus's channels, the shared ring crate, the keymap, `hvkbd`, `synthvid` and term's damage page, console's typed input, the PS/2 keyboard on QEMU, root's wiring on both platforms, `hvmock`'s devices, the harness's `keys:` and the Hyper-V check), and a fresh spec check against FreeBSD's `hv_kbd` and `vmbus` and the facts of Linux's keyboard and video drivers.
+- [ ] M12 shared pieces: the ring crate (netvsc's rings moved), the keymap, console's typed input, term's damage page.
+- [ ] M12 `vmbus`: several channels, and `hvmock`'s keyboard and video devices.
+- [ ] M12 drivers: `hvkbd`, `synthvid` and `ps2`.
+- [ ] M12 root and harness: the wiring on QEMU and Hyper-V, `keys:`, the scenarios, and the Hyper-V check's scripts, scenarios and goldens.
+- [ ] M12 close: `cargo xtask test`, a red-team pass, and a fresh review whose findings are fixed.
+- [ ] The owner's M12 Hyper-V check.
 - [ ] Optional: the owner's M10 Hyper-V check, CI's `microl4-vhdx-m10-check` (nine images; `tools/hyperv/README.md`, "At M10", says what each settles). Open until it runs: the 12 SMAP-stopped `retfq` and `iretq` probes and `int1` from ring 3 (`redteam-exceptions`, `-entry`); the M5 `mov ss` fix on the M10 tree (`redteam-movss`); deferred single steps before a fault, a device vector and `sysenter`; stale translations and paging-structure caches on a real TLB (`redteam-tlb`, `-paging`); I2 with Hyper-V's servers (`-paging-servers`); A19 and M18 on the real hypervisor (`-hyperv`); R6, T2 and the stretches on a real tick, and R2's cancel loops at up to 2^18 waiters on the release kernel (`-sched`, `-sched-release`), which decide whether the cancel loops need a dying-marker loop. Whether Hyper-V's APIC refuses MSI vectors 0 to 15 or sets ISR for one on `0xFF` cannot be tested there: no device sends an MSI but the host.
 - [x] After M10, PLAN.md lists only stretch goals; the owner chose the first, multi-core, as M11 (2026-12-04).
 - [ ] The COM1 loss, if it matters: a longer or faster flood than 32 lines, and the first burst-15 normal run, which was not uploaded.
@@ -157,13 +164,7 @@ Current milestone: none yet. M11 · Multi-core is done (PR #13; on QEMU, and on 
 - **Sources for M9's claims:** the TLFS, FreeBSD's `vmbus` and `hn` and the virtio specification were fetched (GitHub raw); what is still from memory is labelled so (Linux's retry rules, QEMU's queueing of frames, Hyper-V's guest message buffers).
 
 ## Decisions this milestone
-- **Scope** (the owner's choice, 2026-12-04): seL4's model. INIT-SIPI-SIPI through a trampoline in free low pages, one fair ticket lock taken on every kernel entry, remote calls on IPI `0xF0` (`Flush`, `Unload`, `Stall` and `Sint`), per-core ready queues and a reschedule IPI on `0xF1`, threads pinned by `TCB_SetAffinity` (`0x2E`) with no load balancing ([ADR 0030](docs/adr/0030-multi-core.md)).
-- **Every interrupt stays on core 0**, the SynIC with them; a SINT write from another core goes to core 0 by remote call, and `Eom` and `VpIndex` refuse there.
-- **Every scenario runs with two processors unless it says `smp:`,** so every earlier test runs beside a second core that idles and ticks. xtask runs scenarios only while their processors fit the host's, so an `smp: 4` scenario runs alone on a four-CPU host: beside another QEMU its lock holder lost its CPU and timed out.
-- **An AP's tick in its idle loop takes no lock** (the fresh review's finding 1): it only EOIs and counts, since a thread made runnable for an idle core always brings a reschedule IPI; otherwise every idle core made the holder's preemption points fire a hundred times a second.
-- **Start-up stops at the first AP that times out,** silent or stuck (the red team's finding): a silent one may still start from a pending STARTUP IPI and would take the next processor's number and stack. Its block stays, and it halts at `go`; `smp-late` fails without the rule.
-- **The million** is `cargo xtask fuzz --smp 4`: twenty seeds of four worlds, one a core, at 12,500 invocations each, so each boot takes about 40 s of the 60. A kind's coverage is judged over the four worlds, and `TCB_SetAffinity`'s only past 16 kernel replies, since a world alone misses a kind about one boot in twenty.
-- **The red-team pass** was one reader over the new code, on the ground of M10's briefs 2, 4 and 5 (stalls against revoke and delete, shootdown against retype, per-core stacks, GS and IST), rather than a new set of briefs; its one real finding is fixed with a test.
+- **Scope** (the owner's choice, 2026-12-05): PLAN.md's stretch goal "Hyper-V's synthetic keyboard and video over VMBus", as M12. The PS/2 keyboard on QEMU is added so that the keymap, console's typed input and root's wiring run in CI; Hyper-V Generation 2 has no PS/2 controller.
 
 ## Hyper-V checks
 - **M0 VHDX** (7c4609f, 2026-10-29): boots with Secure Boot off; hello and `TEST PASS` on COM1 through the named pipe.
