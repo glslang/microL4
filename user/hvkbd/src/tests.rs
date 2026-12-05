@@ -1,7 +1,9 @@
 //! hvkbd's host tests: the codec against hand-written bytes, the
 //! arguments and requests, the layout `vmbus` names to the host, and the
-//! lines. The state machine's tests against `hvmock`'s keyboard, alone
-//! and end to end with `vmbus`, are in `tests/`.
+//! lines; and in [`e2e`] the state machine against `hvmock`'s keyboard,
+//! end to end with `vmbus`.
+
+mod e2e;
 
 use std::format;
 use std::vec;
