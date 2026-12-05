@@ -40,11 +40,18 @@
 //!   `isa-debug-exit` ([`release`]);
 //! - `test=tui`: the TUI app runs inside the terminal emulator, which
 //!   draws to the framebuffer mapped write-combining, with keys the
-//!   harness types ([`tui`], [`servers`]);
+//!   harness types; from M12 with the keyboard driver beside it, and on
+//!   Hyper-V `synthvid` setting the mode term draws at ([`tui`],
+//!   [`servers`]);
 //! - `test=term_fault` and `test=tui_fault` (review): once tui has drawn
 //!   its first frame, term or tui faults, and the run ends with failure
 //!   through `watch` or through root's report of tui's fault on D
 //!   ([`tui`]);
+//! - `test=keys` (M12): the keyboard driver alone, `ps2` on QEMU or
+//!   `hvkbd` on Hyper-V; root reads console's raw client 4 until Ctrl-D
+//!   and prints what came ([`keys`]);
+//! - `test=damage` (M12): `test=tui`'s flow with root taking term's damage
+//!   page as `synthvid` would ([`tui`]);
 //! - `test=nofb`: with no display, root starts no terminal and still
 //!   reads its line ([`nofb`]);
 //! - `test=pci`: root reaches ECAM through device frames it carves,
@@ -79,6 +86,7 @@ mod ioport;
 mod ipcntfn;
 mod irq;
 mod isolation;
+mod keys;
 mod net;
 mod nofb;
 mod pci;
@@ -148,6 +156,8 @@ fn main(bi: &'static BootInfo) -> ! {
         Some("tui") => tui::run(bi),
         Some("term_fault") => tui::fault(bi, tui::Victim::Term),
         Some("tui_fault") => tui::fault(bi, tui::Victim::Tui),
+        Some("keys") => keys::run(bi),
+        Some("damage") => tui::damage(bi),
         Some("nofb") => nofb::run(bi),
         Some("pci") => pci::run(bi),
         Some("virtio_net") => net::virtio_net(bi),

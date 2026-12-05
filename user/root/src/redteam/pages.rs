@@ -21,7 +21,8 @@
 //! mapped, its entry taken), and then, page by page, a physical page
 //! mapped writable anywhere is mapped in that one VSpace only, but for the
 //! frame queues' frame, which the driver and `net` both map writable at
-//! `libsys::frames::WINDOW`; and only one VSpace, not root's, maps the
+//! `libsys::frames::WINDOW`, and from M12 on Hyper-V the damage page, which
+//! `synthvid` and term both map; and only one VSpace, not root's, maps the
 //! framebuffer. Pages mapped only read-only, such as root's image text and
 //! read-only data in every server, may be in many VSpaces.
 //!
@@ -181,9 +182,25 @@ pub fn queues_are(original: CPtr, copy: CPtr) {
     QUEUES[1].store(copy, Ordering::Relaxed);
 }
 
-/// Whether `e` is a mapping through one of the frame queues' two slots.
+/// The damage page's two capabilities (M12), the original `synthvid`
+/// maps and the copy term maps, as `servers.rs` makes them on Hyper-V
+/// with video: the other sharing of a writable page the check allows.
+static DAMAGE: [AtomicU64; 2] = [AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)];
+
+/// Names the damage page's original and its copy for term; `servers.rs`
+/// calls it once it has made them. It only stores the two slots.
+pub fn damage_is(original: CPtr, copy: CPtr) {
+    DAMAGE[0].store(original, Ordering::Relaxed);
+    DAMAGE[1].store(copy, Ordering::Relaxed);
+}
+
+/// Whether `e` is a mapping through one of the frame queues' two slots,
+/// or the damage page's.
 fn designated(e: &Entry) -> bool {
-    QUEUES.iter().any(|q| q.load(Ordering::Relaxed) == e.frame)
+    QUEUES
+        .iter()
+        .chain(&DAMAGE)
+        .any(|q| q.load(Ordering::Relaxed) == e.frame)
 }
 
 /// Root's boot mappings, from BootInfo, into the ledger, once.
@@ -360,7 +377,7 @@ pub fn run(bi: &'static BootInfo) -> ! {
     let plan = Plan::new(servers::image(bi), bi.user_image_frames)
         .unwrap_or_else(|e| fail!("redteam: pages: the image's plan: {e:?}"));
     // Every server as test=tui and test=net start them.
-    let s = servers::start(bi, ipc, &mut objects, None);
+    let s = servers::start(bi, ipc, &mut objects, None, root::devices::KEYBOARD_CLIENT);
     let me = libsys::console::Client::new(s.client, Some(ipc));
     if me.attach("root").is_err() {
         fail!("redteam: pages: root's Attach failed");
@@ -374,8 +391,12 @@ pub fn run(bi: &'static BootInfo) -> ! {
     let d = objects
         .retype(ipc, ObjectType::Endpoint, 0, 1)
         .unwrap_or_else(|e| fail!("redteam: pages: retyping D: {e}"));
-    servers::start_terminal(bi, ipc, &mut objects, &s, &fb_plan, &fbo, d);
+    servers::start_terminal(bi, ipc, &mut objects, &s, &fb_plan, &fbo, d, None);
     let platform = servers::platform(bi);
+    // From M12 on QEMU, ps2 as test=tui starts it.
+    if platform == root::network::Platform::Qemu {
+        servers::start_ps2(bi, ipc, &mut objects, &s);
+    }
     let config = net::Config::parse(bi.cmdline(), root::network::default_config(platform))
         .unwrap_or_else(|e| fail!("{e}"));
     servers::start_network(bi, ipc, &mut objects, &s, platform, Peer::Net(config));

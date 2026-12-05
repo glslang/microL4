@@ -258,10 +258,13 @@ version = "0.1.0"
 dependencies = [
  "console",
  "fb",
+ "hvkbd",
  "libsys",
  "net",
  "netvsc",
  "pci",
+ "ps2",
+ "synthvid",
  "term",
  "tui",
  "uart",

@@ -34,7 +34,10 @@ use libsys::invoke::{
 use libsys::mem::{Mmio, Shared};
 use libsys::objects::Carver;
 use libsys::output::{EXIT_FAILURE, EXIT_PORT_NUMBER, IoPort, Polled};
-use libsys::proto::{CHANNEL, FRAMES, IRQ, KEYS, RX_READY, SINT, TERM_CLIENT, VMBUS_CLIENT};
+use libsys::proto::{
+    CHANNEL, DAMAGE, FRAMES, IRQ, KEYS, RX_READY, SINT, TERM_CLIENT, VMBUS_CLIENT, VMBUS_KEYBOARD,
+    VMBUS_VIDEO,
+};
 use libsys::vspace::{
     EXECUTE, HUGE_PAGE, READ, READ_WRITE, Table, UNCACHED, WRITE_BACK, WRITE_COMBINING,
 };
@@ -42,14 +45,21 @@ use libsys::{
     BootInfo, CPtr, Ipc, IpcBufferFrame, ObjectAlloc, ObjectType, Registers, Rights, Slot, UserReg,
     println, recv,
 };
+use root::devices::{
+    HVKBD_PRIORITY, HVKBD_WINDOWS, KEYBOARD_CLIENT, Keyboard, PS2_IRQ, PS2_PRIORITY,
+    STATS_BADGE as DEVICE_STATS_BADGE, SYNTHVID_CLIENT, SYNTHVID_PRIORITY, SYNTHVID_WINDOWS,
+    TERM_WINDOWS, hvkbd_start, synthvid_start,
+};
 use root::network::{
-    DRIVER_CLIENT, DRIVER_PRIORITY, HyperVLine, MNF_FRAMES, MONITOR_FRAMES, NET_CLIENT,
-    NET_PRIORITY, NETVSC_CLIENT, NETVSC_WINDOWS, Platform, QUEUES, STATS_BADGE as NET_STATS_BADGE,
-    SYNIC_FRAMES, VIRTIO_NET_WINDOWS, VMBUS_PRIORITY, VMBUS_SINT, VMBUS_WINDOWS, Window,
-    check_windows, net_words, netvsc_start, virtio_net_start, vmbus_start,
+    CHANNEL_FRAMES, DRIVER_CLIENT, DRIVER_PRIORITY, HyperVLine, MNF_FRAMES, MONITOR_FRAMES,
+    NET_CLIENT, NET_PRIORITY, NETVSC_CLIENT, NETVSC_WINDOWS, Platform, QUEUES,
+    STATS_BADGE as NET_STATS_BADGE, SYNIC_FRAMES, VIRTIO_NET_WINDOWS, VMBUS_PRIORITY, VMBUS_SINT,
+    VMBUS_WINDOWS, Window, check_windows, net_words, netvsc_start, virtio_net_start, vmbus_start,
 };
 use root::process::{FaultLine, Image, PAGE, PT_SPAN, Plan, Role, UartBurst, fault_badge};
+use root::video::Video;
 use virtio_net::{Regions, Which};
+use vmbus::{Kind, Kinds};
 
 use crate::fail;
 // `libsys::vspace`, with `frame_map` and `frame_unmap` recorded for
@@ -189,12 +199,14 @@ pub fn exit_port(ipc: Ipc, objects: &mut ObjectAlloc, bi: &BootInfo) -> Option<C
 /// `docs/design.md`'s tables give them, and uart with the cap on its
 /// burst that the command line's `uart.burst=<n>` asks for (M9).
 /// `exit_port` is what `watch` ends a failed run through; `None` for
-/// `DebugHalt`.
+/// `DebugHalt`. `keyboard` is the client whose `Type` console takes
+/// (M12): [`KEYBOARD_CLIENT`] when a keyboard driver will run, else 0.
 pub fn start(
     bi: &BootInfo,
     ipc: Ipc,
     objects: &mut ObjectAlloc,
     exit_port: Option<CPtr>,
+    keyboard: u64,
 ) -> Servers {
     let plan = Plan::new(image(bi), bi.user_image_frames)
         .unwrap_or_else(|e| fail!("servers: the root task's image: {e}"));
@@ -378,7 +390,7 @@ pub fn start(
             ntfn: Some(nc),
             priority: CONSOLE_PRIORITY,
             entry: console_main,
-            args: [0; 4],
+            args: [keyboard, 0, 0, 0],
         },
     );
 
@@ -528,6 +540,18 @@ pub struct Terminal {
     pub tui_tcb: CPtr,
 }
 
+/// The damage page term publishes its frames' damage in (M12,
+/// `docs/design.md`, "term's damage page"): a capability to the page for
+/// term's VSpace, and the notification term's slot 6 signals with
+/// `DAMAGE`, `synthvid`'s NSV or, in `test=damage`, root's own.
+#[derive(Clone, Copy, Debug)]
+pub struct TermDamage {
+    /// A frame capability to the page that nothing maps yet: the copy.
+    pub page: CPtr,
+    /// The notification's original.
+    pub ntfn: CPtr,
+}
+
 /// Starts `term` and `tui` (`docs/design.md`, "Where it runs" and
 /// "Capabilities" under "Framebuffer, terminal and TUI"): term in a CSpace
 /// of its own with T, console's raw client capability and F, and a VSpace
@@ -535,7 +559,10 @@ pub struct Terminal {
 /// write-combining, bound to NT before it starts, with the geometry's
 /// three words in `rdi`, `rsi` and `rdx`; then tui, with T as term's
 /// client, console as client 5 and D, its report and fault endpoint. The
-/// framebuffer's frames and tables must be unmapped and empty.
+/// framebuffer's frames and tables must be unmapped and empty. From M12,
+/// with `damage`, term also gets slot 6 and the damage page, mapped at
+/// `term::layout::DAMAGE`, and `rcx` 1.
+#[allow(clippy::too_many_arguments)]
 pub fn start_terminal(
     bi: &BootInfo,
     ipc: Ipc,
@@ -544,7 +571,9 @@ pub fn start_terminal(
     plan: &fb::Plan<'_>,
     fbo: &FbObjects,
     d: CPtr,
+    damage: Option<TermDamage>,
 ) -> Terminal {
+    check_windows(bi.user_image_end, &TERM_WINDOWS).unwrap_or_else(|e| fail!("servers: {e}"));
     let image = Plan::new(image(bi), bi.user_image_frames)
         .unwrap_or_else(|e| fail!("servers: the root task's image: {e}"));
     let scratch = image
@@ -596,6 +625,16 @@ pub fn start_terminal(
             ),
         ],
     );
+    if let Some(dm) = damage {
+        cnode_mint(
+            ipc,
+            s_term(term::slot::DAMAGE),
+            root_slot(dm.ntfn),
+            Rights::WRITE,
+            DAMAGE,
+        )
+        .unwrap_or_else(|e| fail!("servers: term's slot 6, the damage notification: {e}"));
+    }
     let space = vspace(ipc, objects, &image, scratch);
     // The state window: fresh frames, zeroed by the retype, under a page
     // table of their own.
@@ -620,6 +659,27 @@ pub fn start_terminal(
         vspace::frame_map(ipc, state + i, addr, READ_WRITE, WRITE_BACK, space.pml4)
             .unwrap_or_else(|e| fail!("servers: mapping term's state at {addr:#x}: {e}"));
     }
+    // From M12: the damage page's copy, under a page table of its own.
+    if let Some(dm) = damage {
+        let table = retype(ipc, objects, ObjectType::PageTable, 0, 1);
+        vspace::map_table(
+            ipc,
+            table,
+            Table::PageTable,
+            term::layout::DAMAGE,
+            space.pml4,
+        )
+        .unwrap_or_else(|e| fail!("servers: mapping term's damage page's page table: {e}"));
+        vspace::frame_map(
+            ipc,
+            dm.page,
+            term::layout::DAMAGE,
+            READ_WRITE,
+            WRITE_BACK,
+            space.pml4,
+        )
+        .unwrap_or_else(|e| fail!("servers: mapping term's damage page: {e}"));
+    }
     // The framebuffer, write-combining, in term's VSpace alone.
     fbo.map_tables(ipc, plan, space.pml4);
     fbo.map_frames(ipc, plan, space.pml4, WRITE_COMBINING);
@@ -635,7 +695,7 @@ pub fn start_terminal(
             ntfn: Some(s.nt),
             priority: TERM_PRIORITY,
             entry: term_main,
-            args: [rdi, rsi, rdx, 0],
+            args: [rdi, rsi, rdx, u64::from(damage.is_some())],
         },
     );
 
@@ -688,6 +748,201 @@ pub fn start_terminal(
         stats,
         term_tcb,
         tui_tcb,
+    }
+}
+
+/// The keyboard driver root started (M12), and what it keeps of it.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyboardServer {
+    pub kind: Keyboard,
+    pub tcb: CPtr,
+    /// Endpoint PS, or on Hyper-V KB, with badge 2: its `Stats`.
+    pub stats: CPtr,
+}
+
+/// `synthvid`, on Hyper-V with video (M12), and what root keeps of it.
+#[derive(Clone, Copy, Debug)]
+pub struct VideoServer {
+    pub tcb: CPtr,
+    /// Endpoint SV with badge 2: `Mode` and `Stats`.
+    pub sv: CPtr,
+    /// The damage page for term: the copy of the page synthvid maps, and
+    /// NSV, which term's slot 6 signals with `DAMAGE`.
+    pub damage: TermDamage,
+}
+
+/// What root starts beside term from M12 (`docs/design.md`, "Root" under
+/// "Keyboard and video (M12)"): the keyboard driver, `ps2` on QEMU and
+/// `hvkbd` on Hyper-V, and on Hyper-V with video `synthvid`, both behind
+/// `vmbus`.
+#[derive(Clone, Copy, Debug)]
+pub struct Devices {
+    pub keyboard: KeyboardServer,
+    pub video: Option<VideoServer>,
+    /// On Hyper-V, endpoint VB with badge 2, for vmbus's `Stats`.
+    pub bus_stats: Option<CPtr>,
+}
+
+/// Starts the keyboard driver on `platform`, and on Hyper-V with `video`
+/// (`Video::synthvid`) `synthvid` too, asking for `video`'s mode. Console
+/// must have been started with [`KEYBOARD_CLIENT`]. On Hyper-V it prints
+/// the `servers: Hyper-V:` line, so it needs console or a debug kernel.
+pub fn start_devices<'a>(
+    bi: &'a BootInfo,
+    ipc: Ipc,
+    objects: &mut ObjectAlloc<'a>,
+    s: &Servers,
+    platform: Platform,
+    video: Video,
+) -> Devices {
+    match platform {
+        Platform::Qemu => Devices {
+            keyboard: start_ps2(bi, ipc, objects, s),
+            video: None,
+            bus_stats: None,
+        },
+        Platform::HyperV => {
+            let mut kinds = Kinds::NONE.with(Kind::Keyboard);
+            if video.synthvid() {
+                kinds = kinds.with(Kind::Video);
+            }
+            let h = start_hyperv(
+                bi,
+                ipc,
+                objects,
+                s,
+                Bus {
+                    kinds,
+                    net: None,
+                    asked: video.asked(),
+                },
+            );
+            let Some(keyboard) = h.keyboard else {
+                fail!("servers: vmbus's keyboard kind started no hvkbd")
+            };
+            Devices {
+                keyboard,
+                video: h.video,
+                bus_stats: Some(h.bus_stats),
+            }
+        }
+    }
+}
+
+/// Starts `ps2` on QEMU (`docs/design.md`, "`ps2`" and "Root"): IRQ 1
+/// from `IRQControl_GetISA`, required edge-triggered and active high as
+/// uart's IRQ 4 is, bound to NP with `IRQ` before ps2 gets it; IOPorts
+/// `0x60` and `0x64` each alone, so ps2 cannot reach port `0x61`; then
+/// ps2's CNode, a VSpace of the image alone, and the thread at 140, bound
+/// to NP. Root keeps the originals and a `Stats` capability.
+pub fn start_ps2(
+    bi: &BootInfo,
+    ipc: Ipc,
+    objects: &mut ObjectAlloc,
+    s: &Servers,
+) -> KeyboardServer {
+    let image = Plan::new(image(bi), bi.user_image_frames)
+        .unwrap_or_else(|e| fail!("servers: the root task's image: {e}"));
+    let scratch = image
+        .scratch()
+        .unwrap_or_else(|| fail!("servers: no free page under the root task's page tables"));
+    let data = issue(ipc, objects, ps2::DATA, ps2::DATA);
+    let status = issue(ipc, objects, ps2::STATUS, ps2::STATUS);
+    let ps = retype(ipc, objects, ObjectType::Endpoint, 0, 1);
+    let np = retype(ipc, objects, ObjectType::Notification, 0, 1);
+    let tcb = retype(ipc, objects, ObjectType::Tcb, 0, 1);
+    let cnode = retype(ipc, objects, ObjectType::CNode, ps2::slot::RADIX, 1);
+    let mine = slots(objects, 3);
+    let (irq, np_irq, stats) = (mine, mine + 1, mine + 2);
+    let w_gr = Rights(Rights::WRITE.0 | Rights::GRANT_REPLY.0);
+    for (what, dest, src, rights, badge) in [
+        ("NP badged IRQ", np_irq, np, Rights::WRITE, IRQ),
+        (
+            "root's Stats capability to PS",
+            stats,
+            ps,
+            w_gr,
+            DEVICE_STATS_BADGE,
+        ),
+    ] {
+        cnode_mint(ipc, root_slot(dest), root_slot(src), rights, badge)
+            .unwrap_or_else(|e| fail!("servers: minting {what}: {e}"));
+    }
+    let info = irq_control_get_isa(ipc, CAP_IRQ_CONTROL, PS2_IRQ, root_slot(irq))
+        .unwrap_or_else(|e| fail!("servers: IRQControl_GetISA({PS2_IRQ}): {e}"));
+    if info.level || info.active_low {
+        fail!(
+            "servers: IRQ {PS2_IRQ} is GSI {}, level {}, active low {}; ps2's loop is right only for an edge-triggered, active-high pin",
+            info.gsi,
+            info.level,
+            info.active_low
+        );
+    }
+    irq_handler_set_notification(ipc, irq, np_irq)
+        .unwrap_or_else(|e| fail!("servers: binding IRQ {PS2_IRQ}'s handler to NP: {e}"));
+    let sp = |n| Slot::new(cnode, n, ps2::slot::RADIX);
+    fill(
+        ipc,
+        cnode,
+        "ps2",
+        &[
+            (
+                "PS with Read",
+                sp(ps2::slot::ENDPOINT),
+                ps,
+                Rights::READ,
+                None,
+            ),
+            ("IOPort 0x60", sp(ps2::slot::DATA), data, Rights::ALL, None),
+            (
+                "IOPort 0x64",
+                sp(ps2::slot::STATUS),
+                status,
+                Rights::ALL,
+                None,
+            ),
+            (
+                "the IRQ 1 handler",
+                sp(ps2::slot::IRQ),
+                irq,
+                Rights::ALL,
+                None,
+            ),
+            (
+                "F badged PS2",
+                sp(ps2::slot::FAULT),
+                s.fault_ep,
+                w_gr,
+                Some(fault_badge::PS2),
+            ),
+            (
+                "C badged 7",
+                sp(ps2::slot::CONSOLE),
+                s.console_ep,
+                w_gr,
+                Some(KEYBOARD_CLIENT),
+            ),
+        ],
+    );
+    let space = vspace(ipc, objects, &image, scratch);
+    spawn_server(
+        ipc,
+        &image,
+        Server {
+            tcb,
+            cnode,
+            space,
+            fault_ep: ps2::slot::FAULT,
+            ntfn: Some(np),
+            priority: PS2_PRIORITY,
+            entry: ps2_main,
+            args: [0; 4],
+        },
+    );
+    KeyboardServer {
+        kind: Keyboard::Ps2,
+        tcb,
+        stats,
     }
 }
 
@@ -757,7 +1012,32 @@ pub fn start_network<'a>(
 ) -> Network {
     match (platform, peer) {
         (Platform::Qemu, _) => start_qemu(bi, ipc, objects, s, peer),
-        (Platform::HyperV, Peer::Net(config)) => start_hyperv(bi, ipc, objects, s, config),
+        (Platform::HyperV, Peer::Net(config)) => {
+            let h = start_hyperv(
+                bi,
+                ipc,
+                objects,
+                s,
+                Bus {
+                    kinds: Kinds::NETVSC,
+                    net: Some(config),
+                    asked: None,
+                },
+            );
+            let Some(n) = h.netvsc else {
+                fail!("servers: vmbus's netvsc kind started no netvsc")
+            };
+            Network {
+                driver_tcb: n.tcb,
+                driver_stats: n.stats,
+                bus_stats: h.bus_stats,
+                irq: h.irq,
+                net_tcb: n.net_tcb,
+                net_stats: n.net_stats,
+                nn: 0,
+                nv_frames: 0,
+            }
+        }
         (Platform::HyperV, Peer::Probe) => {
             fail!("servers: test=virtio_net's probe runs beside virtio-net, on QEMU only")
         }
@@ -1117,27 +1397,59 @@ fn start_net(
     (net_tcb, net_stats)
 }
 
-/// Hyper-V's half of [`start_network`] (`docs/design.md`, "Where the
-/// network servers run", "`vmbus`" and "`netvsc`"), with a Hypervisor
-/// capability in slot 12: SINT 2's handler from `IRQControl_GetSint`,
-/// bound to NB before anything starts, root keeping it; the channel frame
-/// and the frame queues' frame, fresh 2 MiB frames, and the monitor pages
-/// and the event-flags page, three fresh 4 KiB frames from one
-/// `Untyped_Retype`, each located with `Frame_GetAddress` and checked
-/// (`root::network::vmbus_start`, `netvsc_start`); `vmbus`'s VSpace with
-/// the SynIC frames, its CNode with slot 12's copy; `netvsc`'s VSpace with
-/// the channel frame, the frame queues' original and, with
-/// `netvsc.mnf=1`, the monitor window; then `net`, `netvsc` and `vmbus`,
-/// each bound to its notification before it starts. Every decision is in
-/// `root::network`, host-tested: QEMU's TCG has no SynIC, so this runs
-/// first on the owner's machine.
+/// What `vmbus` sets up on Hyper-V: its kinds, with netvsc `net`'s
+/// configuration, with video the mode `video=` asked for.
+#[derive(Clone, Copy, Debug)]
+struct Bus {
+    kinds: Kinds,
+    net: Option<net::Config>,
+    asked: Option<(u32, u32)>,
+}
+
+/// What root keeps of netvsc and net on Hyper-V.
+#[derive(Clone, Copy, Debug)]
+struct NetvscServers {
+    tcb: CPtr,
+    stats: CPtr,
+    net_tcb: CPtr,
+    net_stats: CPtr,
+}
+
+/// What [`start_hyperv`] started.
+#[derive(Clone, Copy, Debug)]
+struct HyperV {
+    bus_stats: CPtr,
+    irq: u8,
+    netvsc: Option<NetvscServers>,
+    keyboard: Option<KeyboardServer>,
+    video: Option<VideoServer>,
+}
+
+/// Root's half of `vmbus` on Hyper-V (`docs/design.md`, "Where the
+/// network servers run", "`vmbus`" and "`netvsc`", and from M12 "Where
+/// the new servers run" and "Root"), with a Hypervisor capability in slot
+/// 12: SINT 2's handler from `IRQControl_GetSint`, bound to NB before
+/// anything starts, root keeping it; the three channel frames, fresh 2
+/// MiB frames from one `Untyped_Retype`, and the monitor pages and the
+/// event-flags page, three fresh 4 KiB frames from another, each located
+/// with `Frame_GetAddress` and checked (`root::network::vmbus_start`);
+/// `vmbus`'s VSpace with the SynIC frames, its CNode with slot 12's copy
+/// and each kind's notification; then for each of `bus.kinds` its
+/// driver: `netvsc`'s VSpace with its channel frame, the frame queues'
+/// original and, with `netvsc.mnf=1`, the monitor window, and `net`;
+/// `hvkbd`'s with its channel frame; `synthvid`'s with its channel frame
+/// and the damage page. Each thread is bound to its notification before it
+/// starts, all below root, vmbus last. Every decision is in
+/// `root::network` and `root::devices`, host-tested: QEMU's TCG has no
+/// SynIC, so this runs first on the owner's machine.
 fn start_hyperv<'a>(
     bi: &'a BootInfo,
     ipc: Ipc,
     objects: &mut ObjectAlloc<'a>,
     s: &Servers,
-    config: net::Config,
-) -> Network {
+    bus: Bus,
+) -> HyperV {
+    let has = |k| bus.kinds.has(k);
     let mnf = root::network::mnf(bi.cmdline()).unwrap_or_else(|e| fail!("{e}"));
     let image = Plan::new(image(bi), bi.user_image_frames)
         .unwrap_or_else(|e| fail!("servers: the root task's image: {e}"));
@@ -1149,6 +1461,8 @@ fn start_hyperv<'a>(
     check_windows(end, &VMBUS_WINDOWS)
         .and_then(|()| check_windows(end, &NETVSC_WINDOWS))
         .and_then(|()| check_windows(end, &[QUEUES]))
+        .and_then(|()| check_windows(end, &HVKBD_WINDOWS))
+        .and_then(|()| check_windows(end, &SYNTHVID_WINDOWS))
         .unwrap_or_else(|e| fail!("servers: {e}"));
 
     // SINT 2: unmasked now, its handler kept in root's CSpace and bound to
@@ -1158,32 +1472,20 @@ fn start_hyperv<'a>(
     let irq = irq_control_get_sint(ipc, CAP_IRQ_CONTROL, VMBUS_SINT, root_slot(sint))
         .unwrap_or_else(|e| fail!("servers: IRQControl_GetSint({VMBUS_SINT}): {e}"));
 
-    // The objects: VB, NS; NB, NH, NN; vmbus's and netvsc's TCBs and
-    // CNodes; the channel frame, the frame queues' frame and the monitor
-    // pages; the page tables of vmbus's SynIC window and netvsc's monitor
-    // window.
-    let eps = retype(ipc, objects, ObjectType::Endpoint, 0, 2);
-    let (vb, ns) = (eps, eps + 1);
-    let ntfns = retype(ipc, objects, ObjectType::Notification, 0, 3);
-    let (nb, nh, nn) = (ntfns, ntfns + 1, ntfns + 2);
-    let tcbs = retype(ipc, objects, ObjectType::Tcb, 0, 2);
-    let (vmbus_tcb, netvsc_tcb) = (tcbs, tcbs + 1);
-    let cnodes = retype(ipc, objects, ObjectType::CNode, vmbus::slot::RADIX, 2);
-    let (vmbus_cnode, netvsc_cnode) = (cnodes, cnodes + 1);
-    let channel = retype(ipc, objects, ObjectType::Frame2M, 0, 1);
-    let queues = retype(ipc, objects, ObjectType::Frame2M, 0, 1);
-    // One Untyped_Retype: consecutive pages, as vmbus's CONNECT names
-    // them.
+    // vmbus's objects: VB, NB, its TCB and CNode; the three channel frames
+    // in one Untyped_Retype, consecutive, kind k's the k-th; the monitor
+    // pages in another, consecutive as vmbus's CONNECT names them; the
+    // page table of its SynIC window.
+    let vb = retype(ipc, objects, ObjectType::Endpoint, 0, 1);
+    let nb = retype(ipc, objects, ObjectType::Notification, 0, 1);
+    let vmbus_tcb = retype(ipc, objects, ObjectType::Tcb, 0, 1);
+    let vmbus_cnode = retype(ipc, objects, ObjectType::CNode, vmbus::slot::RADIX, 1);
+    let channels = retype(ipc, objects, ObjectType::Frame2M, 0, CHANNEL_FRAMES);
     let monitor = retype(ipc, objects, ObjectType::Frame4K, 0, MONITOR_FRAMES);
     let synic_table = retype(ipc, objects, ObjectType::PageTable, 0, 1);
-    let mnf_table = mnf.then(|| retype(ipc, objects, ObjectType::PageTable, 0, 1));
-    let mine = slots(objects, 4);
-    let (copy, nb_sint, bus_stats, driver_stats) = (mine, mine + 1, mine + 2, mine + 3);
+    let mine = slots(objects, 2);
+    let (nb_sint, bus_stats) = (mine, mine + 1);
     let w_gr = Rights(Rights::WRITE.0 | Rights::GRANT_REPLY.0);
-    cnode_copy(ipc, root_slot(copy), root_slot(queues), Rights::ALL)
-        .unwrap_or_else(|e| fail!("servers: copying the frame queues' frame: {e}"));
-    // M10 brief 4: the physical-page check's one allowed sharing.
-    crate::redteam::pages::queues_are(queues, copy);
     for (what, dest, src, rights, badge) in [
         ("NB badged SINT", nb_sint, nb, Rights::WRITE, SINT),
         (
@@ -1193,80 +1495,138 @@ fn start_hyperv<'a>(
             w_gr,
             NET_STATS_BADGE,
         ),
-        (
-            "root's Stats capability to NS",
-            driver_stats,
-            ns,
-            w_gr,
-            NET_STATS_BADGE,
-        ),
     ] {
         cnode_mint(ipc, root_slot(dest), root_slot(src), rights, badge)
             .unwrap_or_else(|e| fail!("servers: minting {what}: {e}"));
     }
 
-    // The physical pages vmbus names to the host, checked as vmbus's and
-    // netvsc's entry stubs check them.
+    // The physical pages vmbus names to the host, checked as vmbus's
+    // entry stub checks them.
     let address = |frame, what: &str| {
         vspace::frame_get_address(frame)
             .unwrap_or_else(|e| fail!("servers: Frame_GetAddress of {what}: {e}"))
     };
-    let channel_base = address(channel, "the channel frame");
+    let frames: [u64; CHANNEL_FRAMES as usize] =
+        core::array::from_fn(|i| address(channels + i as u64, "a channel frame"));
     let pages: [u64; MONITOR_FRAMES as usize] =
         core::array::from_fn(|i| address(monitor + i as u64, "a monitor page"));
     let bus_start =
-        vmbus_start(channel_base, pages, bi.tsc_hz).unwrap_or_else(|e| fail!("servers: {e}"));
-    let nic_start = netvsc_start(channel_base, mnf).unwrap_or_else(|e| fail!("servers: {e}"));
+        vmbus_start(frames, pages, bi.tsc_hz, bus.kinds).unwrap_or_else(|e| fail!("servers: {e}"));
+    let channel = |k: Kind| channels + k.index() as u64;
 
     // SINT 2, bound to NB before vmbus gets anything.
     irq_handler_set_notification(ipc, sint, nb_sint)
         .unwrap_or_else(|e| fail!("servers: binding SINT 2's handler to NB: {e}"));
 
+    // Each kind's driver, ready to start: its notification for vmbus's
+    // CNode, then what root keeps.
+    let netvsc = has(Kind::Netvsc).then(|| {
+        let Some(config) = bus.net else {
+            fail!("servers: netvsc's kind with no net configuration")
+        };
+        prepare_netvsc(
+            ipc,
+            objects,
+            s,
+            (&image, scratch),
+            channel(Kind::Netvsc),
+            bus_start,
+            mnf,
+            monitor,
+            vb,
+            config,
+        )
+    });
+    let keyboard = has(Kind::Keyboard).then(|| {
+        prepare_hvkbd(
+            ipc,
+            objects,
+            s,
+            (&image, scratch),
+            channel(Kind::Keyboard),
+            bus_start.frame(Kind::Keyboard),
+            vb,
+        )
+    });
+    let video = has(Kind::Video).then(|| {
+        prepare_synthvid(
+            bi,
+            ipc,
+            objects,
+            s,
+            (&image, scratch),
+            channel(Kind::Video),
+            vb,
+            bus.asked,
+        )
+    });
+
     // vmbus's CNode and VSpace: the image and the SynIC frames, root's
     // slots 13 and 14 themselves.
     let sb = |n| Slot::new(vmbus_cnode, n, vmbus::slot::RADIX);
-    fill(
-        ipc,
-        vmbus_cnode,
-        "vmbus",
-        &[
-            (
-                "VB with Read and Grant",
-                sb(vmbus::slot::ENDPOINT),
-                vb,
-                Rights(Rights::READ.0 | Rights::GRANT.0),
-                None,
-            ),
-            (
-                "the Hypervisor capability",
-                sb(vmbus::slot::HYPERVISOR),
-                CAP_HYPERVISOR,
-                Rights::ALL,
-                None,
-            ),
-            (
-                "NH badged CHANNEL",
-                sb(vmbus::slot::NETVSC_NTFN),
-                nh,
+    let empty: Fill<'_> = ("", sb(0), 0, Rights::ALL, None);
+    let mut entries = [empty; 8];
+    let mut n = 0;
+    let mut add = |f: Fill<'static>| {
+        entries[n] = f;
+        n += 1;
+    };
+    add((
+        "VB with Read and Grant",
+        sb(vmbus::slot::ENDPOINT),
+        vb,
+        Rights(Rights::READ.0 | Rights::GRANT.0),
+        None,
+    ));
+    add((
+        "the Hypervisor capability",
+        sb(vmbus::slot::HYPERVISOR),
+        CAP_HYPERVISOR,
+        Rights::ALL,
+        None,
+    ));
+    add((
+        "F badged VMBUS",
+        sb(vmbus::slot::FAULT),
+        s.fault_ep,
+        w_gr,
+        Some(fault_badge::VMBUS),
+    ));
+    add((
+        "C badged 6",
+        sb(vmbus::slot::CONSOLE),
+        s.console_ep,
+        w_gr,
+        Some(DRIVER_CLIENT),
+    ));
+    for (kind, ntfn, what) in [
+        (
+            Kind::Netvsc,
+            netvsc.as_ref().map(|p| p.ntfn),
+            "NH badged CHANNEL",
+        ),
+        (
+            Kind::Keyboard,
+            keyboard.as_ref().map(|p| p.ntfn),
+            "NK badged CHANNEL",
+        ),
+        (
+            Kind::Video,
+            video.as_ref().map(|p| p.ntfn),
+            "NSV badged CHANNEL",
+        ),
+    ] {
+        if let Some(ntfn) = ntfn {
+            add((
+                what,
+                sb(kind.notification()),
+                ntfn,
                 Rights::WRITE,
                 Some(CHANNEL),
-            ),
-            (
-                "F badged VMBUS",
-                sb(vmbus::slot::FAULT),
-                s.fault_ep,
-                w_gr,
-                Some(fault_badge::VMBUS),
-            ),
-            (
-                "C badged 6",
-                sb(vmbus::slot::CONSOLE),
-                s.console_ep,
-                w_gr,
-                Some(DRIVER_CLIENT),
-            ),
-        ],
-    );
+            ));
+        }
+    }
+    fill(ipc, vmbus_cnode, "vmbus", &entries[..n]);
     let bus_space = vspace(ipc, objects, &image, scratch);
     vspace::map_table(
         ipc,
@@ -1281,13 +1641,113 @@ fn start_hyperv<'a>(
             .unwrap_or_else(|e| fail!("servers: mapping SynIC frame {frame} at {addr:#x}: {e}"));
     }
 
+    println!(
+        "{}",
+        HyperVLine {
+            irq,
+            vmbus: bus_start,
+            mnf: mnf && has(Kind::Netvsc),
+            asked: bus.asked,
+        }
+    );
+
+    // net first, then netvsc, hvkbd and synthvid, which call vmbus's
+    // Attach, then vmbus: all below root, so none runs before root waits.
+    let netvsc = netvsc.map(|p| {
+        let (net_tcb, net_stats) = start_net(ipc, objects, s, &image, scratch, p.net);
+        spawn_server(ipc, &image, p.server);
+        NetvscServers {
+            tcb: p.kept.0,
+            stats: p.kept.1,
+            net_tcb,
+            net_stats,
+        }
+    });
+    let keyboard = keyboard.map(|p| {
+        spawn_server(ipc, &image, p.server);
+        p.kept
+    });
+    let video = video.map(|p| {
+        spawn_server(ipc, &image, p.server);
+        p.kept
+    });
+    spawn_server(
+        ipc,
+        &image,
+        Server {
+            tcb: vmbus_tcb,
+            cnode: vmbus_cnode,
+            space: bus_space,
+            fault_ep: vmbus::slot::FAULT,
+            ntfn: Some(nb),
+            priority: VMBUS_PRIORITY,
+            entry: vmbus_main,
+            args: bus_start.to_words(),
+        },
+    );
+    HyperV {
+        bus_stats,
+        irq,
+        netvsc,
+        keyboard,
+        video,
+    }
+}
+
+/// A driver of vmbus's, ready to start: its notification, which vmbus's
+/// slot for its kind names with `CHANNEL`, the server, and what root
+/// keeps of it.
+struct Prepared<K, N = ()> {
+    ntfn: CPtr,
+    server: Server,
+    kept: K,
+    net: N,
+}
+
+/// netvsc's objects, CNode and VSpace (M9): NS, NH, NN, its TCB and
+/// CNode, the frame queues' frame and its copy for net, and with
+/// `netvsc.mnf=1` the monitor window's page table; the channel frame, the
+/// frame queues' original and with `mnf` monitor page 2 and the
+/// event-flags page mapped. Keeps netvsc's TCB and a `Stats` capability.
+#[allow(clippy::too_many_arguments)]
+fn prepare_netvsc(
+    ipc: Ipc,
+    objects: &mut ObjectAlloc,
+    s: &Servers,
+    (image, scratch): (&Plan, u64),
+    channel: CPtr,
+    bus_start: vmbus::Start,
+    mnf: bool,
+    monitor: CPtr,
+    vb: CPtr,
+    config: net::Config,
+) -> Prepared<(CPtr, CPtr), Net> {
+    let nic_start =
+        netvsc_start(bus_start.frame(Kind::Netvsc), mnf).unwrap_or_else(|e| fail!("servers: {e}"));
+    let ns = retype(ipc, objects, ObjectType::Endpoint, 0, 1);
+    let ntfns = retype(ipc, objects, ObjectType::Notification, 0, 2);
+    let (nh, nn) = (ntfns, ntfns + 1);
+    let tcb = retype(ipc, objects, ObjectType::Tcb, 0, 1);
+    let cnode = retype(ipc, objects, ObjectType::CNode, netvsc::slot::RADIX, 1);
+    let queues = retype(ipc, objects, ObjectType::Frame2M, 0, 1);
+    let mnf_table = mnf.then(|| retype(ipc, objects, ObjectType::PageTable, 0, 1));
+    let mine = slots(objects, 2);
+    let (copy, stats) = (mine, mine + 1);
+    let w_gr = Rights(Rights::WRITE.0 | Rights::GRANT_REPLY.0);
+    cnode_copy(ipc, root_slot(copy), root_slot(queues), Rights::ALL)
+        .unwrap_or_else(|e| fail!("servers: copying the frame queues' frame: {e}"));
+    // M10 brief 4: the physical-page check's one allowed sharing.
+    crate::redteam::pages::queues_are(queues, copy);
+    cnode_mint(ipc, root_slot(stats), root_slot(ns), w_gr, NET_STATS_BADGE)
+        .unwrap_or_else(|e| fail!("servers: minting root's Stats capability to NS: {e}"));
+
     // netvsc's CNode and VSpace: the image, the channel frame, the frame
     // queues' original and, with netvsc.mnf=1, monitor page 2 and the
     // event-flags page.
-    let sn = |n| Slot::new(netvsc_cnode, n, netvsc::slot::RADIX);
+    let sn = |n| Slot::new(cnode, n, netvsc::slot::RADIX);
     fill(
         ipc,
-        netvsc_cnode,
+        cnode,
         "netvsc",
         &[
             (
@@ -1327,9 +1787,9 @@ fn start_hyperv<'a>(
             ),
         ],
     );
-    let nic_space = vspace(ipc, objects, &image, scratch);
+    let space = vspace(ipc, objects, image, scratch);
     let map = |frame, addr, what: &str| {
-        vspace::frame_map(ipc, frame, addr, READ_WRITE, WRITE_BACK, nic_space.pml4)
+        vspace::frame_map(ipc, frame, addr, READ_WRITE, WRITE_BACK, space.pml4)
             .unwrap_or_else(|e| fail!("servers: mapping netvsc's {what} at {addr:#x}: {e}"));
     };
     map(channel, netvsc::layout::CHANNEL, "channel frame");
@@ -1340,69 +1800,251 @@ fn start_hyperv<'a>(
             table,
             Table::PageTable,
             netvsc::layout::MNF,
-            nic_space.pml4,
+            space.pml4,
         )
         .unwrap_or_else(|e| fail!("servers: mapping netvsc's monitor window's page table: {e}"));
         for (i, addr) in MNF_FRAMES {
             map(monitor + i, addr, "monitor window");
         }
     }
-
-    println!(
-        "{}",
-        HyperVLine {
-            irq,
-            vmbus: bus_start,
-            mnf
-        }
-    );
-
-    // net first, then netvsc, which calls vmbus's Attach, then vmbus: all
-    // below root, so none runs before root waits.
-    let net = Net {
-        config,
-        queues: copy,
-        driver: (nh, "NH badged FRAMES"),
-        nn,
-    };
-    let (net_tcb, net_stats) = start_net(ipc, objects, s, &image, scratch, net);
-    spawn_server(
-        ipc,
-        &image,
-        Server {
-            tcb: netvsc_tcb,
-            cnode: netvsc_cnode,
-            space: nic_space,
+    Prepared {
+        ntfn: nh,
+        server: Server {
+            tcb,
+            cnode,
+            space,
             fault_ep: netvsc::slot::FAULT,
             ntfn: Some(nh),
             priority: DRIVER_PRIORITY,
             entry: netvsc_main,
             args: nic_start.to_words(),
         },
-    );
-    spawn_server(
-        ipc,
-        &image,
-        Server {
-            tcb: vmbus_tcb,
-            cnode: vmbus_cnode,
-            space: bus_space,
-            fault_ep: vmbus::slot::FAULT,
-            ntfn: Some(nb),
-            priority: VMBUS_PRIORITY,
-            entry: vmbus_main,
-            args: bus_start.to_words(),
+        kept: (tcb, stats),
+        net: Net {
+            config,
+            queues: copy,
+            driver: (nh, "NH badged FRAMES"),
+            nn,
         },
+    }
+}
+
+/// hvkbd's objects, CNode and VSpace (M12): KB, NK, its TCB and CNode;
+/// the keyboard's channel frame, at physical `base`, mapped at
+/// `hvkbd::layout::CHANNEL`. Keeps its TCB and a `Stats` capability.
+fn prepare_hvkbd(
+    ipc: Ipc,
+    objects: &mut ObjectAlloc,
+    s: &Servers,
+    (image, scratch): (&Plan, u64),
+    channel: CPtr,
+    base: u64,
+    vb: CPtr,
+) -> Prepared<KeyboardServer> {
+    let start = hvkbd_start(base).unwrap_or_else(|e| fail!("servers: {e}"));
+    let kb = retype(ipc, objects, ObjectType::Endpoint, 0, 1);
+    let nk = retype(ipc, objects, ObjectType::Notification, 0, 1);
+    let tcb = retype(ipc, objects, ObjectType::Tcb, 0, 1);
+    let cnode = retype(ipc, objects, ObjectType::CNode, hvkbd::slot::RADIX, 1);
+    let stats = slots(objects, 1);
+    let w_gr = Rights(Rights::WRITE.0 | Rights::GRANT_REPLY.0);
+    cnode_mint(
+        ipc,
+        root_slot(stats),
+        root_slot(kb),
+        w_gr,
+        DEVICE_STATS_BADGE,
+    )
+    .unwrap_or_else(|e| fail!("servers: minting root's Stats capability to KB: {e}"));
+    let sk = |n| Slot::new(cnode, n, hvkbd::slot::RADIX);
+    fill(
+        ipc,
+        cnode,
+        "hvkbd",
+        &[
+            (
+                "KB with Read",
+                sk(hvkbd::slot::ENDPOINT),
+                kb,
+                Rights::READ,
+                None,
+            ),
+            (
+                "VB badged 3",
+                sk(hvkbd::slot::VMBUS),
+                vb,
+                w_gr,
+                Some(VMBUS_KEYBOARD),
+            ),
+            (
+                "F badged HVKBD",
+                sk(hvkbd::slot::FAULT),
+                s.fault_ep,
+                w_gr,
+                Some(fault_badge::HVKBD),
+            ),
+            (
+                "C badged 7",
+                sk(hvkbd::slot::CONSOLE),
+                s.console_ep,
+                w_gr,
+                Some(KEYBOARD_CLIENT),
+            ),
+        ],
     );
-    Network {
-        driver_tcb: netvsc_tcb,
-        driver_stats,
-        bus_stats,
-        irq,
-        net_tcb,
-        net_stats,
-        nn: 0,
-        nv_frames: 0,
+    let space = vspace(ipc, objects, image, scratch);
+    vspace::frame_map(
+        ipc,
+        channel,
+        hvkbd::layout::CHANNEL,
+        READ_WRITE,
+        WRITE_BACK,
+        space.pml4,
+    )
+    .unwrap_or_else(|e| fail!("servers: mapping hvkbd's channel frame: {e}"));
+    Prepared {
+        ntfn: nk,
+        server: Server {
+            tcb,
+            cnode,
+            space,
+            fault_ep: hvkbd::slot::FAULT,
+            ntfn: Some(nk),
+            priority: HVKBD_PRIORITY,
+            entry: hvkbd_main,
+            args: start.to_words(),
+        },
+        kept: KeyboardServer {
+            kind: Keyboard::Hvkbd,
+            tcb,
+            stats,
+        },
+        net: (),
+    }
+}
+
+/// synthvid's objects, CNode and VSpace (M12): SV, NSV, its TCB and
+/// CNode, the damage page and its copy for term, and the damage window's
+/// page table; the video's channel frame mapped at
+/// `synthvid::layout::CHANNEL` and the damage page at
+/// `synthvid::layout::DAMAGE`. Keeps its TCB, a `Mode` and `Stats`
+/// capability, and term's half of the damage page.
+#[allow(clippy::too_many_arguments)]
+fn prepare_synthvid(
+    bi: &BootInfo,
+    ipc: Ipc,
+    objects: &mut ObjectAlloc,
+    s: &Servers,
+    (image, scratch): (&Plan, u64),
+    channel: CPtr,
+    vb: CPtr,
+    asked: Option<(u32, u32)>,
+) -> Prepared<VideoServer> {
+    let start = synthvid_start(bi, asked).unwrap_or_else(|e| fail!("servers: {e}"));
+    let sv = retype(ipc, objects, ObjectType::Endpoint, 0, 1);
+    let nsv = retype(ipc, objects, ObjectType::Notification, 0, 1);
+    let tcb = retype(ipc, objects, ObjectType::Tcb, 0, 1);
+    let cnode = retype(ipc, objects, ObjectType::CNode, synthvid::slot::RADIX, 1);
+    let page = retype(ipc, objects, ObjectType::Frame4K, 0, 1);
+    let table = retype(ipc, objects, ObjectType::PageTable, 0, 1);
+    let mine = slots(objects, 2);
+    let (copy, mode) = (mine, mine + 1);
+    let w_gr = Rights(Rights::WRITE.0 | Rights::GRANT_REPLY.0);
+    cnode_copy(ipc, root_slot(copy), root_slot(page), Rights::ALL)
+        .unwrap_or_else(|e| fail!("servers: copying the damage page: {e}"));
+    crate::redteam::pages::damage_is(page, copy);
+    cnode_mint(
+        ipc,
+        root_slot(mode),
+        root_slot(sv),
+        w_gr,
+        DEVICE_STATS_BADGE,
+    )
+    .unwrap_or_else(|e| fail!("servers: minting root's Mode capability to SV: {e}"));
+    let sv_slot = |n| Slot::new(cnode, n, synthvid::slot::RADIX);
+    fill(
+        ipc,
+        cnode,
+        "synthvid",
+        &[
+            (
+                "SV with Read",
+                sv_slot(synthvid::slot::ENDPOINT),
+                sv,
+                Rights::READ,
+                None,
+            ),
+            (
+                "VB badged 4",
+                sv_slot(synthvid::slot::VMBUS),
+                vb,
+                w_gr,
+                Some(VMBUS_VIDEO),
+            ),
+            (
+                "F badged SYNTHVID",
+                sv_slot(synthvid::slot::FAULT),
+                s.fault_ep,
+                w_gr,
+                Some(fault_badge::SYNTHVID),
+            ),
+            (
+                "C badged 8",
+                sv_slot(synthvid::slot::CONSOLE),
+                s.console_ep,
+                w_gr,
+                Some(SYNTHVID_CLIENT),
+            ),
+        ],
+    );
+    let space = vspace(ipc, objects, image, scratch);
+    vspace::frame_map(
+        ipc,
+        channel,
+        synthvid::layout::CHANNEL,
+        READ_WRITE,
+        WRITE_BACK,
+        space.pml4,
+    )
+    .unwrap_or_else(|e| fail!("servers: mapping synthvid's channel frame: {e}"));
+    vspace::map_table(
+        ipc,
+        table,
+        Table::PageTable,
+        synthvid::layout::DAMAGE,
+        space.pml4,
+    )
+    .unwrap_or_else(|e| fail!("servers: mapping synthvid's damage page's page table: {e}"));
+    vspace::frame_map(
+        ipc,
+        page,
+        synthvid::layout::DAMAGE,
+        READ_WRITE,
+        WRITE_BACK,
+        space.pml4,
+    )
+    .unwrap_or_else(|e| fail!("servers: mapping synthvid's damage page: {e}"));
+    Prepared {
+        ntfn: nsv,
+        server: Server {
+            tcb,
+            cnode,
+            space,
+            fault_ep: synthvid::slot::FAULT,
+            ntfn: Some(nsv),
+            priority: SYNTHVID_PRIORITY,
+            entry: synthvid_main,
+            args: start.to_words(),
+        },
+        kept: VideoServer {
+            tcb,
+            sv: mode,
+            damage: TermDamage {
+                page: copy,
+                ntfn: nsv,
+            },
+        },
+        net: (),
     }
 }
 
@@ -1650,6 +2292,71 @@ extern "C" fn term_main(size: u64, format: u64, offset: u64, damage: u64) -> ! {
 
 extern "C" fn tui_main(_: u64, _: u64, _: u64, _: u64) -> ! {
     tui::run()
+}
+
+/// ps2's entry (M12): no words; its slots are `ps2::slot`'s.
+extern "C" fn ps2_main(_: u64, _: u64, _: u64, _: u64) -> ! {
+    ps2::run()
+}
+
+/// hvkbd's entry (M12): checks the words root passed again
+/// (`hvkbd::Start::from_words`), then makes its window on the keyboard's
+/// channel frame and runs it.
+extern "C" fn hvkbd_main(rdi: u64, rsi: u64, rdx: u64, rcx: u64) -> ! {
+    // Before anything can panic, as for virtio-net.
+    libsys::output::reset();
+    if hvkbd::Start::from_words([rdi, rsi, rdx, rcx]).is_none() {
+        panic!("hvkbd: words it refuses: {rdi:#x} {rsi:#x} {rdx:#x} {rcx:#x}")
+    }
+    // SAFETY: `start_hyperv` mapped the keyboard's channel frame, a fresh
+    // 2 MiB RAM frame zeroed by its retype, read-write and write-back at
+    // `hvkbd::layout::CHANNEL` in this VSpace and no other; it stays
+    // mapped for the thread's life. The host writes it behind the
+    // compiler's back, so nothing holds a reference into it: it is reached
+    // only through `Shared`.
+    let channel = unsafe {
+        Shared::new(
+            hvkbd::layout::CHANNEL as *mut u8,
+            hvkbd::layout::CHANNEL_SIZE,
+        )
+    };
+    hvkbd::run(channel)
+}
+
+/// synthvid's entry (M12): checks the words root passed again
+/// (`synthvid::Start::from_words`), then makes its windows on the video's
+/// channel frame and the damage page and runs it.
+extern "C" fn synthvid_main(rdi: u64, rsi: u64, rdx: u64, rcx: u64) -> ! {
+    // Before anything can panic, as for virtio-net.
+    libsys::output::reset();
+    let Some(start) = synthvid::Start::from_words([rdi, rsi, rdx, rcx]) else {
+        panic!("synthvid: words it refuses: {rdi:#x} {rsi:#x} {rdx:#x} {rcx:#x}")
+    };
+    // SAFETY: `start_hyperv` mapped the video's channel frame, a fresh 2
+    // MiB RAM frame zeroed by its retype, read-write and write-back at
+    // `synthvid::layout::CHANNEL` in this VSpace and no other; it stays
+    // mapped for the thread's life. The host writes it behind the
+    // compiler's back, so nothing holds a reference into it: it is reached
+    // only through `Shared`.
+    let channel = unsafe {
+        Shared::new(
+            synthvid::layout::CHANNEL as *mut u8,
+            synthvid::layout::CHANNEL_SIZE,
+        )
+    };
+    // SAFETY: `start_hyperv` mapped the damage page, a fresh 4 KiB RAM
+    // frame zeroed by its retype, read-write and write-back at
+    // `synthvid::layout::DAMAGE` here, and its one copy in term's VSpace;
+    // it stays mapped for the thread's life. term writes it behind the
+    // compiler's back, so nothing holds a reference into it: both reach
+    // it only through `Shared`'s atomic accesses.
+    let damage = unsafe {
+        Shared::new(
+            synthvid::layout::DAMAGE as *mut u8,
+            synthvid::layout::DAMAGE_SIZE,
+        )
+    };
+    synthvid::run(start, channel, damage)
 }
 
 /// virtio-net's entry: checks the words root passed again

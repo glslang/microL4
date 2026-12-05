@@ -47,7 +47,7 @@ const CLIENT_D: CPtr = 3;
 pub fn run(bi: &BootInfo) -> ! {
     let ipc = Ipc::root();
     let mut objects = ObjectAlloc::new(bi);
-    let s = servers::start(bi, ipc, &mut objects, None);
+    let s = servers::start(bi, ipc, &mut objects, None, 0);
     println!(
         "console: watch (TCB slot {}, priority {WATCH_PRIORITY}) receives the servers' faults; uart (TCB slot {}, priority {UART_PRIORITY}) holds copies of the COM1 IOPort (slot {}) and the IRQ 4 handler (slot {}, GSI {}, edge, active high); console (TCB slot {}, priority {CONSOLE_PRIORITY}); each server in a CSpace and VSpace of its own, {} root slots each",
         s.watch_tcb, s.uart_tcb, s.com1, s.irq, s.irq_info.gsi, s.console_tcb, s.slots_each

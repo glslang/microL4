@@ -163,7 +163,7 @@ pub fn fault(bi: &BootInfo) -> ! {
 fn start(bi: &BootInfo, test: &str, probe: bool) -> Running {
     let ipc = Ipc::root();
     let mut objects = ObjectAlloc::new(bi);
-    let s = servers::start(bi, ipc, &mut objects, None);
+    let s = servers::start(bi, ipc, &mut objects, None, 0);
     let me = Client::new(s.client, Some(ipc));
     match me.attach("root") {
         Ok(ROOT) => {}

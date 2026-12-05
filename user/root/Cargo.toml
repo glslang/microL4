@@ -22,10 +22,13 @@ bench = false
 [dependencies]
 console = { path = "../console" }
 fb = { path = "../fb" }
+hvkbd = { path = "../hvkbd" }
 libsys = { path = "../libsys" }
 net = { path = "../net" }
 netvsc = { path = "../netvsc" }
 pci = { path = "../pci" }
+ps2 = { path = "../ps2" }
+synthvid = { path = "../synthvid" }
 term = { path = "../term" }
 tui = { path = "../tui" }
 uart = { path = "../uart" }

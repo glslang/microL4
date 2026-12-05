@@ -1640,7 +1640,7 @@ pub fn servers(bi: &BootInfo) -> ! {
             objects: &mut objects,
         },
     );
-    let s = servers::start(bi, ipc, &mut objects, None);
+    let s = servers::start(bi, ipc, &mut objects, None, root::devices::KEYBOARD_CLIENT);
     let me = Client::new(s.client, Some(ipc));
     match me.attach("root") {
         Ok(ROOT) => {}
@@ -1656,9 +1656,14 @@ pub fn servers(bi: &BootInfo) -> ! {
     let d = objects
         .retype(ipc, ObjectType::Endpoint, 0, 1)
         .unwrap_or_else(|e| fail!("redteam: caps: retyping D: {e}"));
-    servers::start_terminal(bi, ipc, &mut objects, &s, &plan, &fbo, d);
-    // virtio-net and net, as test=net starts them.
+    servers::start_terminal(bi, ipc, &mut objects, &s, &plan, &fbo, d, None);
+    // From M12 on QEMU, ps2 as test=tui starts it (on Hyper-V hvkbd would
+    // need a second vmbus beside test=net's).
     let platform = servers::platform(bi);
+    if platform == root::network::Platform::Qemu {
+        servers::start_ps2(bi, ipc, &mut objects, &s);
+    }
+    // virtio-net and net, as test=net starts them.
     let config = net::Config::parse(bi.cmdline(), root::network::default_config(platform))
         .unwrap_or_else(|e| fail!("{e}"));
     servers::start_network(bi, ipc, &mut objects, &s, platform, Peer::Net(config));
