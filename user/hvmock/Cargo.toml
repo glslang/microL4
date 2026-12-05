@@ -1,6 +1,6 @@
 [package]
 name = "hvmock"
-description = "microL4's mock VMBus host, host only: the hypervisor's SynIC message slot, event flags and two hypercalls, and the host's half of VMBus contact, offers, GPADLs, channels and ring buffers, with a pluggable device on each channel, for the tests of vmbus and netvsc"
+description = "microL4's mock VMBus host, host only: the hypervisor's SynIC message slot, event flags and two hypercalls, and the host's half of VMBus contact, offers, GPADLs, channels and ring buffers, with a pluggable device on each channel (netvsc's, and from M12 the keyboard's and the video's), for the tests of vmbus, netvsc, hvkbd and synthvid"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
