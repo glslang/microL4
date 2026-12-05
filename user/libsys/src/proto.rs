@@ -19,8 +19,11 @@
 //! (1 to 10), so a client tells a server's refusal from the kernel's.
 
 use core::fmt;
+use core::sync::atomic::Ordering;
 
 use l4core::ipc::MSG_MAX_LENGTH;
+
+use crate::mem::Memory;
 
 mod net;
 
@@ -63,6 +66,9 @@ pub mod label {
     /// `console`: everything in client 4's raw queue, possibly nothing, at
     /// once; never saved. `BadBadge` for any badge but 4 (M8).
     pub const CONSOLE_READ_RAW: u64 = 0x125;
+    /// From M12: bytes typed on the keyboard, taken as one uart `Read`'s;
+    /// only from the client root named in console's `rdi`.
+    pub const CONSOLE_TYPE: u64 = 0x126;
 
     /// tui's report to root on endpoint D: a byte string, the first 255
     /// bytes it read from term. Root never answers it.
@@ -172,6 +178,10 @@ pub const KEYS: u64 = 1 << 32;
 pub const CONSOLE_RAW_CLIENT: u64 = 4;
 /// The badge of term's one client; `Write`, `Read` and `Size` need it.
 pub const TERM_CLIENT: u64 = 1;
+/// The badge of term's capability to `synthvid`'s notification NSV, which
+/// it signals after each frame it publishes in the damage page: bit 33,
+/// beside `vmbus`'s [`CHANNEL`] (M12).
+pub const DAMAGE: u64 = 1 << 33;
 
 /// The words a byte string of `n` bytes takes, MR0 included.
 pub const fn words_for(n: usize) -> usize {
@@ -401,6 +411,119 @@ impl fmt::Display for TermStats {
             self.replies
         )
     }
+}
+
+/// A rectangle of pixels, `[x1, x2)` by `[y1, y2)`: what a frame of term's
+/// changed, as the damage page carries it to `synthvid` (`docs/design.md`,
+/// "term's damage page") and `synthvid` sends it to the host as DIRT. It
+/// is empty when `x1 >= x2` or `y1 >= y2`; every side is below 2^16.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x1: u16,
+    pub y1: u16,
+    pub x2: u16,
+    pub y2: u16,
+}
+
+impl Rect {
+    /// Nothing; its word is 0.
+    pub const NONE: Rect = Rect {
+        x1: 0,
+        y1: 0,
+        x2: 0,
+        y2: 0,
+    };
+
+    /// `[0, width)` by `[0, height)`.
+    pub const fn screen(width: u16, height: u16) -> Rect {
+        Rect {
+            x1: 0,
+            y1: 0,
+            x2: width,
+            y2: height,
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.x1 >= self.x2 || self.y1 >= self.y2
+    }
+
+    /// The smallest rectangle holding both; an empty one adds nothing.
+    pub const fn union(self, other: Rect) -> Rect {
+        if self.is_empty() {
+            return if other.is_empty() { Rect::NONE } else { other };
+        }
+        if other.is_empty() {
+            return self;
+        }
+        Rect {
+            x1: min(self.x1, other.x1),
+            y1: min(self.y1, other.y1),
+            x2: max(self.x2, other.x2),
+            y2: max(self.y2, other.y2),
+        }
+    }
+
+    /// Whether it is non-empty and lies inside `width` by `height`.
+    pub const fn inside(&self, width: u16, height: u16) -> bool {
+        !self.is_empty() && self.x2 <= width && self.y2 <= height
+    }
+
+    /// The damage page's word: `x1` in bits 0 to 15, `y1` in 16 to 31,
+    /// `x2` in 32 to 47 and `y2` in 48 to 63; 0 for an empty rectangle.
+    pub const fn to_word(self) -> u64 {
+        if self.is_empty() {
+            return 0;
+        }
+        self.x1 as u64 | (self.y1 as u64) << 16 | (self.x2 as u64) << 32 | (self.y2 as u64) << 48
+    }
+
+    /// A word's rectangle; 0, or any word whose rectangle is empty, is
+    /// [`Rect::NONE`].
+    pub const fn from_word(w: u64) -> Rect {
+        let r = Rect {
+            x1: w as u16,
+            y1: (w >> 16) as u16,
+            x2: (w >> 32) as u16,
+            y2: (w >> 48) as u16,
+        };
+        if r.is_empty() { Rect::NONE } else { r }
+    }
+}
+
+impl fmt::Display for Rect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{},{} to {},{}", self.x1, self.y1, self.x2, self.y2)
+    }
+}
+
+/// term's side of the damage page (`docs/design.md`, "term's damage
+/// page"): takes the word with a swap of 0, merges `frame` into what it
+/// took and puts the union back with a second swap. term is the only
+/// writer of anything but 0, so the second swap finds 0 (`synthvid` may
+/// have swapped 0 for 0 between the two) and what it finds is ignored.
+/// Nothing happens for an empty `frame`. The caller signals `synthvid`
+/// afterwards, and has already fenced the frame's pixels.
+pub fn publish_damage(page: &impl Memory, frame: Rect) {
+    if frame.is_empty() {
+        return;
+    }
+    let taken = Rect::from_word(page.swap64(0, 0, Ordering::SeqCst));
+    page.swap64(0, taken.union(frame).to_word(), Ordering::SeqCst);
+}
+
+/// `synthvid`'s side: everything term has published that it has not yet
+/// taken, which a swap of 0 removes from the page.
+pub fn take_damage(page: &impl Memory) -> Rect {
+    Rect::from_word(page.swap64(0, 0, Ordering::SeqCst))
+}
+
+const fn min(a: u16, b: u16) -> u16 {
+    if a < b { a } else { b }
+}
+
+const fn max(a: u16, b: u16) -> u16 {
+    if a > b { a } else { b }
 }
 
 #[cfg(test)]
@@ -646,5 +769,101 @@ mod tests {
             "term: stats: 9000 bytes written, 12 frames drawn, 8000 cells drawn, 0 ignored, 8 bytes from console, 0 dropped, 0 reply bytes queued"
         );
         assert!(s.contains(", 0 ignored,") && s.contains(", 0 dropped"));
+    }
+
+    /// The damage page's word: the design's encoding, 0 for nothing, and
+    /// the union an empty rectangle leaves alone.
+    #[test]
+    fn rects_round_trip_through_the_damage_word() {
+        let r = Rect {
+            x1: 8,
+            y1: 16,
+            x2: 1024,
+            y2: 768,
+        };
+        assert_eq!(r.to_word(), 8 | 16 << 16 | 1024 << 32 | 768 << 48);
+        assert_eq!(Rect::from_word(r.to_word()), r);
+        assert_eq!(Rect::NONE.to_word(), 0);
+        assert_eq!(Rect::from_word(0), Rect::NONE);
+        // An empty rectangle's word is 0, whatever its corners.
+        let e = Rect {
+            x1: 9,
+            y1: 1,
+            x2: 9,
+            y2: 5,
+        };
+        assert!(e.is_empty());
+        assert_eq!(e.to_word(), 0);
+        assert_eq!(Rect::from_word(9 | 1 << 16 | 9 << 32 | 5 << 48), Rect::NONE);
+        assert_eq!(r.union(e), r);
+        assert_eq!(e.union(r), r);
+        assert_eq!(e.union(e), Rect::NONE);
+        let s = Rect {
+            x1: 0,
+            y1: 100,
+            x2: 16,
+            y2: 116,
+        };
+        assert_eq!(
+            r.union(s),
+            Rect {
+                x1: 0,
+                y1: 16,
+                x2: 1024,
+                y2: 768
+            }
+        );
+        assert!(r.inside(1024, 768) && !r.inside(1023, 768) && !e.inside(1024, 768));
+        assert_eq!(Rect::screen(1024, 768).to_word(), 1024 << 32 | 768 << 48);
+        assert_eq!(std::format!("{r}"), "8,16 to 1024,768");
+        assert_eq!(DAMAGE, 1 << 33);
+        assert_ne!(DAMAGE, CHANNEL);
+        assert_eq!(DAMAGE & 0xFFFF_FFFF, 0);
+    }
+
+    /// Two frames published before `synthvid` takes either come out as
+    /// their union, once; an empty frame publishes nothing.
+    #[test]
+    fn the_damage_page_keeps_every_frame_until_it_is_taken() {
+        let page = crate::mem::Ram::new(4096);
+        let a = Rect::screen(8, 16);
+        let b = Rect {
+            x1: 80,
+            y1: 32,
+            x2: 88,
+            y2: 48,
+        };
+        assert_eq!(take_damage(&page), Rect::NONE);
+        publish_damage(&page, a);
+        publish_damage(&page, Rect::NONE);
+        publish_damage(&page, b);
+        assert_eq!(take_damage(&page), a.union(b));
+        assert_eq!(take_damage(&page), Rect::NONE);
+        publish_damage(&page, b);
+        assert_eq!(take_damage(&page), b);
+    }
+
+    proptest::proptest! {
+        /// The union holds both, and is the smallest that does; every word
+        /// round-trips to the rectangle it came from.
+        #[test]
+        fn rect_unions_hold_both(a: [u16; 4], b: [u16; 4]) {
+            let r = Rect { x1: a[0], y1: a[1], x2: a[2], y2: a[3] };
+            let s = Rect { x1: b[0], y1: b[1], x2: b[2], y2: b[3] };
+            let u = r.union(s);
+            proptest::prop_assert_eq!(Rect::from_word(u.to_word()), u);
+            proptest::prop_assert_eq!(u.is_empty(), r.is_empty() && s.is_empty());
+            for t in [r, s] {
+                if !t.is_empty() {
+                    proptest::prop_assert!(u.x1 <= t.x1 && u.y1 <= t.y1);
+                    proptest::prop_assert!(u.x2 >= t.x2 && u.y2 >= t.y2);
+                }
+            }
+            if !u.is_empty() {
+                let bound = |f: fn(&Rect) -> u16| [r, s].iter().filter(|t| !t.is_empty()).map(f).collect::<std::vec::Vec<_>>();
+                proptest::prop_assert_eq!(u.x1, *bound(|t| t.x1).iter().min().unwrap());
+                proptest::prop_assert_eq!(u.y2, *bound(|t| t.y2).iter().max().unwrap());
+            }
+        }
     }
 }

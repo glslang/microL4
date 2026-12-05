@@ -84,23 +84,27 @@ pub enum Request<'a> {
     Sync,
     /// Client 4's raw queue, at once.
     ReadRaw,
+    /// From M12: the keyboard's bytes, taken as one uart `Read`'s.
+    Type(&'a [u8]),
 }
 
 /// Decodes a request: its label, then its badge (1 to 8; `ReadRaw` only
-/// from 4, and `Read` from any but 4), then its length (`docs/design.md`,
-/// "Protocols"), any byte string into `buf`. Returns the client's index,
-/// `badge - 1`. `word` reads MR0 and up. Requests without words ignore any
-/// sent.
+/// from 4, `Read` from any but 4, and from M12 `Type` only from
+/// `keyboard`, the client root named in console's `rdi`, none if 0), then
+/// its length (`docs/design.md`, "Protocols"), any byte string into
+/// `buf`. Returns the client's index, `badge - 1`. `word` reads MR0 and
+/// up. Requests without words ignore any sent.
 pub fn decode<'a>(
     label: u64,
     badge: u64,
     length: usize,
     word: impl FnMut(usize) -> u64,
     buf: &'a mut [u8; MAX_BYTES],
+    keyboard: u64,
 ) -> Result<(usize, Request<'a>), Refusal> {
     let limit = match label {
         label::CONSOLE_ATTACH => NAME,
-        label::CONSOLE_WRITE => MAX_BYTES,
+        label::CONSOLE_WRITE | label::CONSOLE_TYPE => MAX_BYTES,
         label::CONSOLE_FLUSH
         | label::CONSOLE_READ
         | label::CONSOLE_SYNC
@@ -114,16 +118,17 @@ pub fn decode<'a>(
     match label {
         label::CONSOLE_READ if raw => return Err(Refusal::BadBadge),
         label::CONSOLE_READ_RAW if !raw => return Err(Refusal::BadBadge),
+        label::CONSOLE_TYPE if badge != keyboard => return Err(Refusal::BadBadge),
         _ => {}
     }
     let c = badge as usize - 1;
     let req = match label {
-        label::CONSOLE_ATTACH | label::CONSOLE_WRITE => {
+        label::CONSOLE_ATTACH | label::CONSOLE_WRITE | label::CONSOLE_TYPE => {
             let n = proto::decode(length, word, limit, buf)?;
-            if label == label::CONSOLE_ATTACH {
-                Request::Attach(&buf[..n])
-            } else {
-                Request::Write(&buf[..n])
+            match label {
+                label::CONSOLE_ATTACH => Request::Attach(&buf[..n]),
+                label::CONSOLE_WRITE => Request::Write(&buf[..n]),
+                _ => Request::Type(&buf[..n]),
             }
         }
         label::CONSOLE_FLUSH => Request::Flush,

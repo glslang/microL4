@@ -9215,17 +9215,22 @@ rules as M9 wrote them ([`netvsc`](#netvsc), "Rings"):
 - the signal rule;
 - the broken ring that is never touched again.
 
-Two things are no longer fixed constants. The longest packet a driver
-reads and the longest it writes become parameters of `Inbound::next` and
-`Outbound::write`. netvsc passes M9's 4,096 and 128, `hvkbd` 256 and 64,
-and `synthvid` 1,024 and 64. Two other pieces move as well:
+One thing is no longer a fixed constant: the longest packet a driver
+reads is the length of the buffer it passes `Inbound::next`, netvsc's
+M9 4,096 bytes, `hvkbd`'s 256 and `synthvid`'s 1,024. The longest packet
+any driver writes stays M9's 128 bytes (`MAX_WRITE`); `hvkbd`'s and
+`synthvid`'s are at most 64. netvsc's own `MAX_PACKET` and transaction
+IDs stay in `netvsc::ring`. Two other pieces move as well:
 
 - `attach_reply` and `AttachError`, which check `vmbus`'s reply;
 - the `Signal` trait (`SignalEvent` on the channel's connection, M10's
   `Failure::Revoked` included).
 
-`netvsc` keeps `pub use vmchan::ring` and its own names, so its code and
-tests change only in their imports. The ring's host tests move with it.
+`netvsc::ring` re-exports `vmchan::ring` beside its own names, and
+`netvsc` re-exports the other pieces, so its code and tests are
+unchanged but for `AttachError`'s text for `Unavailable`, now "vmbus has
+no such channel". The ring's own host test moves with it, joined by a
+proptest of a ring looped back on itself.
 
 ### The keymap
 

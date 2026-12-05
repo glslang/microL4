@@ -477,53 +477,114 @@ fn requests_check_label_then_badge_then_length() {
     let words = [2u64, u64::from_le_bytes(*b"hi\0\0\0\0\0\0")];
     let w = |i: usize| words[i];
     // 0x125 is ReadRaw from M8 (`raw`): client 4's only.
-    assert_eq!(decode(0x125, 1, 2, w, &mut buf), Err(Refusal::BadBadge));
-    assert_eq!(decode(0x127, 1, 2, w, &mut buf), Err(Refusal::BadLabel));
-    assert_eq!(decode(0x110, 1, 2, w, &mut buf), Err(Refusal::BadLabel));
-    assert_eq!(decode(0x126, 1, 2, w, &mut buf), Err(Refusal::BadLabel));
+    assert_eq!(decode(0x125, 1, 2, w, &mut buf, 0), Err(Refusal::BadBadge));
+    assert_eq!(decode(0x127, 1, 2, w, &mut buf, 0), Err(Refusal::BadLabel));
+    assert_eq!(decode(0x110, 1, 2, w, &mut buf, 0), Err(Refusal::BadLabel));
+    assert_eq!(decode(0x126, 1, 2, w, &mut buf, 0), Err(Refusal::BadBadge));
+    assert_eq!(decode(0x128, 1, 2, w, &mut buf, 0), Err(Refusal::BadLabel));
     for badge in [0, 9, 1 << 32] {
         assert_eq!(
-            decode(label::CONSOLE_WRITE, badge, 7, w, &mut buf),
+            decode(label::CONSOLE_WRITE, badge, 7, w, &mut buf, 0),
             Err(Refusal::BadBadge)
         );
         assert_eq!(
-            decode(label::CONSOLE_SYNC, badge, 0, w, &mut buf),
+            decode(label::CONSOLE_SYNC, badge, 0, w, &mut buf, 0),
             Err(Refusal::BadBadge)
         );
     }
     assert_eq!(
-        decode(label::CONSOLE_WRITE, 1, 3, w, &mut buf),
+        decode(label::CONSOLE_WRITE, 1, 3, w, &mut buf, 0),
         Err(Refusal::BadLength)
     );
     assert_eq!(
-        decode(label::CONSOLE_WRITE, 8, 2, w, &mut buf),
+        decode(label::CONSOLE_WRITE, 8, 2, w, &mut buf, 0),
         Ok((7, Request::Write(b"hi")))
     );
     assert_eq!(
-        decode(label::CONSOLE_ATTACH, 3, 2, w, &mut buf),
+        decode(label::CONSOLE_ATTACH, 3, 2, w, &mut buf, 0),
         Ok((2, Request::Attach(b"hi")))
     );
     let long = |i: usize| if i == 0 { 17 } else { 0 };
     assert_eq!(
-        decode(label::CONSOLE_ATTACH, 1, 4, long, &mut buf),
+        decode(label::CONSOLE_ATTACH, 1, 4, long, &mut buf, 0),
         Err(Refusal::BadLength)
     );
     let sixteen = |i: usize| if i == 0 { 16 } else { 0 };
-    assert!(decode(label::CONSOLE_ATTACH, 1, 3, sixteen, &mut buf).is_ok());
+    assert!(decode(label::CONSOLE_ATTACH, 1, 3, sixteen, &mut buf, 0).is_ok());
     assert_eq!(
-        decode(label::CONSOLE_FLUSH, 2, 5, w, &mut buf),
+        decode(label::CONSOLE_FLUSH, 2, 5, w, &mut buf, 0),
         Ok((1, Request::Flush))
     );
     assert_eq!(
-        decode(label::CONSOLE_READ, 2, 0, w, &mut buf),
+        decode(label::CONSOLE_READ, 2, 0, w, &mut buf, 0),
         Ok((1, Request::Read))
     );
     assert_eq!(
-        decode(label::CONSOLE_SYNC, 2, 0, w, &mut buf),
+        decode(label::CONSOLE_SYNC, 2, 0, w, &mut buf, 0),
         Ok((1, Request::Sync))
     );
     assert_eq!(slot::saved_read(1), 8);
     assert_eq!(slot::saved_read(8), 15);
+}
+
+/// M12's `Type`: only from the keyboard root named, never when it named
+/// none, a byte string of at most 952 bytes, checked in that order.
+#[test]
+fn type_comes_only_from_the_keyboard_root_named() {
+    let mut buf = [0; MAX_BYTES];
+    let words = [2u64, u64::from_le_bytes(*b"hi\0\0\0\0\0\0")];
+    let w = |i: usize| words[i];
+    assert_eq!(label::CONSOLE_TYPE, 0x126);
+    assert_eq!(
+        decode(label::CONSOLE_TYPE, 7, 2, w, &mut buf, 7),
+        Ok((6, Request::Type(b"hi")))
+    );
+    // Root named none: nobody types, not even badge 0's absent client.
+    for badge in [0, 1, 4, 7, 8, 9] {
+        assert_eq!(
+            decode(label::CONSOLE_TYPE, badge, 2, w, &mut buf, 0),
+            Err(Refusal::BadBadge)
+        );
+    }
+    for badge in [0, 1, 4, 6, 8, 9, 1 << 32] {
+        assert_eq!(
+            decode(label::CONSOLE_TYPE, badge, 2, w, &mut buf, 7),
+            Err(Refusal::BadBadge)
+        );
+    }
+    // The badge before the length, and a keyboard named past client 8
+    // still lets nobody type.
+    assert_eq!(
+        decode(label::CONSOLE_TYPE, 1, 99, w, &mut buf, 7),
+        Err(Refusal::BadBadge)
+    );
+    assert_eq!(
+        decode(label::CONSOLE_TYPE, 9, 2, w, &mut buf, 9),
+        Err(Refusal::BadBadge)
+    );
+    assert_eq!(
+        decode(label::CONSOLE_TYPE, 7, 3, w, &mut buf, 7),
+        Err(Refusal::BadLength)
+    );
+    let most = |i: usize| if i == 0 { MAX_BYTES as u64 } else { 0 };
+    assert!(matches!(
+        decode(label::CONSOLE_TYPE, 7, 120, most, &mut buf, 7),
+        Ok((6, Request::Type(b))) if b.len() == MAX_BYTES
+    ));
+    let over = |i: usize| if i == 0 { MAX_BYTES as u64 + 1 } else { 0 };
+    assert_eq!(
+        decode(label::CONSOLE_TYPE, 7, 120, over, &mut buf, 7),
+        Err(Refusal::BadLength)
+    );
+    // The keyboard is an ordinary client otherwise.
+    assert_eq!(
+        decode(label::CONSOLE_WRITE, 7, 2, w, &mut buf, 7),
+        Ok((6, Request::Write(b"hi")))
+    );
+    assert_eq!(
+        decode(label::CONSOLE_READ, 7, 0, w, &mut buf, 7),
+        Ok((6, Request::Read))
+    );
 }
 
 #[test]

@@ -13,6 +13,8 @@
 //!
 //! Nothing here reads a surface: the renderer keeps what it drew as looks.
 
+use libsys::proto::Rect;
+
 use crate::font::{self, Glyph};
 use crate::look::{Drawn, Look};
 use crate::palette::DEFAULT_BG;
@@ -35,6 +37,65 @@ pub trait Surface {
     /// write-combining buffers (`sfence`, `libsys::cpu::store_fence`) on
     /// the target; nothing on the host.
     fn fence(&mut self);
+}
+
+/// A [`Surface`] that also keeps the bounding box of what was drawn on it
+/// since the last [`take`](Damage::take): a filled surface damages its
+/// whole visible area, and the cell in row `r` and column `c` damages
+/// `[8c, 8c + 8)` by `[16r, 16r + 16)`, clipped to it. What term
+/// publishes in its damage page after each frame (`docs/design.md`,
+/// "term's damage page").
+pub struct Damage<S> {
+    surface: S,
+    width: u16,
+    height: u16,
+    rect: Rect,
+}
+
+impl<S: Surface> Damage<S> {
+    /// `surface`, whose visible area is `width` by `height` pixels, with
+    /// nothing damaged yet.
+    pub fn new(surface: S, width: u32, height: u32) -> Damage<S> {
+        Damage {
+            surface,
+            width: width.min(u16::MAX.into()) as u16,
+            height: height.min(u16::MAX.into()) as u16,
+            rect: Rect::NONE,
+        }
+    }
+
+    /// What was drawn since the last call; nothing afterwards.
+    pub fn take(&mut self) -> Rect {
+        core::mem::take(&mut self.rect)
+    }
+
+    /// The surface it draws on.
+    pub fn surface(&self) -> &S {
+        &self.surface
+    }
+}
+
+impl<S: Surface> Surface for Damage<S> {
+    fn fill(&mut self, colour: u32) {
+        self.surface.fill(colour);
+        self.rect = Rect::screen(self.width, self.height);
+    }
+
+    fn cell(&mut self, row: usize, col: usize, bits: &Glyph, fg: u32, bg: u32) {
+        self.surface.cell(row, col, bits, fg, bg);
+        let side = |at: usize, size: usize, limit: u16| {
+            let lo = at.saturating_mul(size).min(limit.into()) as u16;
+            let hi = at.saturating_add(1).saturating_mul(size).min(limit.into()) as u16;
+            (lo, hi)
+        };
+        let (x1, x2) = side(col, fb::CELL_WIDTH as usize, self.width);
+        let (y1, y2) = side(row, fb::CELL_HEIGHT as usize, self.height);
+        self.rect = self.rect.union(Rect { x1, y1, x2, y2 });
+    }
+
+    fn fence(&mut self) {
+        self.surface.fence();
+    }
 }
 
 /// The pixels of `look`, lit where the foreground goes: its glyph, ORed

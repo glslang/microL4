@@ -807,7 +807,8 @@ fn the_attach_reply_is_read_and_refused() {
     ));
     assert_eq!(
         format!("{}", AttachError::Refused(Refusal::Unavailable)),
-        "vmbus has no netvsc channel (Unavailable)"
+        // vmchan's words from M12, which every channel's driver shares.
+        "vmbus has no such channel (Unavailable)"
     );
     assert_eq!(
         format!("{}", AttachError::Refused(Refusal::Busy)),

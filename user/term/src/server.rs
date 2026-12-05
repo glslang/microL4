@@ -22,7 +22,7 @@
 //! everything queued ([`Server::release`]), so a `Write` that queues a
 //! reply releases a `Read` another thread of the client saved.
 
-use libsys::proto::{self, MAX_BYTES, Refusal, TERM_CLIENT, TermSize, TermStats, label};
+use libsys::proto::{self, MAX_BYTES, Rect, Refusal, TERM_CLIENT, TermSize, TermStats, label};
 
 use crate::session::Session;
 
@@ -308,5 +308,10 @@ impl<'a> Server<'a> {
 
     pub fn session(&self) -> &Session<'a> {
         &self.session
+    }
+
+    /// What the frames since the last call drew ([`Session::take_damage`]).
+    pub fn take_damage(&mut self) -> Rect {
+        self.session.take_damage()
     }
 }

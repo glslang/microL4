@@ -91,6 +91,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "keymap"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "l4core"
 version = "0.1.0"
 dependencies = [
@@ -152,6 +159,7 @@ dependencies = [
  "net",
  "proptest",
  "vmbus",
+ "vmchan",
 ]
 
 [[package]]
@@ -284,6 +292,14 @@ name = "vmbus"
 version = "0.1.0"
 dependencies = [
  "hvmock",
+ "libsys",
+ "proptest",
+]
+
+[[package]]
+name = "vmchan"
+version = "0.1.0"
+dependencies = [
  "libsys",
  "proptest",
 ]

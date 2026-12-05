@@ -14,7 +14,9 @@
 use fb::Rgb;
 
 use crate::font::Glyph;
-use crate::render::{Renderer, Surface};
+use libsys::proto::Rect;
+
+use crate::render::{Damage, Renderer, Surface};
 use crate::screen::Screen;
 use crate::{MAX_COLS, MAX_ROWS, Terminal, split_state};
 
@@ -54,7 +56,7 @@ impl Surface for Pixels<'_> {
 pub struct Session<'a> {
     terminal: Terminal<'a>,
     renderer: Renderer<'a>,
-    pixels: Pixels<'a>,
+    pixels: Damage<Pixels<'a>>,
     cols: usize,
     rows: usize,
     written: u64,
@@ -82,7 +84,8 @@ impl<'a> Session<'a> {
             surface.geometry().height()
         );
         let (main, alt, drawn) = split_state(state);
-        let mut pixels = Pixels(surface);
+        let g = surface.geometry();
+        let mut pixels = Damage::new(Pixels(surface), g.width(), g.height());
         let renderer = Renderer::new(&mut pixels, cols, rows, drawn);
         let terminal = Terminal::new(cols, rows, main, alt);
         let mut s = Session {
@@ -117,6 +120,14 @@ impl<'a> Session<'a> {
         n
     }
 
+    /// The pixels the frames since the last call changed, as one rectangle;
+    /// the whole visible area after [`start`](Session::start)'s first
+    /// frame. term publishes it in the damage page after each frame
+    /// (`docs/design.md`, "term's damage page").
+    pub fn take_damage(&mut self) -> Rect {
+        self.pixels.take()
+    }
+
     /// The screen model.
     pub fn screen(&self) -> &Screen<'a> {
         self.terminal.screen()
@@ -128,7 +139,7 @@ impl<'a> Session<'a> {
 
     /// The framebuffer's geometry.
     pub fn geometry(&self) -> fb::Geometry {
-        self.pixels.0.geometry()
+        self.pixels.surface().0.geometry()
     }
 
     /// The grid: columns and rows.

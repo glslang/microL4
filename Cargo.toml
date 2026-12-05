@@ -8,6 +8,7 @@ members = [
     "user/console",
     "user/fb",
     "user/hvmock",
+    "user/keymap",
     "user/libsys",
     "user/net",
     "user/netvsc",
@@ -18,6 +19,7 @@ members = [
     "user/uart",
     "user/virtio-net",
     "user/vmbus",
+    "user/vmchan",
     "xtask",
 ]
 # Plain `cargo build` and `cargo test` only touch the host crates. The kernel,

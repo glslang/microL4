@@ -1602,19 +1602,23 @@ extern "C" fn uart_main(cap: u64, _: u64, _: u64, _: u64) -> ! {
     uart::run(uart::Cap::from_word(cap))
 }
 
-extern "C" fn console_main(_: u64, _: u64, _: u64, _: u64) -> ! {
-    console::run()
+/// console's entry: the keyboard's client, or 0 for none, is in `rdi`
+/// (from M12).
+extern "C" fn console_main(keyboard: u64, _: u64, _: u64, _: u64) -> ! {
+    console::run(keyboard)
 }
 
 /// term's entry: checks the geometry root passed again, then makes its
-/// pixel and state slices over the windows root mapped and runs it.
-extern "C" fn term_main(size: u64, format: u64, offset: u64, _: u64) -> ! {
+/// pixel and state slices over the windows root mapped, and from M12 the
+/// damage page's window if `damage` is 1, and runs it.
+extern "C" fn term_main(size: u64, format: u64, offset: u64, damage: u64) -> ! {
     // Before anything can panic: the statics are a copy of the root
     // task's, whose print! may name a console capability of its CSpace.
     libsys::output::reset();
     let Some(g) = fb::Geometry::from_words([size, format, offset]) else {
         panic!("term: a geometry fb refuses: {size:#x} {format:#x} {offset:#x}")
     };
+    assert!(damage <= 1, "term: a damage word of {damage}");
     // SAFETY: `start_terminal` mapped `fb::Plan`'s frames, which cover the
     // visible bytes `[base, base + 4 x stride x height)`, read-write at
     // `fb::WINDOW` + (their address - `base` rounded down to 2 MiB), in
@@ -1633,7 +1637,15 @@ extern "C" fn term_main(size: u64, format: u64, offset: u64, _: u64) -> ! {
     let state = unsafe {
         core::slice::from_raw_parts_mut(term::layout::STATE as *mut u64, term::STATE_WORDS)
     };
-    term::run(g, pixels, state)
+    // SAFETY: with `damage` 1, `start_terminal` mapped the damage page's
+    // copy read-write, write-back, at `term::layout::DAMAGE` in this
+    // VSpace, and `synthvid` maps the original; both reach it only through
+    // `Shared`'s atomic accesses, and nothing here makes a reference into
+    // it.
+    let page = (damage == 1).then(|| unsafe {
+        libsys::mem::Shared::new(term::layout::DAMAGE as *mut u8, term::layout::PAGE as usize)
+    });
+    term::run(g, pixels, state, page)
 }
 
 extern "C" fn tui_main(_: u64, _: u64, _: u64, _: u64) -> ! {

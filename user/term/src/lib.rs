@@ -74,6 +74,13 @@ pub mod layout {
     const _: () = assert!((STATE_PAGES - 1) * PAGE < 8 * crate::STATE_WORDS as u64);
     const _: () = assert!(STATE.is_multiple_of(1 << 21) && STATE_PAGES <= 512);
     const _: () = assert!(STATE + STATE_PAGES * PAGE <= fb::WINDOW);
+    /// From M12, only beside `synthvid`: the damage page, one page shared
+    /// with it, RW, NX, write-back (`docs/design.md`, "term's damage
+    /// page"); between the state window and `fb::WINDOW`.
+    pub const DAMAGE: u64 = 0x0C00_0000;
+
+    const _: () = assert!(STATE + STATE_PAGES * PAGE <= DAMAGE);
+    const _: () = assert!(DAMAGE + PAGE <= fb::WINDOW);
 }
 
 /// term's CSpace: a 16-slot CNode with guard 0 of size 60, so `CPtr` `n`
@@ -93,6 +100,9 @@ pub mod slot {
     pub const FAULT: u64 = 4;
     /// Empty: its client's saved `Read`.
     pub const SAVED_READ: u64 = 5;
+    /// From M12, only beside `synthvid`: notification NSV, badge
+    /// `libsys::proto::DAMAGE`, signalled after each frame it publishes.
+    pub const DAMAGE: u64 = 6;
 }
 
 /// The widest screen: 1920 pixels of 8-pixel cells.

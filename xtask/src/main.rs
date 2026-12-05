@@ -301,36 +301,9 @@ fn test(profile: compile::Profile, only: &[String], bless: bool) -> Result<ExitC
     // crates' libraries have host tests too, which need no kernel.
     run(Command::new(cargo()).arg("test").current_dir(root()))?;
     run(Command::new(cargo())
-        .args([
-            "test",
-            "--package",
-            "libsys",
-            "--package",
-            "fb",
-            "--package",
-            "pci",
-            "--package",
-            "uart",
-            "--package",
-            "console",
-            "--package",
-            "term",
-            "--package",
-            "tui",
-            "--package",
-            "net",
-            "--package",
-            "virtio-net",
-            "--package",
-            "vmbus",
-            "--package",
-            "netvsc",
-            "--package",
-            "hvmock",
-            "--package",
-            "root",
-            "--lib",
-        ])
+        .arg("test")
+        .args(compile::packages(compile::HOST_TESTED))
+        .arg("--lib")
         .current_dir(root()))?;
     source::check_kernel(&root().join("kernel"))?;
 

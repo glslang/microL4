@@ -44,12 +44,39 @@ pub const USER_CRATES: &[&str] = &[
     "console",
     "term",
     "tui",
+    "keymap",
     "net",
     "virtio-net",
     "vmbus",
+    "vmchan",
     "netvsc",
     "root",
 ];
+/// The crates whose libraries `cargo xtask test` tests on the host and
+/// `cargo xtask clippy` lints there with their tests: the user crates and
+/// `hvmock`.
+pub const HOST_TESTED: &[&str] = &[
+    "libsys",
+    "fb",
+    "pci",
+    "uart",
+    "console",
+    "term",
+    "tui",
+    "keymap",
+    "net",
+    "virtio-net",
+    "vmbus",
+    "vmchan",
+    "netvsc",
+    "hvmock",
+    "root",
+];
+
+/// `--package <name>` for each of `crates`.
+pub fn packages<'a>(crates: &[&'a str]) -> Vec<&'a str> {
+    crates.iter().flat_map(|c| ["--package", c]).collect()
+}
 /// The variable whose path the kernel's `include_bytes!` embeds.
 pub const ROOT_IMAGE_ENV: &str = "MICROL4_ROOT_IMAGE";
 /// Flags for the user crates, in place of `.cargo/config.toml`'s for the
@@ -229,40 +256,9 @@ pub fn clippy() -> Result<()> {
     // The user crates' libraries and their tests on the host, where those
     // tests run (`cargo xtask test`).
     run(Command::new(cargo())
-        .args([
-            "clippy",
-            "--package",
-            "libsys",
-            "--package",
-            "fb",
-            "--package",
-            "pci",
-            "--package",
-            "uart",
-            "--package",
-            "console",
-            "--package",
-            "term",
-            "--package",
-            "tui",
-            "--package",
-            "net",
-            "--package",
-            "virtio-net",
-            "--package",
-            "vmbus",
-            "--package",
-            "netvsc",
-            "--package",
-            "hvmock",
-            "--package",
-            "root",
-            "--lib",
-            "--tests",
-            "--",
-            "-D",
-            "warnings",
-        ])
+        .arg("clippy")
+        .args(packages(HOST_TESTED))
+        .args(["--lib", "--tests", "--", "-D", "warnings"])
         .current_dir(root()))?;
     // The user crates for their target, then root's image, which the kernel
     // needs to compile.
@@ -357,4 +353,31 @@ pub fn rustlib() -> Result<PathBuf> {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let sysroot = crate::output(Command::new(rustc).args(["--print", "sysroot"]))?;
     Ok(Path::new(sysroot.trim()).join("lib/rustlib"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every crate under `user/` is tested and linted on the host, and every
+    /// one but `hvmock` is linted for its target, so a new crate cannot be
+    /// left out of either list.
+    #[test]
+    fn every_user_crate_is_in_xtasks_lists() {
+        let manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
+        let mut members: Vec<&str> = manifest
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("\"user/"))
+            .map(|l| l.trim_end_matches("\","))
+            .collect();
+        members.sort_unstable();
+        let mut host = HOST_TESTED.to_vec();
+        host.sort_unstable();
+        assert_eq!(host, members);
+        let mut user = USER_CRATES.to_vec();
+        user.push("hvmock");
+        user.sort_unstable();
+        assert_eq!(user, members);
+        assert_eq!(packages(&["a", "b"]), ["--package", "a", "--package", "b"]);
+    }
 }
