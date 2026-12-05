@@ -253,8 +253,9 @@ pub fn setup<P: Ports>(p: &mut P) -> Result<(u8, u8), SetupError> {
     ready(p, Step::EnableScanning)?;
     p.write_data(ENABLE_SCANNING);
     // A key typed since the port was enabled comes first: dropped, as a
-    // key typed before set-up is.
-    for _ in 0..KEYS_BEFORE_ACK {
+    // key typed before set-up is. KEYS_BEFORE_ACK of them, and one more
+    // read for the 0xFA.
+    for _ in 0..=KEYS_BEFORE_ACK {
         match read(p, Step::EnableScanning)? {
             ACK => return Ok((read_config, written)),
             b if NOT_ACKS.contains(&b) => return Err(SetupError::NoAck(b)),

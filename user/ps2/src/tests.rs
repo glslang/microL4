@@ -272,9 +272,12 @@ fn set_up_fails_naming_its_step() {
     m.typed_on_enable = vec![0x1E, 0x9E];
     m.answer = 0xFC;
     assert_eq!(setup(&mut m), Err(SetupError::NoAck(0xFC)));
-    // A keyboard that never answers between its keys.
+    // As many as set-up drops, then the 0xFA; one more, and it fails.
     let mut m = Model::new(0);
     m.typed_on_enable = vec![0x1E; KEYS_BEFORE_ACK as usize];
+    assert!(setup(&mut m).is_ok());
+    let mut m = Model::new(0);
+    m.typed_on_enable = vec![0x1E; KEYS_BEFORE_ACK as usize + 1];
     assert_eq!(setup(&mut m), Err(SetupError::KeysBeforeAck));
 
     // An output buffer that never empties.

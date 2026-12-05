@@ -2195,7 +2195,6 @@ udp_echo: 1000
             &[
                 "root: cmdline \"test=tui\"",
                 "vmbus: keyboard channel",
-                "hvkbd: protocol 1.0 accepted",
                 "synthvid: version 3.5,",
                 "synthvid: mode 1024x768, pitch 4096, VRAM at 0xf8000000",
                 "fb: 1024x768 BGR, stride 1024,",
@@ -2207,7 +2206,6 @@ udp_echo: 1000
             &[
                 "root: cmdline \"test=tui video=1280x800\"",
                 "vmbus: keyboard channel",
-                "hvkbd: protocol 1.0 accepted",
                 "synthvid: version 3.5,",
                 "synthvid: mode 1280x800, pitch 5120,",
                 "fb: 1280x800 BGR, stride 1280,",

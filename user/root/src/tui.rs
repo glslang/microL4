@@ -309,6 +309,10 @@ fn start(bi: &BootInfo, flow: Flow) -> Running {
         Flow::Damage => Video::Gop,
     };
     let devices = servers::start_devices(bi, ipc, &mut objects, &s, platform, video);
+    // Keys are typed once tui has drawn; the driver's set-up is long over
+    // by then, and this makes it so: ps2 has flushed the controller, and
+    // hvkbd's channel is open.
+    keyboard_ready(ipc, &devices.keyboard);
     let mode = devices
         .video
         .as_ref()

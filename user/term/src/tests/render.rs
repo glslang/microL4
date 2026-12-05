@@ -488,8 +488,9 @@ proptest! {
     /// term's damage page (`docs/design.md`, "term's damage page"): the
     /// first frame damages the whole visible area, margins included, and
     /// every pixel a later frame changes lies inside that frame's
-    /// rectangle, which lies inside the visible area; a frame that draws
-    /// nothing damages nothing.
+    /// rectangle, which is exactly the bounding box of the cells it drew
+    /// and lies inside the visible area; a frame that draws nothing
+    /// damages nothing.
     #[test]
     fn every_pixel_a_frame_changes_is_in_its_damage(
         cols in 1usize..=if cfg!(miri) { 3 } else { 12 },
@@ -514,11 +515,43 @@ proptest! {
             let end = (i + splits[k % splits.len()]).min(bytes.len());
             t.write(&bytes[i..end], |_| {});
             let before = d.surface().clone();
+            let looks = |r: &Renderer<'_>| -> Vec<_> {
+                (0..rows)
+                    .flat_map(|row| (0..cols).map(move |col| (row, col)))
+                    .map(|(row, col)| r.drawn().get(row, col))
+                    .collect()
+            };
+            let was = looks(&r);
             let n = r.frame(t.screen(), &mut d);
             let rect = d.take();
             prop_assert_eq!(rect.is_empty(), n == 0);
             if n > 0 {
                 prop_assert!(rect.inside(w as u16, h as u16), "{} outside {}x{}", rect, w, h);
+                // Tight: the bounding box of the cells drawn, which are
+                // those whose recorded look changed, and no more.
+                let drawn: Vec<(usize, usize)> = was
+                    .iter()
+                    .zip(looks(&r))
+                    .enumerate()
+                    .filter(|(_, (a, b))| **a != *b)
+                    .map(|(i, _)| (i / cols, i % cols))
+                    .collect();
+                prop_assert_eq!(drawn.len(), n);
+                let (r1, r2) = (
+                    drawn.iter().map(|c| c.0).min().unwrap(),
+                    drawn.iter().map(|c| c.0).max().unwrap() + 1,
+                );
+                let (c1, c2) = (
+                    drawn.iter().map(|c| c.1).min().unwrap(),
+                    drawn.iter().map(|c| c.1).max().unwrap() + 1,
+                );
+                let cells = Rect {
+                    x1: (8 * c1) as u16,
+                    y1: (16 * r1) as u16,
+                    x2: (8 * c2) as u16,
+                    y2: (16 * r2) as u16,
+                };
+                prop_assert_eq!(rect, cells, "not the drawn cells' bounding box");
             }
             for (x, y) in changed(&before, d.surface()) {
                 prop_assert!(

@@ -9371,8 +9371,9 @@ netvsc (R25). `hvkbd` notes it once and stops writing.
 `synthvid::Video`, host-tested against `hvmock`'s video, plus
 `synthvid::run` on the target.
 
-**Messages.** Each is the body of an inband packet, sent with flags 0 and
-transaction ID 0 as Linux sends them. It starts with a pipe header, `u32` type (1, DATA) and
+**Messages.** Each is the body of an inband packet, sent with flags 0, as
+Linux sends them, and transaction ID 0 (Linux numbers them from 1; the
+host completes none of them, so it reads none). It starts with a pipe header, `u32` type (1, DATA) and
 `u32` size: the bytes after the pipe header. Then comes a synthvid
 header, `u32` type and `u32` size: the synthvid header and its payload.
 The payloads are packed, with no padding:
@@ -9550,7 +9551,7 @@ does the following:
    - send the keyboard `0xF4`, enable scanning, and require its `0xFA`.
      A key pressed once the port is enabled (the firmware leaves
      scanning on) can come before it, and is dropped, as a key pressed
-     before set-up is: up to 256 bytes, then set-up fails; `0xFE`,
+     before set-up is: up to 256 bytes, and set-up fails at the 257th; `0xFE`,
      `0xFC` or `0xFD` instead of the `0xFA` fails it at once.
 
    QEMU's keyboard starts in set 2, so translation gives set 1. No
@@ -9575,10 +9576,13 @@ Hyper-V Generation 2 has no i8042, so root never starts `ps2` there.
 
 ### Root
 
-**Which keyboard.** `servers::start_terminal` starts the keyboard driver
-with term: `ps2` on QEMU, and `hvkbd` on Hyper-V (slot 12 holds a
+**Which keyboard.** `servers::start_devices` starts the keyboard driver
+before term: `ps2` on QEMU, and `hvkbd` on Hyper-V (slot 12 holds a
 Hypervisor capability, `servers::platform`). `test=keys` starts the
-keyboard driver alone. Root names client 7 to console at console's spawn
+keyboard driver alone. Either way root then waits for the driver's first
+`Stats` answer, which comes only once its set-up is done (`ps2` has
+flushed the controller, `hvkbd`'s channel is open), before it starts
+term or prints `test=keys`' prompt. Root names client 7 to console at console's spawn
 whenever a keyboard driver will run (`test=tui`, `term_fault`,
 `tui_fault`, `keys`, `damage`), and 0 otherwise. `test=nofb` starts no
 term and so no keyboard.
@@ -9807,7 +9811,7 @@ no `send:`, so nothing is typed into COM1's pipe.
 
 | Image | Run | The log must show | It settles |
 | --- | --- | --- | --- |
-| `tui` | `-Scenario m12-tui.scenario` | `vmbus: keyboard channel <id> open` and `video channel <id> open`; `hvkbd: protocol 1.0 accepted`; `synthvid: version 3.5, <n> modes, the host's default <w>x<h>`; `synthvid: mode 1024x768, pitch 4096, VRAM at 0xf8000000`; `fb: 1024x768 BGR, stride 1024,`; tui's frames after the keys, `tui: read 8 bytes: \e[B\e[B\rq`; uart's `0 bytes received`; `TEST PASS`. The three thumbnails must match `tools/hyperv/golden/tui-*.png` at RGB 565 | the synthetic keyboard end to end; synthvid's handshake; the VRAM at the GOP framebuffer, and the host showing it through synthvid at the firmware's mode; whether dirt was asked for (synthvid's `Stats`) |
+| `tui` | `-Scenario m12-tui.scenario` | `vmbus: keyboard channel <id> open` and `video channel <id> open`; `synthvid: version 3.5, <n> modes, the host's default <w>x<h>`; `synthvid: mode 1024x768, pitch 4096, VRAM at 0xf8000000`; `fb: 1024x768 BGR, stride 1024,`; tui's frames after the keys, `tui: read 8 bytes: \e[B\e[B\rq`; uart's `0 bytes received`; `TEST PASS`. The three thumbnails must match `tools/hyperv/golden/tui-*.png` at RGB 565 | the synthetic keyboard end to end; synthvid's handshake; the VRAM at the GOP framebuffer, and the host showing it through synthvid at the firmware's mode; whether dirt was asked for (synthvid's `Stats`) |
 | `tui-1280` | `-Scenario m12-tui-1280.scenario` | `synthvid: mode 1280x800, pitch 5120,`; `fb: 1280x800 BGR, stride 1280,`; `tui: 160x50 terminal`; as above. The thumbnails, taken at 1280 × 800, must match `tests/qemu/golden/tui-*.png`, the host render at 1280 × 800 | a mode set through synthvid, and the screen redrawn at it |
 | `keys` | `-Scenario m12-keys.scenario` | the same transcript as QEMU's `keys` scenario, typed through `TypeScancodes`; then a `type:` step, `TypeText` of `Hi!`, before Ctrl-D, whose bytes must read `Hi!` either way | the scancode path and the keymap on the real keyboard; whether `TypeText` arrives as scancodes or as unicode keystrokes (`hvkbd`'s `Stats`) |
 

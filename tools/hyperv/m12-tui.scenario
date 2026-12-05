@@ -3,9 +3,11 @@
 # steps, with its keys typed on the synthetic keyboard (keys:, through
 # Msvm_Keyboard.TypeScancodes) rather than into COM1's pipe, and the screen
 # shown through synthvid. vmbus sets up the keyboard's channel, then the
-# video's; hvkbd's handshake (one exchange with the host) ends long before
-# synthvid's (the video channel's own set-up and then version, modes, VRAM
-# and the mode), so its line comes first. Root asks synthvid for the GOP's
+# video's. hvkbd's `protocol 1.0 accepted` line is not expected: nothing
+# orders it against synthvid's lines, and `hvkbd: stats:` and the keys
+# reaching tui show the keyboard worked. Root waits for hvkbd's first
+# Stats answer, once its channel is open, before it starts term and tui.
+# Root asks synthvid for the GOP's
 # mode, 1024x768, with the VRAM at the GOP framebuffer, and the fb: line
 # follows the mode synthvid set. Each screendump: is Hyper-V's thumbnail at
 # the size of the last fb: line, 1024x768 here, saved as l4-<name>.png, to
@@ -19,7 +21,6 @@ expect: bootinfo: framebuffer 0xf8000000-
 expect: root: cmdline "test=tui"
 expect: vmbus: keyboard channel
 expect: open, connection
-expect: hvkbd: protocol 1.0 accepted
 expect: synthvid: version 3.5,
 expect: modes, the host's default
 expect: synthvid: mode 1024x768, pitch 4096, VRAM at 0xf8000000

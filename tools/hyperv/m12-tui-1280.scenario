@@ -16,7 +16,6 @@ expect: bootinfo: framebuffer 0xf8000000-
 expect: root: cmdline "test=tui video=1280x800"
 expect: vmbus: keyboard channel
 expect: open, connection
-expect: hvkbd: protocol 1.0 accepted
 expect: synthvid: version 3.5,
 expect: modes, the host's default
 expect: synthvid: mode 1280x800, pitch 5120,
