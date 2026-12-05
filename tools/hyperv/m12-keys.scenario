@@ -1,0 +1,48 @@
+# The M12 Hyper-V check's keyboard run (tools/hyperv/README.md, "At the M12
+# check"; docs/design.md, "The M12 Hyper-V check"): QEMU's keys scenario on
+# the synthetic keyboard. Root starts uart, console, vmbus with the
+# keyboard's channel alone, and hvkbd, but no term, so the screen stays the
+# firmware's; it holds console's raw client 4 and prints its prompt.
+# Test-L4Vhdx.ps1 types each keys: through Msvm_Keyboard.TypeScancodes,
+# each key's make scancodes in order, then their breaks in reverse
+# (L4Keys.psd1, from xtask's table), once hvkbd's handshake is done: its
+# line comes after root's prompt or before it, and console keeps what is
+# typed for client 4 until root reads it. The keys are tests/qemu/
+# keys.scenario's; then type: Hi! goes through Msvm_Keyboard.TypeText,
+# before Ctrl-D, and must read Hi! whether the host sends it as scancodes
+# or as unicode keystrokes. The read line is QEMU's with Hi! before the
+# Ctrl-D, which xtask's host test the_keys_scenarios_read_what_the_keymap_types
+# checks; hvkbd's Stats count the unicode units that came, which settles
+# how TypeText arrives, and its bytes typed count every byte, the focus
+# keys' 2 included.
+cmdline: test=keys
+exit: success
+expect: cpu: hypervisor Hyper-V
+expect: root: cmdline "test=keys"
+expect: vmbus: keyboard channel
+expect: open, connection
+expect: hvkbd: protocol 1.0 accepted
+keys: ctrl-t 4                                 # focus root's raw client 4
+expect: [console] focus 4
+keys: h e l l o spc w o r l d
+keys: shift-a shift-z shift_r-q
+keys: caps_lock a b shift-c caps_lock d
+keys: 1 2 3 4 5 6 7 8 9 0 minus equal
+keys: shift-1 shift-2 shift-3 shift-4 shift-5 shift-6 shift-7 shift-8 shift-9 shift-0 shift-minus shift-equal
+keys: bracket_left bracket_right semicolon apostrophe grave_accent backslash comma dot slash
+keys: shift-bracket_left shift-bracket_right shift-semicolon shift-apostrophe shift-grave_accent shift-backslash shift-comma shift-dot shift-slash
+keys: ctrl-a ctrl-bracket_left ctrl-spc ctrl_r-z ctrl-backslash ctrl-6 ctrl-minus
+keys: alt-x alt_r-y ctrl-alt-x alt-f1
+keys: tab shift-tab backspace esc ret
+keys: up down right left home end insert delete pgup pgdn
+keys: f1 f5 f12
+keys: kp_7 kp_8 kp_9 kp_subtract kp_4 kp_5 kp_6 kp_add kp_1 kp_2 kp_3 kp_0 kp_decimal kp_multiply kp_divide kp_enter
+keys: num_lock kp_7 kp_8 kp_9 kp_4 kp_5 kp_6 kp_1 kp_2 kp_3 kp_0 kp_decimal kp_subtract num_lock kp_5
+keys: pause                                    # nothing
+type: Hi!                                      # Msvm_Keyboard.TypeText
+keys: ctrl-d                                   # ends the read
+expect: keys: read 186 bytes: hello worldAZQABcd1234567890-=!@#$%^&*()_+[];'`\\,./{}:"~|<>?\x01\e\x00\x1a\x1c\x1e\x1f\ex\ey\e\x18\eOP\t\e[Z\x7f\e\r\e[A\e[B\e[C\e[D\e[H\e[F\e[2~\e[3~\e[5~\e[6~\eOP\e[15~\e[24~789-456+1230.*/\r\e[H\e[A\e[5~\e[D\e[C\e[F\e[B\e[6~\e[2~\e[3~-5Hi!\x04
+expect: hvkbd: stats:
+expect: , 188 bytes typed,
+expect: TEST PASS
+forbid: TEST FAIL

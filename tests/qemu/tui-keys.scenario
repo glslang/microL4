@@ -1,0 +1,45 @@
+# The tui scenario with its keys typed on the PS/2 keyboard (docs/design.md,
+# "Scenarios" under "Keyboard and video (M12)"): test=tui as in tui.scenario,
+# with ps2 (140) running beside term, and every send: a keys: that types
+# the same bytes through QMP's send-key, q35's i8042, ps2 and keymap, and
+# console's Type: Ctrl-T 4; Down, Down, Enter; q; Ctrl-T 1, Enter. The
+# three screendumps must equal the same host-rendered goldens as tui's
+# (tests/qemu/golden/tui-*.png, which two scenarios may share since
+# --bless never writes them). After term's Stats, root prints uart's,
+# which must show that nothing came over COM1, and ps2's. xtask's host
+# test tui_keys_types_what_tui_sends checks that each keys: types its
+# send:'s bytes and that the rest is tui's.
+cmdline: test=tui
+exit: success
+qemu_args: -vga std -global VGA.xres=1280 -global VGA.yres=800
+expect: root: cmdline "test=tui"
+expect: fb: 1280x800 BGR, stride 1280, 4000 KiB at 0x80000000: 6 untyped, 1 2 MiB and 488 4 KiB frames; 160x50 cells
+expect: fb: full clear: uncached
+expect: servers: term and tui started; root CNode
+expect: fb: all 489 frames are mapped: a second Frame_Map of each is refused as mapped, and a Frame_Remap without read for its rights
+expect: servers: priority as set, MCP as read back: console 150, 150; term 125, 125; tui 100, 100
+expect: ; ps2 140, 140
+expect: tui: 160x50 terminal
+expect: tui: frame 1 drawn: Overview, item 1
+screendump: tui-main
+keys: ctrl-t 4                                 # focus term
+expect: [console] focus 4 (term)
+keys: down down ret
+expect: tui: frame 4 drawn: Colours, item 3
+screendump: tui-colours
+keys: q
+expect: tui: quit after 4 keys
+expect: tui: read 8 bytes: \e[B\e[B\rq
+expect: term: stats:
+expect: , 0 ignored,
+expect: , 0 dropped
+expect: uart: stats:
+expect: , 0 bytes received
+expect: ps2: stats:
+expect: root: the TUI has quit; Ctrl-T 1 and Enter end the test
+screendump: tui-quit
+keys: ctrl-t 1 ret                             # root's line
+expect: [console] focus 1 (root)
+expect: TEST PASS
+expect: DEBUG HALT 0 from TCB
+forbid: TEST FAIL

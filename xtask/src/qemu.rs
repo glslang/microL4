@@ -219,7 +219,8 @@ pub fn run_gdb(disk: &Path, smp: u8, kernel: &Path, dir: &Path) -> Result<ExitCo
     Ok(ExitCode::SUCCESS)
 }
 
-/// A QMP connection to one QEMU, for the scenario harness's `screendump:`.
+/// A QMP connection to one QEMU, for the scenario harness's `screendump:`
+/// and, from M12, `keys:`.
 ///
 /// xtask listens on a loopback port the OS picks, and QEMU connects to it as
 /// a client (`-qmp tcp:127.0.0.1:<port>`) while it starts, before the guest
@@ -257,6 +258,26 @@ impl Qmp {
             &format!(
                 r#"{{"execute": "screendump", "arguments": {{"filename": "{}"}}}}"#,
                 json_escape(file)
+            ),
+            deadline,
+        )
+    }
+
+    /// (M12) QMP's `send-key` of `names`, QKeyCodes, for the harness's
+    /// `keys:`: QEMU presses them in order and releases them in reverse,
+    /// each press and release followed by `hold`. It answers once it has
+    /// queued them, before they reach the guest. Fails if QEMU has not
+    /// answered by `deadline`, or refuses a name.
+    pub fn send_key(&mut self, names: &[&str], hold: Duration, deadline: Instant) -> Result<()> {
+        let keys: Vec<String> = names
+            .iter()
+            .map(|n| format!(r#"{{"type": "qcode", "data": "{}"}}"#, json_escape(n)))
+            .collect();
+        self.command(
+            &format!(
+                r#"{{"execute": "send-key", "arguments": {{"keys": [{}], "hold-time": {}}}}}"#,
+                keys.join(", "),
+                hold.as_millis()
             ),
             deadline,
         )
@@ -414,6 +435,31 @@ mod tests {
                 "{\"execute\": \"qmp_capabilities\"}\n",
                 "{\"execute\": \"screendump\", \"arguments\": {\"filename\": \"/s/a \\\"b\\\".ppm\"}}\n",
                 "{\"execute\": \"screendump\", \"arguments\": {\"filename\": \"c.ppm\"}}\n",
+            ]
+        );
+    }
+
+    /// `keys:`' `send-key`: one command a key, its names in order, over
+    /// the connection a screendump also uses; QEMU's refusal is the error.
+    #[test]
+    fn qmp_sends_keys() {
+        let (mut qmp, args) = Qmp::listen().unwrap();
+        let error = "{\"error\": {\"class\": \"GenericError\", \"desc\": \"Invalid parameter 'nokey'\"}}\r\n";
+        let qemu = fake_qemu(&args, GREETING, &[OK, OK, OK, OK, error]);
+        let hold = Duration::from_millis(50);
+        qmp.send_key(&["ctrl", "t"], hold, soon()).unwrap();
+        qmp.send_key(&["4"], hold, soon()).unwrap();
+        qmp.screendump(Path::new("s.ppm"), soon()).unwrap();
+        let e = qmp.send_key(&["nokey"], hold, soon()).unwrap_err();
+        assert_eq!(e.to_string(), "QMP send-key: Invalid parameter 'nokey'");
+        assert_eq!(
+            qemu.join().unwrap(),
+            [
+                "{\"execute\": \"qmp_capabilities\"}\n",
+                "{\"execute\": \"send-key\", \"arguments\": {\"keys\": [{\"type\": \"qcode\", \"data\": \"ctrl\"}, {\"type\": \"qcode\", \"data\": \"t\"}], \"hold-time\": 50}}\n",
+                "{\"execute\": \"send-key\", \"arguments\": {\"keys\": [{\"type\": \"qcode\", \"data\": \"4\"}], \"hold-time\": 50}}\n",
+                "{\"execute\": \"screendump\", \"arguments\": {\"filename\": \"s.ppm\"}}\n",
+                "{\"execute\": \"send-key\", \"arguments\": {\"keys\": [{\"type\": \"qcode\", \"data\": \"nokey\"}], \"hold-time\": 50}}\n",
             ]
         );
     }

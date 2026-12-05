@@ -1,0 +1,55 @@
+# The M12 Hyper-V check's tui run at a mode synthvid sets (tools/hyperv/
+# README.md, "At the M12 check"; docs/design.md, "The M12 Hyper-V check"):
+# m12-tui with video=1280x800 on the command line, so root asks synthvid
+# for 1280x800 rather than the GOP's mode; the fb: line, term's window and
+# tui's terminal follow it, and the GOP framebuffer must hold 4000 KiB.
+# Each screendump: is Hyper-V's thumbnail at the last fb: line's size,
+# 1280x800, saved as l4-tui-1280-<moment>.png (named apart from m12-tui's
+# l4-tui-<moment>.png, so both runs can share a folder), to match
+# tests/qemu/golden/tui-<moment>.png, the host render at 1280x800, reduced
+# to RGB 565. If the host does not list 1280x800, the run stops at
+# synthvid's line, which names the host's modes.
+cmdline: test=tui video=1280x800
+exit: success
+expect: cpu: hypervisor Hyper-V
+expect: bootinfo: framebuffer 0xf8000000-
+expect: root: cmdline "test=tui video=1280x800"
+expect: vmbus: keyboard channel
+expect: open, connection
+expect: hvkbd: protocol 1.0 accepted
+expect: synthvid: version 3.5,
+expect: modes, the host's default
+expect: synthvid: mode 1280x800, pitch 5120,
+expect: fb: 1280x800 BGR, stride 1280,
+expect: KiB at 0xf8000000:
+expect: ; 160x50 cells
+expect: fb: full clear: uncached
+expect: , write-combining
+expect: servers: term and tui started; root CNode
+expect: frames are mapped: a second Frame_Map of each is refused as mapped, and a Frame_Remap without read for its rights
+expect: servers: priority as set, MCP as read back: console 150, 150; term 125, 125; tui 100, 100
+expect: ; hvkbd 140, 140; synthvid 135, 135
+expect: tui: 160x50 terminal
+expect: tui: frame 1 drawn: Overview, item 1
+screendump: tui-1280-main
+keys: ctrl-t 4                                 # focus term
+expect: [console] focus 4 (term)
+keys: down down ret
+expect: tui: frame 4 drawn: Colours, item 3
+screendump: tui-1280-colours
+keys: q
+expect: tui: quit after 4 keys
+expect: tui: read 8 bytes: \e[B\e[B\rq
+expect: term: stats:
+expect: , 0 ignored,
+expect: , 0 dropped
+expect: uart: stats:
+expect: , 0 bytes received
+expect: hvkbd: stats:
+expect: synthvid: stats:
+expect: root: the TUI has quit; Ctrl-T 1 and Enter end the test
+screendump: tui-1280-quit
+keys: ctrl-t 1 ret                             # root's line
+expect: [console] focus 1 (root)
+expect: TEST PASS
+forbid: TEST FAIL

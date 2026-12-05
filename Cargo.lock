@@ -346,7 +346,9 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "fb",
+ "keymap",
  "l4core",
+ "libsys",
  "miniz_oxide",
  "term",
  "tui",
