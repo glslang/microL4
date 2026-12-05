@@ -86,6 +86,22 @@ impl Client {
         self.0.bytes(&r, out)
     }
 
+    /// `Type` (M12), for the keyboard's client alone: `bytes`, at most
+    /// 952, taken as the bytes of one uart `Read` are, focus keys, line
+    /// editing and the raw queue included. Answered once every byte is
+    /// taken. A longer string is `BadLength`: a keyboard driver splits a
+    /// signal's bytes itself, never inside a key's.
+    pub fn type_bytes(&self, bytes: &[u8]) -> Result<(), CallError> {
+        let r = self.0.call(label::CONSOLE_TYPE, Some(bytes))?;
+        if self.0.word(&r, 0) != Some(bytes.len() as u64) {
+            return Err(CallError::BadReply {
+                label: 0,
+                length: r.info.length(),
+            });
+        }
+        Ok(())
+    }
+
     /// `Sync`: answered once everything console has emitted, this client's
     /// unfinished line included, has left the UART.
     pub fn sync(&self) -> Result<(), CallError> {

@@ -25,9 +25,42 @@ use l4core::ipc::MSG_MAX_LENGTH;
 
 use crate::mem::Memory;
 
+/// A `Stats` reply of plain counters: the struct, its `WORDS` and the
+/// conversions, in field order.
+macro_rules! stats {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $($(#[$field_meta:meta])* $field:ident,)*
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct $name {
+            $($(#[$field_meta])* pub $field: u64,)*
+        }
+
+        impl $name {
+            /// The reply's words.
+            pub const WORDS: usize = [$(stringify!($field)),*].len();
+
+            pub const fn to_words(&self) -> [u64; Self::WORDS] {
+                [$(self.$field),*]
+            }
+
+            pub const fn from_words(w: [u64; Self::WORDS]) -> $name {
+                let [$($field),*] = w;
+                $name { $($field),* }
+            }
+        }
+    };
+}
+
+mod input;
 mod net;
 
 pub use crate::frames::Mac;
+pub use input::{HvkbdStats, Ps2Stats, SynthvidMode, SynthvidStats, SynthvidVersion};
 pub use net::{
     NdisVersion, NetvscStats, NvspVersion, VirtioFeatures, VirtioNetStats, VmbusAttach, VmbusStats,
     VmbusVersion, virtio_feature,
@@ -99,6 +132,16 @@ pub mod label {
     /// `net`: the counters, which `net` defines and words itself
     /// (`net::link::Report`) (M9).
     pub const NET_STATS: u64 = 0x180;
+
+    /// `hvkbd`: the counters ([`super::HvkbdStats`]) (M12).
+    pub const HVKBD_STATS: u64 = 0x190;
+    /// `synthvid`: the mode it set, once set (`fb::Geometry`'s words),
+    /// root's alone (M12).
+    pub const SYNTHVID_MODE: u64 = 0x1A0;
+    /// `synthvid`: the counters ([`super::SynthvidStats`]) (M12).
+    pub const SYNTHVID_STATS: u64 = 0x1A1;
+    /// `ps2`: the counters ([`super::Ps2Stats`]) (M12).
+    pub const PS2_STATS: u64 = 0x1B0;
 }
 
 /// A server's refusal: the reply's label, with `length` 0.
@@ -707,6 +750,55 @@ mod tests {
         );
         assert_eq!(FRAMES & (IRQ | CHANNEL), 0);
         assert_eq!((VMBUS_CLIENT, VMBUS_KEYBOARD, VMBUS_VIDEO), (1, 3, 4));
+        // M12's.
+        assert_eq!(
+            [
+                label::HVKBD_STATS,
+                label::SYNTHVID_MODE,
+                label::SYNTHVID_STATS,
+                label::PS2_STATS
+            ],
+            [0x190, 0x1A0, 0x1A1, 0x1B0]
+        );
+    }
+
+    /// M12's `Stats` replies: their words in order, and their texts.
+    #[test]
+    fn the_input_stats_words_and_texts() {
+        use std::format;
+        let k = HvkbdStats::from_words(core::array::from_fn(|i| i as u64 + 1));
+        assert_eq!(HvkbdStats::WORDS, 13);
+        assert_eq!((k.signals, k.unknown_codes), (1, 13));
+        assert_eq!(HvkbdStats::from_words(k.to_words()), k);
+        assert_eq!(
+            format!("{k}"),
+            "1 signals, 2 packets, 3 keystrokes, 4 unicode units, 5 bytes typed, 6 Type calls, 7 short packets, 8 early packets, 9 packets of unknown type, 10 oversized packets, 11 completions, 12 surrogates dropped, 13 unknown codes"
+        );
+        let v = SynthvidStats {
+            version: 0x0005_0003,
+            modes: 16,
+            mode: SynthvidMode::new(1024, 768).0,
+            dirt_needed: 1,
+            dirts: 7,
+            ..SynthvidStats::default()
+        };
+        assert_eq!(SynthvidStats::WORDS, 13);
+        assert_eq!(SynthvidStats::from_words(v.to_words()), v);
+        assert_eq!(
+            format!("{v}"),
+            "version 3.5, 16 modes, mode 1024x768, 0 signals, 0 packets, 0 damage signals, 0 rectangles merged, 0 rectangles refused, 7 DIRTs sent, 0 full-screen DIRTs, dirt needed, 0 feature changes, 0 dropped packets"
+        );
+        assert_eq!(
+            format!("{}", SynthvidStats::default()),
+            "version none, 0 modes, no mode, 0 signals, 0 packets, 0 damage signals, 0 rectangles merged, 0 rectangles refused, 0 DIRTs sent, 0 full-screen DIRTs, dirt not needed, 0 feature changes, 0 dropped packets"
+        );
+        let m = SynthvidMode::new(1920, 1200);
+        assert_eq!((m.width(), m.height()), (1920, 1200));
+        let p = Ps2Stats::from_words([1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            format!("{p}"),
+            "1 signals, 2 bytes read, 3 mouse bytes dropped, 4 bytes typed, 5 Type calls, 6 unknown codes"
+        );
     }
 
     #[test]

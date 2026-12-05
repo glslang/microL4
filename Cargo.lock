@@ -77,6 +77,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hvkbd"
+version = "0.1.0"
+dependencies = [
+ "hvmock",
+ "keymap",
+ "libsys",
+ "proptest",
+ "vmbus",
+ "vmchan",
+]
+
+[[package]]
 name = "hvmock"
 version = "0.1.0"
 dependencies = [
@@ -246,6 +258,19 @@ dependencies = [
  "uart",
  "virtio-net",
  "vmbus",
+]
+
+[[package]]
+name = "synthvid"
+version = "0.1.0"
+dependencies = [
+ "fb",
+ "hvmock",
+ "libsys",
+ "proptest",
+ "term",
+ "vmbus",
+ "vmchan",
 ]
 
 [[package]]

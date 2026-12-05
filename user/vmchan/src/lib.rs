@@ -41,6 +41,33 @@ pub trait Signal {
     fn signal_event(&mut self, connection: u32) -> Result<Status, libsys::Error>;
 }
 
+/// Why a `SignalEvent` failed: the host's status, or the invocation's
+/// error once `vmbus` revoked the capability on a rescind. Either way the
+/// channel is gone, and a driver signals no more (netvsc's R25).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalFailure {
+    Status(Status),
+    Error(libsys::Error),
+}
+
+impl fmt::Display for SignalFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SignalFailure::Status(s) => write!(f, "{s}"),
+            SignalFailure::Error(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// Signals `connection`: `Ok` on the host's success, else why not.
+pub fn signal(host: &mut impl Signal, connection: u32) -> Result<(), SignalFailure> {
+    match host.signal_event(connection) {
+        Ok(s) if s.is_success() => Ok(()),
+        Ok(s) => Err(SignalFailure::Status(s)),
+        Err(e) => Err(SignalFailure::Error(e)),
+    }
+}
+
 /// Why `vmbus`'s answer to `Attach` was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttachError {
@@ -66,6 +93,42 @@ impl fmt::Display for AttachError {
             AttachError::NoCapability => f.write_str("vmbus's Attach reply carried no capability"),
         }
     }
+}
+
+/// `Attach` on the target: calls `vmbus` through `vmbus`, the driver's
+/// badged capability to endpoint VB, which says whose channel it wants;
+/// the reply's capability lands in `receive`. Blocks until vmbus answers:
+/// once the channel is open, or its setup has stopped. The reply is read
+/// up to one word past [`VmbusAttach::WORDS`], so that a longer one is
+/// refused, and checked by [`attach_reply`].
+#[cfg(target_os = "none")]
+pub fn attach(
+    ipc: libsys::Ipc,
+    vmbus: libsys::CPtr,
+    receive: libsys::Slot,
+) -> Result<VmbusAttach, AttachError> {
+    use libsys::proto::label;
+    use libsys::transfer::ReceivedCaps;
+    use libsys::{Message, MessageInfo, call};
+
+    const MOST: usize = VmbusAttach::WORDS + 1;
+    ipc.set_receive_slot(Some(receive));
+    let reply = call(
+        vmbus,
+        &Message::new(MessageInfo::new(label::VMBUS_ATTACH, 0, 0, 0), [0; 4]),
+    );
+    ipc.set_receive_slot(None);
+    let info = reply.info;
+    let n = (info.length() as usize).min(MOST);
+    let words: [u64; MOST] = core::array::from_fn(|i| {
+        if i < n {
+            ipc.received_word(&reply, i)
+        } else {
+            0
+        }
+    });
+    let copied = ReceivedCaps::read(info, ipc).copied().is_some();
+    attach_reply(info.label(), &words[..n], copied)
 }
 
 /// Reads `vmbus`'s answer to `Attach`: its label, its words, and whether a

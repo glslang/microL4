@@ -8,37 +8,6 @@ use core::fmt;
 
 use super::Mac;
 
-/// A `Stats` reply of plain counters: the struct, its `WORDS` and the
-/// conversions, in field order.
-macro_rules! stats {
-    (
-        $(#[$meta:meta])*
-        pub struct $name:ident {
-            $($(#[$field_meta:meta])* $field:ident,)*
-        }
-    ) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-        pub struct $name {
-            $($(#[$field_meta])* pub $field: u64,)*
-        }
-
-        impl $name {
-            /// The reply's words.
-            pub const WORDS: usize = [$(stringify!($field)),*].len();
-
-            pub const fn to_words(&self) -> [u64; Self::WORDS] {
-                [$(self.$field),*]
-            }
-
-            pub const fn from_words(w: [u64; Self::WORDS]) -> $name {
-                let [$($field),*] = w;
-                $name { $($field),* }
-            }
-        }
-    };
-}
-
 /// Virtio feature bits `virtio-net` may accept (virtio 1.2, 6 and 5.1.3).
 pub mod virtio_feature {
     /// `VIRTIO_NET_F_MAC`: the device has a MAC.
