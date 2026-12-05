@@ -183,11 +183,118 @@ impl<F: FnMut(&[u8]) -> Result<(), CallError>> fmt::Write for Buffered<F> {
     }
 }
 
+/// Where a keyboard driver's bytes go (M12): console's `Type` on the
+/// target, a recorder in the tests. Each call carries at most 952 bytes,
+/// and never part of a key's.
+pub trait Typist {
+    fn type_bytes(&mut self, bytes: &[u8]);
+}
+
+/// The most bytes one `Type` carries: console's limit.
+pub const TYPE_MAX: usize = MAX_BYTES;
+
+/// A signal's keystrokes, gathered for one `Type` (M12, `docs/design.md`,
+/// "`hvkbd`" and "`ps2`"): each key's bytes are kept whole, and when the
+/// next key's would pass 952 bytes, what is gathered goes out first.
+pub struct Keys {
+    buf: [u8; TYPE_MAX],
+    len: usize,
+    bytes: u64,
+    types: u64,
+}
+
+impl Default for Keys {
+    fn default() -> Keys {
+        Keys::new()
+    }
+}
+
+impl Keys {
+    pub const fn new() -> Keys {
+        Keys {
+            buf: [0; TYPE_MAX],
+            len: 0,
+            bytes: 0,
+            types: 0,
+        }
+    }
+
+    /// One key's bytes, at most 952, for the next `Type`.
+    pub fn key(&mut self, bytes: &[u8], typist: &mut impl Typist) {
+        assert!(bytes.len() <= TYPE_MAX, "a key of {} bytes", bytes.len());
+        if self.len + bytes.len() > TYPE_MAX {
+            self.flush(typist);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    /// What is gathered, in one `Type`; nothing if nothing is.
+    pub fn flush(&mut self, typist: &mut impl Typist) {
+        if self.len == 0 {
+            return;
+        }
+        typist.type_bytes(&self.buf[..self.len]);
+        self.bytes += self.len as u64;
+        self.types += 1;
+        self.len = 0;
+    }
+
+    /// Bytes given to console so far.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// `Type` calls so far.
+    pub fn types(&self) -> u64 {
+        self.types
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::fmt::Write;
     use std::vec::Vec;
+
+    struct Recorder(Vec<Vec<u8>>);
+
+    impl Typist for Recorder {
+        fn type_bytes(&mut self, bytes: &[u8]) {
+            assert!(bytes.len() <= TYPE_MAX);
+            self.0.push(bytes.to_vec());
+        }
+    }
+
+    #[test]
+    fn keys_go_out_whole_in_types_of_at_most_952_bytes() {
+        let mut keys = Keys::new();
+        let mut r = Recorder(Vec::new());
+        keys.flush(&mut r);
+        assert!(r.0.is_empty(), "nothing gathered, no Type");
+        // 317 keys of 3 bytes: 951 bytes fit, the 318th starts a Type.
+        for i in 0..318u32 {
+            keys.key(&[0x1B, b'[', b'A' + (i % 4) as u8], &mut r);
+        }
+        assert_eq!(r.0.len(), 1);
+        assert_eq!(r.0[0].len(), 951);
+        keys.key(b"x", &mut r);
+        keys.flush(&mut r);
+        assert_eq!(r.0.len(), 2);
+        assert_eq!(r.0[1].len(), 4);
+        assert!(r.0[1].starts_with(b"\x1b["));
+        assert_eq!(keys.bytes(), 955);
+        assert_eq!(keys.types(), 2);
+        // A key that exactly fills the buffer stays with it.
+        let mut keys = Keys::new();
+        let mut r = Recorder(Vec::new());
+        keys.key(&[b'a'; 950], &mut r);
+        keys.key(b"bc", &mut r);
+        assert!(r.0.is_empty());
+        keys.key(b"d", &mut r);
+        keys.flush(&mut r);
+        assert_eq!(r.0.iter().map(Vec::len).collect::<Vec<_>>(), [952, 1]);
+    }
 
     #[test]
     fn writes_split_at_952() {

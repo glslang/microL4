@@ -207,6 +207,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps2"
+version = "0.1.0"
+dependencies = [
+ "keymap",
+ "libsys",
+ "proptest",
+]
+
+[[package]]
 name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -52,6 +52,7 @@ pub const USER_CRATES: &[&str] = &[
     "netvsc",
     "hvkbd",
     "synthvid",
+    "ps2",
     "root",
 ];
 /// The crates whose libraries `cargo xtask test` tests on the host and
@@ -73,6 +74,7 @@ pub const HOST_TESTED: &[&str] = &[
     "netvsc",
     "hvkbd",
     "synthvid",
+    "ps2",
     "hvmock",
     "root",
 ];

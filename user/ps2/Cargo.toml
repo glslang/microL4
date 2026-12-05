@@ -1,0 +1,23 @@
+[package]
+name = "ps2"
+description = "microL4's PS/2 keyboard driver for QEMU's i8042: the controller's set-up and IRQ 1's bytes through keymap to console's Type, host-tested against a model controller and keyboard, and the server the root task runs in a VSpace of its own"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+bench = false
+doctest = false
+
+[dependencies]
+# The invocations on the target, console's Type and the Stats reply.
+libsys = { path = "../libsys" }
+# Set-1 scancodes to the bytes a VT terminal sends.
+keymap = { path = "../keymap" }
+
+[dev-dependencies]
+# Random scancode streams split across signals. `std` alone: no forking,
+# timeouts or failure files, which Miri forbids.
+proptest = { version = "1", default-features = false, features = ["std"] }

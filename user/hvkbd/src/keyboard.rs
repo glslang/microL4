@@ -16,26 +16,17 @@
 use core::fmt;
 
 use keymap::Keymap;
+use libsys::console::{Keys, Typist};
 use libsys::mem::{Memory, Part};
-use libsys::proto::{HvkbdStats, MAX_BYTES, VmbusAttach};
+use libsys::proto::{HvkbdStats, VmbusAttach};
 use vmchan::SignalFailure;
 use vmchan::ring::{self, Broken, Header, Inbound, Outbound, Read, WriteError, kind};
 
 use crate::{Signal, layout, msg};
 
-/// The most bytes one `Type` carries: console's limit.
-pub const TYPE_MAX: usize = MAX_BYTES;
-
 /// The most bytes one keystroke gives: an `E0` and an `E1` prefix, which
 /// give none today, and the code, each at most `keymap::MAX_OUT`.
 const KEY_MAX: usize = 3 * keymap::MAX_OUT;
-
-/// Where the keyboard's bytes go: console's `Type` on the target, a
-/// recorder in the tests. Each call carries at most [`TYPE_MAX`] bytes,
-/// and never part of a key's.
-pub trait Typist {
-    fn type_bytes(&mut self, bytes: &[u8]);
-}
 
 /// A line hvkbd prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,8 +114,7 @@ pub struct Keyboard<M> {
     keymap: Keymap,
     /// A unicode high surrogate waiting for its low one.
     high: Option<u16>,
-    typed: [u8; TYPE_MAX],
-    len: usize,
+    keys: Keys,
     stats: HvkbdStats,
     notes: [Option<Note>; 4],
 }
@@ -149,8 +139,7 @@ impl<M: Memory> Keyboard<M> {
             gone: false,
             keymap: Keymap::new(),
             high: None,
-            typed: [0; TYPE_MAX],
-            len: 0,
+            keys: Keys::new(),
             stats: HvkbdStats::default(),
             notes: [None; 4],
         }
@@ -217,7 +206,7 @@ impl<M: Memory> Keyboard<M> {
         if self.phase == Phase::Stopped && self.inb.broken().is_none() {
             self.finish(host);
         }
-        self.flush(typist);
+        self.keys.flush(typist);
     }
 
     /// Ends a batch: the read index to the host, a signal if it waits for
@@ -287,7 +276,7 @@ impl<M: Memory> Keyboard<M> {
             feed(&mut self.keymap, 0xE1);
         }
         feed(&mut self.keymap, code as u8 | if brk { 0x80 } else { 0 });
-        self.emit(&out[..n], typist);
+        self.keys.key(&out[..n], typist);
     }
 
     /// A unicode unit's make: its character as UTF-8, a high surrogate
@@ -317,26 +306,7 @@ impl<M: Memory> Keyboard<M> {
         let c = char::from_u32(c).expect("a scalar value: surrogates are paired above");
         let mut b = [0u8; 4];
         let s = c.encode_utf8(&mut b);
-        self.emit(s.as_bytes(), typist);
-    }
-
-    /// A key's bytes, whole, for the next `Type`.
-    fn emit(&mut self, bytes: &[u8], typist: &mut impl Typist) {
-        if self.len + bytes.len() > TYPE_MAX {
-            self.flush(typist);
-        }
-        self.typed[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-        self.len += bytes.len();
-    }
-
-    fn flush(&mut self, typist: &mut impl Typist) {
-        if self.len == 0 {
-            return;
-        }
-        typist.type_bytes(&self.typed[..self.len]);
-        self.stats.bytes += self.len as u64;
-        self.stats.types += 1;
-        self.len = 0;
+        self.keys.key(s.as_bytes(), typist);
     }
 
     fn signal(&mut self, host: &mut impl Signal) {
@@ -369,6 +339,8 @@ impl<M: Memory> Keyboard<M> {
     /// The counters.
     pub fn stats(&self) -> HvkbdStats {
         HvkbdStats {
+            bytes: self.keys.bytes(),
+            types: self.keys.types(),
             unknown_codes: self.keymap.unknown(),
             ..self.stats
         }

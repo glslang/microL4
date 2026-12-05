@@ -35,7 +35,8 @@ mod run;
 #[cfg(test)]
 mod tests;
 
-pub use keyboard::{Keyboard, Note, TYPE_MAX, Typist};
+pub use keyboard::{Keyboard, Note};
+pub use libsys::console::{TYPE_MAX, Typist};
 pub use libsys::mem::Memory;
 use libsys::proto::{Refusal, label};
 #[cfg(target_os = "none")]
