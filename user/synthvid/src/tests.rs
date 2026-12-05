@@ -1,7 +1,9 @@
 //! synthvid's host tests: the codec against hand-written bytes, the
-//! arguments and requests, and the layout `vmbus` names to the host. The
-//! state machine's tests against `hvmock`'s video, alone and end to end
-//! with `vmbus` and a term session, are in `tests/`.
+//! arguments and requests, and the layout `vmbus` names to the host; and
+//! in [`e2e`] the state machine against `hvmock`'s video, end to end with
+//! `vmbus` and a term session.
+
+mod e2e;
 
 use std::format;
 use std::vec::Vec;

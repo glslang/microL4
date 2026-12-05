@@ -579,7 +579,11 @@ fn a_signal_refused_ends_signalling_once() {
     let before = r.signals.get();
     r.dev.press(0x1E, false);
     r.run();
-    assert_eq!(r.signals.get(), before, "no SignalEvent after the first failed");
+    assert_eq!(
+        r.signals.get(),
+        before,
+        "no SignalEvent after the first failed"
+    );
 }
 
 proptest! {
