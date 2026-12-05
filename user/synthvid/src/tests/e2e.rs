@@ -27,6 +27,8 @@ mod preempt;
 
 use preempt::{Hook, Preempt, Rng};
 
+mod redteam;
+
 /// The video's channel and connection in the mock's M12 offers.
 const VIDEO: u32 = 4;
 /// The VRAM: the GOP framebuffer's base on a Generation 2 VM.
