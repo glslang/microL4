@@ -277,7 +277,7 @@ pub fn modes(
     let n = usize::from(count);
     let ok = (1..=MOST_MODES).contains(&count) && default < count && rest.len() >= 4 * n;
     ok.then(|| {
-        let it = rest[..4 * n].chunks_exact(4).map(|c| {
+        let it = rest[..4 * n].as_chunks::<4>().0.iter().map(|c| {
             (
                 u16::from_le_bytes([c[0], c[1]]),
                 u16::from_le_bytes([c[2], c[3]]),

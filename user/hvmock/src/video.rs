@@ -413,7 +413,9 @@ fn decode(b: &[u8]) -> Result<Guest, String> {
         DIRT => Guest::Dirt {
             output: u8_(0),
             rects: p[2..]
-                .chunks_exact(16)
+                .as_chunks::<16>()
+                .0
+                .iter()
                 .map(|r| {
                     [0, 4, 8, 12]
                         .map(|at| i32::from_le_bytes(r[at..at + 4].try_into().expect("4 bytes")))
